@@ -473,6 +473,26 @@ final class VoWiFiManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: callHistoryKey)
     }
 
+    func mergeCallHistory(_ incoming: [VoWiFiCallRecord]) {
+        let existingIDs = Set(callHistory.map(\.id))
+        var merged = callHistory
+        var changed = false
+        for rec in incoming where !existingIDs.contains(rec.id) {
+            merged.append(rec)
+            changed = true
+        }
+        if changed {
+            merged.sort { $0.timestamp > $1.timestamp }
+            if merged.count > 100 {
+                merged = Array(merged.prefix(100))
+            }
+            callHistory = merged
+            if let data = try? JSONEncoder().encode(callHistory) {
+                UserDefaults.standard.set(data, forKey: callHistoryKey)
+            }
+        }
+    }
+
     private func handleCallStateUpdate(_ newState: VoWiFiCallState) {
         callEndedResetTask?.cancel()
         switch newState {

@@ -62,6 +62,31 @@ struct CardDetailView: View {
             }
 
             Section("卡片信息") {
+                if !card.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack(spacing: 10) {
+                        Button {
+                            container.openDialer(number: card.phoneNumber)
+                        } label: {
+                            Label("拨打此号", systemImage: "phone.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .controlSize(.small)
+
+                        Button {
+                            container.openComposeSMS(to: card.phoneNumber)
+                        } label: {
+                            Label("发送短信", systemImage: "message.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
                 LabeledContent("运营商图标") {
                     Button {
                         showIconPicker = true
@@ -266,11 +291,19 @@ struct CardDetailView: View {
                     .onDelete(perform: deleteBills)
                 }
             } header: {
-                HStack {
-                    Text("账单 / 充值记录")
-                    Spacer()
-                    Button("记一笔") { showingAddBill = true }
-                        .font(.caption)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("账单 / 充值记录")
+                        Spacer()
+                        Button("记一笔") { showingAddBill = true }
+                            .font(.caption)
+                    }
+                    if !billTotalsSummary.isEmpty {
+                        Text("累计：\(billTotalsSummary)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .textCase(nil)
+                    }
                 }
             }
 
@@ -400,6 +433,18 @@ struct CardDetailView: View {
         existing.carrier = card.carrier
         existing.phoneNumber = card.phoneNumber
         metadataStore.setMetadata(existing, for: iccid)
+    }
+
+    private var billTotalsSummary: String {
+        guard !card.bills.isEmpty else { return "" }
+        var totals: [String: Double] = [:]
+        for b in card.bills {
+            totals[b.currency, default: 0] += b.amount
+        }
+        return totals
+            .sorted { $0.key < $1.key }
+            .map { String(format: "%@ %.2f", $0.key, $0.value) }
+            .joined(separator: " · ")
     }
 
     private func deleteBills(at offsets: IndexSet) {

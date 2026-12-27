@@ -1,6 +1,14 @@
 import Foundation
 import SwiftData
 
+enum SimDeckTab: Hashable {
+    case cards
+    case reader
+    case messages
+    case phone
+    case gateway
+}
+
 @MainActor
 final class AppContainer: ObservableObject {
     let modelContainer: ModelContainer
@@ -13,6 +21,10 @@ final class AppContainer: ObservableObject {
     let bonjourBrowser: BonjourServiceBrowser
     let voWiFiEngine: any VoWiFiEngineProtocol
 
+    @Published var selectedTab: SimDeckTab = .cards
+    @Published var pendingDialNumber: String?
+    @Published var pendingSMSRecipient: String?
+
     init(inMemory: Bool = false) {
         self.modelContainer = PersistenceController.makeContainer(inMemory: inMemory)
         self.keychain = KeychainStore(service: "com.example.simdeck")
@@ -23,5 +35,15 @@ final class AppContainer: ObservableObject {
         self.gatewayClient = GatewayClient(keychain: keychain)
         self.bonjourBrowser = BonjourServiceBrowser()
         self.voWiFiEngine = StubVoWiFiEngine()
+    }
+
+    func openDialer(number: String) {
+        pendingDialNumber = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedTab = .phone
+    }
+
+    func openComposeSMS(to number: String) {
+        pendingSMSRecipient = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedTab = .messages
     }
 }

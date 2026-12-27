@@ -39,6 +39,8 @@ struct SimDeckBackupSnapshot: Codable {
     var cardThemeOverrides: [String: String]
     var maskedCardIDs: [String]
     var customIMEI: String?
+    var smsMessages: [SMSMessage]?
+    var callHistory: [VoWiFiCallRecord]?
 }
 
 struct SimDeckBackupDocument: FileDocument {
@@ -62,7 +64,13 @@ struct SimDeckBackupDocument: FileDocument {
 enum SimDeckBackupManager {
     private static let customIMEIKey = "simdeck.custom_imei.v1"
 
-    static func makeBackupData(cards: [SimCardRecord]) throws -> Data {
+    static func makeBackupData(
+        cards: [SimCardRecord],
+        smsStore: SMSStore? = nil,
+        includeSMS: Bool = false,
+        voWiFiManager: VoWiFiManager? = nil,
+        includeCalls: Bool = false
+    ) throws -> Data {
         let cardDTOs: [SimDeckBackupSnapshot.CardDTO] = cards.map { card in
             let bills = card.bills.map {
                 SimDeckBackupSnapshot.BillDTO(
@@ -106,7 +114,9 @@ enum SimDeckBackupManager {
             carrierIconURLs: CarrierIconStore.shared.exportURLs(),
             cardThemeOverrides: CardVisualStore.shared.exportThemeOverrides(),
             maskedCardIDs: CardVisualStore.shared.exportMaskedCardIDs(),
-            customIMEI: UserDefaults.standard.string(forKey: customIMEIKey)
+            customIMEI: UserDefaults.standard.string(forKey: customIMEIKey),
+            smsMessages: includeSMS ? smsStore?.exportAll() : nil,
+            callHistory: includeCalls ? voWiFiManager?.callHistory : nil
         )
 
         let encoder = JSONEncoder()
@@ -119,13 +129,17 @@ enum SimDeckBackupManager {
         let addedCards: Int
         let updatedCards: Int
         let addedBills: Int
+        let addedSMS: Int
+        let addedCalls: Int
     }
 
     static func importBackup(
         data: Data,
         modelContext: ModelContext,
         existingCards: [SimCardRecord],
-        reminderScheduler: ReminderScheduler
+        reminderScheduler: ReminderScheduler,
+        smsStore: SMSStore? = nil,
+        voWiFiManager: VoWiFiManager? = nil
     ) async throws -> ImportResult {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -208,7 +222,26 @@ enum SimDeckBackupManager {
             UserDefaults.standard.set(imei, forKey: customIMEIKey)
         }
 
-        return ImportResult(addedCards: addedCards, updatedCards: updatedCards, addedBills: addedBills)
+        var addedSMS = 0
+        if let incomingSMS = snapshot.smsMessages, let smsStore {
+            let before = smsStore.messages.count
+            smsStore.mergeAll(incomingSMS)
+            addedSMS = max(0, smsStore.messages.count - before)
+        }
+        var addedCalls = 0
+        if let incomingCalls = snapshot.callHistory, let voWiFiManager {
+            let before = voWiFiManager.callHistory.count
+            voWiFiManager.mergeCallHistory(incomingCalls)
+            addedCalls = max(0, voWiFiManager.callHistory.count - before)
+        }
+
+        return ImportResult(
+            addedCards: addedCards,
+            updatedCards: updatedCards,
+            addedBills: addedBills,
+            addedSMS: addedSMS,
+            addedCalls: addedCalls
+        )
     }
 }
 
@@ -221,6 +254,8 @@ struct SimDeckBackupSheet: View {
     @State private var exportDoc: SimDeckBackupDocument?
     @State private var showExporter = false
     @State private var showImporter = false
+    @State private var includeSMS = true
+    @State private var includeCalls = true
     @State private var statusMessage: String?
     @State private var isError = false
 
@@ -235,14 +270,27 @@ struct SimDeckBackupSheet: View {
                     LabeledContent("卡片数量", value: "\(cards.count)")
                     LabeledContent("账单记录", value: "\(totalBills)")
                     LabeledContent("保号历史", value: "\(KeepAliveHistoryStore.shared.totalRecordCount())")
+                    LabeledContent("短信记录", value: "\(container.voWiFiManager.smsStore.messages.count)")
+                    LabeledContent("通话记录", value: "\(container.voWiFiManager.callHistory.count)")
                     LabeledContent("本地备注 / 元数据", value: "\(ProfileMetadataStore.shared.items.count)")
                     LabeledContent("App Store 图标映射", value: "\(CarrierIconStore.shared.iconURLs.count)")
+                }
+
+                Section("备份选项") {
+                    Toggle("包含短信记录", isOn: $includeSMS)
+                    Toggle("包含通话记录", isOn: $includeCalls)
                 }
 
                 Section {
                     Button {
                         do {
-                            let data = try SimDeckBackupManager.makeBackupData(cards: cards)
+                            let data = try SimDeckBackupManager.makeBackupData(
+                                cards: cards,
+                                smsStore: container.voWiFiManager.smsStore,
+                                includeSMS: includeSMS,
+                                voWiFiManager: container.voWiFiManager,
+                                includeCalls: includeCalls
+                            )
                             exportDoc = SimDeckBackupDocument(data: data)
                             showExporter = true
                         } catch {
@@ -259,7 +307,7 @@ struct SimDeckBackupSheet: View {
                         Label("从备份文件恢复", systemImage: "square.and.arrow.down")
                     }
                 } footer: {
-                    Text("包含卡片信息、账单、保号历史、备注、图标 URL、卡面主题与 IMEI（不含相册自定义图片原图）。恢复时会按卡片 ID / ICCID 智能合并，不会重复创建。")
+                    Text("包含卡片信息、账单、保号历史、备注、图标 URL、卡面主题、IMEI 以及可选的短信和通话记录（不含相册自定义图片原图）。恢复时智能合并，不会重复创建。")
                 }
 
                 if let statusMessage {
@@ -309,10 +357,12 @@ struct SimDeckBackupSheet: View {
                                 data: data,
                                 modelContext: modelContext,
                                 existingCards: cards,
-                                reminderScheduler: container.reminderScheduler
+                                reminderScheduler: container.reminderScheduler,
+                                smsStore: container.voWiFiManager.smsStore,
+                                voWiFiManager: container.voWiFiManager
                             )
                             isError = false
-                            statusMessage = "✅ 恢复完成：新增 \(res.addedCards) 张卡、更新 \(res.updatedCards) 张卡、新增 \(res.addedBills) 条账单"
+                            statusMessage = "✅ 恢复完成：新增 \(res.addedCards) 张卡、更新 \(res.updatedCards) 张卡、新增 \(res.addedBills) 条账单、\(res.addedSMS) 条短信、\(res.addedCalls) 条通话"
                         } catch {
                             isError = true
                             statusMessage = "恢复失败：\(error.localizedDescription)"

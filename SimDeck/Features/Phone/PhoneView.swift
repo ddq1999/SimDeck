@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PhoneView: View {
+    @EnvironmentObject private var container: AppContainer
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -69,7 +70,19 @@ struct PhoneView: View {
                     dtmfInput = ""
                 }
             }
+            .onAppear {
+                consumePendingDial()
+            }
+            .onChange(of: container.pendingDialNumber) { _, _ in
+                consumePendingDial()
+            }
         }
+    }
+
+    private func consumePendingDial() {
+        guard let num = container.pendingDialNumber, !num.isEmpty else { return }
+        dialedNumber = num
+        container.pendingDialNumber = nil
     }
 
     private var statusHeader: some View {

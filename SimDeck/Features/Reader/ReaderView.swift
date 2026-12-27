@@ -1,6 +1,9 @@
 import SwiftUI
+import SwiftData
 
 struct ReaderView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query private var savedCards: [SimCardRecord]
     @ObservedObject var bleReader: BLEReaderManager
     @ObservedObject var usbReader: USBSmartCardReaderManager
     @ObservedObject var voWiFiManager: VoWiFiManager
@@ -20,6 +23,7 @@ struct ReaderView: View {
     @State private var showEPDGChecker = false
     @State private var showNotifications = false
     @State private var editingMetadataProfile: EUICCProfile?
+    @State private var cardSyncToast: String?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -76,6 +80,20 @@ struct ReaderView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("读卡器")
+        .overlay(alignment: .top) {
+            if let toast = cardSyncToast {
+                Text(toast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82))
+                    .clipShape(Capsule())
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .animation(.spring(response: 0.25, dampingFraction: 0.8), value: cardSyncToast)
+            }
+        }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
@@ -579,6 +597,20 @@ struct ReaderView: View {
                             }
                         )
                         .contextMenu {
+                            let cleanICCID = profile.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let alreadySaved = savedCards.contains {
+                                !$0.iccid.isEmpty && $0.iccid.trimmingCharacters(in: .whitespacesAndNewlines) == cleanICCID
+                            }
+                            if !alreadySaved {
+                                Button {
+                                    importProfileToCards(profile)
+                                } label: {
+                                    Label("一键加入我的卡片", systemImage: "plus.rectangle.on.rectangle")
+                                }
+                            } else {
+                                Label("已在「我的卡片」中", systemImage: "checkmark.circle")
+                            }
+
                             Button {
                                 UIPasteboard.general.string = profile.iccid
                             } label: {
@@ -714,6 +746,54 @@ struct ReaderView: View {
         }
         .padding(14)
         .simDeckCard()
+    }
+
+    private func importProfileToCards(_ profile: EUICCProfile) {
+        let meta = metadataStore.metadata(for: profile.iccid)
+        let nickname = metadataStore.displayTitle(for: profile)
+        let carrier: String = {
+            if let mc = meta?.carrier.trimmingCharacters(in: .whitespacesAndNewlines), !mc.isEmpty { return mc }
+            if !profile.serviceProviderName.isEmpty { return profile.serviceProviderName }
+            return profile.profileName
+        }()
+        let iso = CountryLookup.iso(forPhoneNumber: meta?.phoneNumber ?? "") ?? CountryLookup.iso(forICCID: profile.iccid) ?? ""
+        let phone: String = {
+            if let mp = meta?.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines), !mp.isEmpty {
+                return CountryLookup.formatPhoneWithTwoSpaces(mp)
+            }
+            if !iso.isEmpty, let dial = CountryLookup.callingCode(forISO: iso) {
+                return "+\(dial)  "
+            }
+            return ""
+        }()
+        let newCard = SimCardRecord(
+            nickname: nickname,
+            iccid: profile.iccid,
+            carrier: carrier,
+            countryCode: iso,
+            phoneNumber: phone,
+            kind: .removableESIM,
+            expiryDate: Calendar.current.date(byAdding: .day, value: 90, to: Date()),
+            renewalCycleDays: 90,
+            autoRenewReminderEnabled: true,
+            reminderLeadDays: 7
+        )
+        modelContext.insert(newCard)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        cardSyncToast = "已将「\(nickname)」加入我的卡片"
+        Task { @MainActor in
+            if !carrier.isEmpty {
+                await CarrierIconStore.shared.fetchAndAssignIfNeeded(
+                    forKey: newCard.id.uuidString,
+                    carrier: carrier,
+                    countryCode: iso
+                )
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if cardSyncToast == "已将「\(nickname)」加入我的卡片" {
+                cardSyncToast = nil
+            }
+        }
     }
 
     private var bleSection: some View {

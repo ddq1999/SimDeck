@@ -1,10 +1,12 @@
 import SwiftUI
 
 struct MessagesView: View {
+    @EnvironmentObject private var container: AppContainer
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
+    @State private var searchText = ""
     @State private var showingCompose = false
     @State private var recipient = ""
     @State private var draftText = ""
@@ -13,6 +15,18 @@ struct MessagesView: View {
 
     private var isVoWiFiReady: Bool {
         voWiFiManager.imsRegistration != nil
+    }
+
+    private var filteredConversations: [SMSConversation] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return smsStore.conversations }
+        return smsStore.conversations.filter { conv in
+            conv.peer.localizedCaseInsensitiveContains(q) ||
+            conv.recipient.localizedCaseInsensitiveContains(q) ||
+            conv.messages.contains { $0.body.localizedCaseInsensitiveContains(q) } ||
+            metadataStore.lineBadge(forPhoneNumber: conv.recipient, plmn: conv.plmn, fallbackDisplay: conv.recipientDisplay)
+                .localizedCaseInsensitiveContains(q)
+        }
     }
 
     var body: some View {
@@ -48,15 +62,17 @@ struct MessagesView: View {
                 }
 
                 Section {
-                    if smsStore.conversations.isEmpty {
+                    if filteredConversations.isEmpty {
                         ContentUnavailableView(
-                            "暂无短信",
-                            systemImage: "message",
-                            description: Text("开启 Wi-Fi 通话后，收到的 SMS over IP 短信会自动显示在这里；点击右上角可发送新短信。")
+                            searchText.isEmpty ? "暂无短信" : "无匹配短信",
+                            systemImage: searchText.isEmpty ? "message" : "magnifyingglass",
+                            description: Text(searchText.isEmpty
+                                ? "开启 Wi-Fi 通话后，收到的 SMS over IP 短信会自动显示在这里；点击右上角可发送新短信。"
+                                : "尝试换个号码或关键词搜索。")
                         )
                         .listRowBackground(Color.clear)
                     } else {
-                        ForEach(smsStore.conversations) { conv in
+                        ForEach(filteredConversations) { conv in
                             let lineBadge = metadataStore.lineBadge(
                                 forPhoneNumber: conv.recipient,
                                 plmn: conv.plmn,
@@ -143,13 +159,47 @@ struct MessagesView: View {
                                 .tint(.blue)
                                 .disabled(!isVoWiFiReady)
                             }
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = conv.peer
+                                } label: {
+                                    Label("复制号码", systemImage: "doc.on.doc")
+                                }
+                                Button {
+                                    container.openDialer(number: conv.peer)
+                                } label: {
+                                    Label("拨打电话", systemImage: "phone")
+                                }
+                                if isVoWiFiReady {
+                                    Button {
+                                        quickReplyText = ""
+                                        quickReplyConv = conv
+                                    } label: {
+                                        Label("快捷回复", systemImage: "arrowshape.turn.up.left")
+                                    }
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    smsStore.deleteConversation(id: conv.id)
+                                } label: {
+                                    Label("删除会话", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                 } header: {
-                    Text("会话 (\(smsStore.conversations.count))")
+                    Text("会话 (\(filteredConversations.count))")
                 }
             }
             .navigationTitle("信息")
+            .searchable(text: $searchText, prompt: "搜索号码、内容或运营商标记")
+            .onAppear {
+                smsStore.markAllRead()
+                consumePendingRecipient()
+            }
+            .onChange(of: container.pendingSMSRecipient) { _, _ in
+                consumePendingRecipient()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !smsStore.messages.isEmpty {
@@ -243,9 +293,18 @@ struct MessagesView: View {
             }
         }
     }
+
+    private func consumePendingRecipient() {
+        guard let pending = container.pendingSMSRecipient, !pending.isEmpty else { return }
+        recipient = pending
+        draftText = ""
+        container.pendingSMSRecipient = nil
+        showingCompose = true
+    }
 }
 
 private struct SMSThreadView: View {
+    @EnvironmentObject private var container: AppContainer
     let peer: String
     let recipient: String
     let recipientDisplay: String
@@ -288,6 +347,18 @@ private struct SMSThreadView: View {
                                         .foregroundStyle(msg.direction == .outgoing ? .white : .primary)
                                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                                         .textSelection(.enabled)
+                                        .contextMenu {
+                                            Button {
+                                                UIPasteboard.general.string = msg.body
+                                            } label: {
+                                                Label("复制内容", systemImage: "doc.on.doc")
+                                            }
+                                            Button(role: .destructive) {
+                                                smsStore.deleteMessage(id: msg.id)
+                                            } label: {
+                                                Label("删除此条", systemImage: "trash")
+                                            }
+                                        }
                                     Text("\(msg.timestamp.formatted(date: .omitted, time: .shortened)) · \(msg.status)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -344,5 +415,24 @@ private struct SMSThreadView: View {
         }
         .navigationTitle(peer)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 12) {
+                    Button {
+                        UIPasteboard.general.string = peer
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    Button {
+                        container.openDialer(number: peer)
+                    } label: {
+                        Image(systemName: "phone")
+                    }
+                }
+            }
+        }
+        .onAppear {
+            smsStore.markAllRead()
+        }
     }
 }

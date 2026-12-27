@@ -8,6 +8,8 @@ struct GatewayView: View {
     @Query(sort: \GatewayEndpoint.name) private var endpoints: [GatewayEndpoint]
 
     @State private var showingAddGateway = false
+    @State private var addPresetName = ""
+    @State private var addPresetURL = "http://192.168.1.1:8080"
     @State private var probeResults: [UUID: GatewayHealthResult] = [:]
     @State private var probingIDs: Set<UUID> = []
 
@@ -50,14 +52,29 @@ struct GatewayView: View {
 
                     if !bonjourBrowser.services.isEmpty {
                         ForEach(bonjourBrowser.services) { svc in
-                            HStack(spacing: 10) {
-                                Image(systemName: "wifi.router")
-                                    .foregroundStyle(Color.accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(svc.name).font(.subheadline.weight(.medium))
-                                    Text("\(svc.type) · \(svc.domain)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                            Button {
+                                addPresetName = svc.name
+                                let host = svc.name
+                                    .lowercased()
+                                    .replacingOccurrences(of: " ", with: "-")
+                                    .filter { $0.isLetter || $0.isNumber || $0 == "-" }
+                                addPresetURL = host.isEmpty ? "http://192.168.1.1:8080" : "http://\(host).local:8080"
+                                showingAddGateway = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "wifi.router")
+                                        .foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(svc.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text("\(svc.type) · \(svc.domain)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "plus.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
                                 }
                             }
                         }
@@ -120,6 +137,8 @@ struct GatewayView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        addPresetName = ""
+                        addPresetURL = "http://192.168.1.1:8080"
                         showingAddGateway = true
                     } label: {
                         Image(systemName: "plus")
@@ -127,7 +146,7 @@ struct GatewayView: View {
                 }
             }
             .sheet(isPresented: $showingAddGateway) {
-                AddGatewaySheet()
+                AddGatewaySheet(initialName: addPresetName, initialURL: addPresetURL)
             }
             .onDisappear {
                 bonjourBrowser.stop()
@@ -159,9 +178,18 @@ private struct AddGatewaySheet: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var container: AppContainer
 
+    let initialName: String
+    let initialURL: String
     @State private var name = ""
     @State private var urlString = "http://192.168.1.1:8080"
     @State private var token = ""
+
+    init(initialName: String = "", initialURL: String = "http://192.168.1.1:8080") {
+        self.initialName = initialName
+        self.initialURL = initialURL
+        _name = State(initialValue: initialName)
+        _urlString = State(initialValue: initialURL)
+    }
 
     var body: some View {
         NavigationStack {

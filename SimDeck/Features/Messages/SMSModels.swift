@@ -82,12 +82,18 @@ struct SMSConversation: Identifiable {
 @MainActor
 final class SMSStore: ObservableObject {
     @Published private(set) var messages: [SMSMessage] = []
+    @Published private(set) var unreadIDs: Set<UUID> = []
 
     private let storageKey = "simdeck.sms.messages.v1"
+    private let unreadStorageKey = "simdeck.sms.unread_ids.v1"
     private let maxMessages = 200
 
     init() {
         load()
+    }
+
+    var unreadCount: Int {
+        unreadIDs.count
     }
 
     var conversations: [SMSConversation] {
@@ -107,10 +113,23 @@ final class SMSStore: ObservableObject {
 
     func append(_ message: SMSMessage) {
         messages.append(message)
+        if message.direction == .incoming {
+            unreadIDs.insert(message.id)
+            saveUnread()
+        }
         if messages.count > maxMessages {
+            let dropped = messages.prefix(messages.count - maxMessages)
+            for m in dropped { unreadIDs.remove(m.id) }
             messages.removeFirst(messages.count - maxMessages)
+            saveUnread()
         }
         save()
+    }
+
+    func markAllRead() {
+        guard !unreadIDs.isEmpty else { return }
+        unreadIDs.removeAll()
+        saveUnread()
     }
 
     func updateStatus(id: UUID, status: String) {
@@ -119,29 +138,71 @@ final class SMSStore: ObservableObject {
         save()
     }
 
+    func deleteMessage(id: UUID) {
+        messages.removeAll { $0.id == id }
+        unreadIDs.remove(id)
+        save()
+        saveUnread()
+    }
+
     func deleteConversation(id: String) {
+        let removed = messages.filter { msg in
+            let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
+            return "\(msg.peer)|\(lineKey)" == id
+        }
+        for m in removed { unreadIDs.remove(m.id) }
         messages.removeAll { msg in
             let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
             return "\(msg.peer)|\(lineKey)" == id
         }
         save()
+        saveUnread()
     }
 
     func clear() {
         messages = []
+        unreadIDs.removeAll()
         save()
+        saveUnread()
+    }
+
+    func exportAll() -> [SMSMessage] {
+        messages
+    }
+
+    func mergeAll(_ incoming: [SMSMessage]) {
+        let existingIDs = Set(messages.map(\.id))
+        var changed = false
+        for msg in incoming where !existingIDs.contains(msg.id) {
+            messages.append(msg)
+            changed = true
+        }
+        if changed {
+            messages.sort { $0.timestamp < $1.timestamp }
+            if messages.count > maxMessages {
+                messages = Array(messages.suffix(maxMessages))
+            }
+            save()
+        }
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode([SMSMessage].self, from: data) else {
-            return
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([SMSMessage].self, from: data) {
+            messages = decoded
         }
-        messages = decoded
+        if let raw = UserDefaults.standard.stringArray(forKey: unreadStorageKey) {
+            let validIDs = Set(messages.map(\.id))
+            unreadIDs = Set(raw.compactMap(UUID.init(uuidString:))).intersection(validIDs)
+        }
     }
 
     private func save() {
         guard let encoded = try? JSONEncoder().encode(messages) else { return }
         UserDefaults.standard.set(encoded, forKey: storageKey)
+    }
+
+    private func saveUnread() {
+        UserDefaults.standard.set(unreadIDs.map(\.uuidString), forKey: unreadStorageKey)
     }
 }
