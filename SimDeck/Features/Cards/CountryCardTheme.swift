@@ -191,6 +191,9 @@ enum CountryCardTheme {
         Preset(id: "PT", title: "葡萄牙 · 贝伦塔", subtitle: "绿红金浑天仪 · 特茹河暮色"),
         Preset(id: "SE", title: "瑞典 · 斯德哥尔摩市政厅", subtitle: "蓝金北欧暮辉 · 滨水倒影"),
         Preset(id: "GR", title: "希腊 · 圣托里尼", subtitle: "蓝白爱琴海 · 蓝顶教堂落日"),
+        Preset(id: "IE", title: "爱尔兰 · 莫赫悬崖", subtitle: "绿白橙三色 · 大西洋暮色"),
+        Preset(id: "AT", title: "奥地利 · 哈尔施塔特", subtitle: "红白笔触 · 阿尔卑斯镜湖"),
+        Preset(id: "NO", title: "挪威 · 盖朗厄尔峡湾", subtitle: "红蓝极光 · 飞瀑峡湾"),
         Preset(id: "TR", title: "土耳其 · 圣索菲亚大教堂", subtitle: "绯红星月 · 博斯普鲁斯与热气球"),
         Preset(id: "AE", title: "阿联酋 · 哈利法塔", subtitle: "红绿白丝带 · 迪拜天际线"),
         Preset(id: "VN", title: "越南 · 下龙湾", subtitle: "漆红金日 · 喀斯特海湾帆影"),
@@ -227,6 +230,9 @@ enum CountryCardTheme {
         case "PT": return "card_bg_pt"
         case "SE": return "card_bg_se"
         case "GR": return "card_bg_gr"
+        case "IE": return "card_bg_ie"
+        case "AT": return "card_bg_at"
+        case "NO": return "card_bg_no"
         case "TR": return "card_bg_tr"
         case "AE": return "card_bg_ae"
         case "VN": return "card_bg_vn"
