@@ -95,6 +95,77 @@ enum CountryLookup {
         return ""
     }
 
+    struct CountryOption: Identifiable, Equatable {
+        let iso: String
+        let zhName: String
+        let enName: String
+        let callingCode: String
+        let flag: String
+
+        var id: String { iso }
+    }
+
+    static let popularISOs: [String] = [
+        "GB", "US", "DE", "PH", "JP", "KR", "HK", "TW", "CN", "SG",
+        "TH", "MY", "FR", "CA", "AU", "GE", "IT", "ES", "NL", "CH",
+        "PT", "SE", "GR", "IE", "AT", "NO", "TR", "AE", "VN", "ID", "NZ"
+    ]
+
+    static let allCountries: [CountryOption] = {
+        let zh = Locale(identifier: "zh_Hans")
+        let en = Locale(identifier: "en_US")
+        return isoToE164.compactMap { iso, code in
+            let zhName = zh.localizedString(forRegionCode: iso) ?? iso
+            let enName = en.localizedString(forRegionCode: iso) ?? iso
+            return CountryOption(
+                iso: iso,
+                zhName: zhName,
+                enName: enName,
+                callingCode: code,
+                flag: flag(forISO: iso)
+            )
+        }
+        .sorted { a, b in
+            let ai = popularISOs.firstIndex(of: a.iso) ?? Int.max
+            let bi = popularISOs.firstIndex(of: b.iso) ?? Int.max
+            if ai != bi { return ai < bi }
+            return a.zhName.localizedCompare(b.zhName) == .orderedAscending
+        }
+    }()
+
+    /// Searches countries by Chinese name, English name, alias, ISO code, or E.164 calling code.
+    /// Does NOT mutate any text field — safe for live Chinese Pinyin composition.
+    static func searchCountries(_ rawQuery: String, limit: Int = 8) -> [CountryOption] {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Array(allCountries.prefix(limit)) }
+        let lower = trimmed.lowercased()
+        let digitsOnly = trimmed.filter(\.isNumber)
+        let exactISO = iso(forCountryInput: trimmed)
+
+        // Pure ASCII short letters (1-2 chars like "m", "me", "fe") should only match gently as ISO/English prefix,
+        // without hijacking the text field.
+        let scored: [(CountryOption, Int)] = allCountries.compactMap { opt in
+            if let exactISO, opt.iso == exactISO { return (opt, 0) }
+            if opt.iso.lowercased() == lower { return (opt, 1) }
+            if opt.zhName.lowercased() == lower { return (opt, 1) }
+            if opt.zhName.lowercased().contains(lower) { return (opt, 2) }
+            if opt.enName.lowercased().hasPrefix(lower) { return (opt, 3) }
+            if opt.enName.lowercased().contains(lower) { return (opt, 4) }
+            if !digitsOnly.isEmpty, opt.callingCode.hasPrefix(digitsOnly) { return (opt, 5) }
+            if opt.iso.lowercased().hasPrefix(lower) { return (opt, 6) }
+            return nil
+        }
+
+        let sorted = scored.sorted { a, b in
+            if a.1 != b.1 { return a.1 < b.1 }
+            let ai = popularISOs.firstIndex(of: a.0.iso) ?? Int.max
+            let bi = popularISOs.firstIndex(of: b.0.iso) ?? Int.max
+            if ai != bi { return ai < bi }
+            return a.0.zhName.localizedCompare(b.0.zhName) == .orderedAscending
+        }
+        return Array(sorted.prefix(limit).map(\.0))
+    }
+
     static let supportedCurrencies: [String] = [
         "CNY", "USD", "GBP", "EUR", "PHP", "HKD", "JPY", "THB",
         "SGD", "GEL", "KRW", "MYR", "TWD", "MOP", "AUD", "CAD"

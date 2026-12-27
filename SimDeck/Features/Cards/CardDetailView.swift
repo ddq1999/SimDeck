@@ -14,8 +14,6 @@ struct CardDetailView: View {
     @State private var leadDaysText: String = ""
     @State private var showIconPicker = false
     @State private var showAppearancePicker = false
-    @State private var countryResolveTask: Task<Void, Never>?
-    @State private var matchedCountryHint: String?
     @ObservedObject private var visualStore = CardVisualStore.shared
     @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
@@ -131,36 +129,14 @@ struct CardDetailView: View {
                         Text(item.displayName).tag(item)
                     }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    LabeledContent("国家/地区") {
-                        TextField("如 菲律宾 / 英国 / PH", text: $card.countryCode)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.characters)
-                            .onSubmit {
-                                applyCountryLookup(for: card.countryCode, immediate: true)
-                            }
-                            .onChange(of: card.countryCode) { oldVal, newVal in
-                                guard oldVal != newVal else { return }
-                                applyCountryLookup(for: newVal, immediate: false)
-                            }
+                CountryInputRow(
+                    countryCode: $card.countryCode,
+                    phoneNumber: $card.phoneNumber,
+                    suggestedISO: suggestedISOFromNumber,
+                    onCommitISO: { _ in
+                        syncMetadataFromCard()
                     }
-                    if let hint = matchedCountryHint {
-                        Text(hint)
-                            .font(.caption2)
-                            .foregroundStyle(Color.accentColor)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    } else if let suggested = suggestedISOFromNumber {
-                        Button {
-                            commitCountryMatch(iso: suggested)
-                        } label: {
-                            Text("检测到 \(CountryLookup.flag(forISO: suggested)) \(CountryLookup.name(forISO: suggested)) · 点此填入 \(suggested)")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .buttonStyle(.plain)
-                    }
-                }
+                )
                 LabeledContent("手机号码") {
                     TextField("+63  9xxxxxxxxx", text: $card.phoneNumber)
                         .multilineTextAlignment(.trailing)
@@ -381,47 +357,6 @@ struct CardDetailView: View {
         }
         .sheet(isPresented: $showingAddBill) {
             AddBillSheet(card: card)
-        }
-    }
-
-    private func applyCountryLookup(for raw: String, immediate: Bool) {
-        countryResolveTask?.cancel()
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            matchedCountryHint = nil
-            return
-        }
-        guard let iso = CountryLookup.iso(forCountryInput: trimmed) else {
-            matchedCountryHint = nil
-            return
-        }
-        if !immediate && CountryLookup.isPrefixOfLongerCountryName(trimmed) {
-            let name = CountryLookup.name(forISO: iso)
-            let code = CountryLookup.callingCode(forISO: iso).map { "+\($0)" } ?? ""
-            matchedCountryHint = "\(CountryLookup.flag(forISO: iso)) \(name) · \(iso) \(code)"
-            countryResolveTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 550_000_000)
-                guard !Task.isCancelled else { return }
-                commitCountryMatch(iso: iso)
-            }
-            return
-        }
-        commitCountryMatch(iso: iso)
-    }
-
-    private func commitCountryMatch(iso: String) {
-        if card.countryCode != iso {
-            card.countryCode = iso
-        }
-        if let dial = CountryLookup.callingCode(forISO: iso) {
-            let updated = CountryLookup.applyCallingCode(dial, toPhoneNumber: card.phoneNumber)
-            if updated != card.phoneNumber {
-                card.phoneNumber = updated
-                syncMetadataFromCard()
-            }
-            matchedCountryHint = "\(CountryLookup.flag(forISO: iso)) \(CountryLookup.name(forISO: iso)) · \(iso) · +\(dial)"
-        } else {
-            matchedCountryHint = "\(CountryLookup.flag(forISO: iso)) \(CountryLookup.name(forISO: iso)) · \(iso)"
         }
     }
 
