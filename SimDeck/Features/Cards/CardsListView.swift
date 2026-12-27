@@ -616,10 +616,8 @@ struct PhysicalSimCardView: View {
 
                 Spacer(minLength: 6)
 
-                // Middle row: Metallic gold EMV/SIM chip + live local time badge
+                // Middle row: leave artwork unobstructed; keep live local time badge aligned right
                 HStack(alignment: .center) {
-                    SimGoldChipView(width: 46, height: 33)
-
                     Spacer()
 
                     if let _ = CountryCardTheme.timeZone(forISO: resolvedISO) {

@@ -807,11 +807,6 @@ struct CardAppearanceSheet: View {
                                     )
                             }
                             Spacer()
-                            HStack {
-                                SimGoldChipView(width: 40, height: 29)
-                                Spacer()
-                            }
-                            Spacer()
                         }
                         .padding(16)
                     }
