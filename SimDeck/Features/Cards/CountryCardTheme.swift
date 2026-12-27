@@ -187,6 +187,15 @@ enum CountryCardTheme {
         Preset(id: "NL", title: "荷兰 · 阿姆斯特丹运河", subtitle: "红白蓝暮色 · 风车与郁金香"),
         Preset(id: "ES", title: "西班牙 · 圣家族大教堂", subtitle: "红黄落日 · 地中海剪影"),
         Preset(id: "IT", title: "意大利 · 罗马斗兽场", subtitle: "绿白红水彩 · 托斯卡纳余晖"),
+        Preset(id: "CH", title: "瑞士 · 马特洪峰", subtitle: "红白十字光晕 · 阿尔卑斯镜湖"),
+        Preset(id: "PT", title: "葡萄牙 · 贝伦塔", subtitle: "绿红金浑天仪 · 特茹河暮色"),
+        Preset(id: "SE", title: "瑞典 · 斯德哥尔摩市政厅", subtitle: "蓝金北欧暮辉 · 滨水倒影"),
+        Preset(id: "GR", title: "希腊 · 圣托里尼", subtitle: "蓝白爱琴海 · 蓝顶教堂落日"),
+        Preset(id: "TR", title: "土耳其 · 圣索菲亚大教堂", subtitle: "绯红星月 · 博斯普鲁斯与热气球"),
+        Preset(id: "AE", title: "阿联酋 · 哈利法塔", subtitle: "红绿白丝带 · 迪拜天际线"),
+        Preset(id: "VN", title: "越南 · 下龙湾", subtitle: "漆红金日 · 喀斯特海湾帆影"),
+        Preset(id: "ID", title: "印度尼西亚 · 海神庙", subtitle: "红白海景落日 · 巴厘岛礁岩"),
+        Preset(id: "NZ", title: "新西兰 · 米尔福德峡湾", subtitle: "极光南十字星 · 飞瀑镜海"),
         Preset(id: "OBSIDIAN", title: "曜石黑", subtitle: "极简深邃金属光泽"),
         Preset(id: "AURORA", title: "极光蓝", subtitle: "深蓝靛紫渐变光晕"),
         Preset(id: "EMERALD", title: "祖母绿", subtitle: "深林墨绿金属质感")
@@ -214,6 +223,15 @@ enum CountryCardTheme {
         case "NL": return "card_bg_nl"
         case "ES": return "card_bg_es"
         case "IT": return "card_bg_it"
+        case "CH": return "card_bg_ch"
+        case "PT": return "card_bg_pt"
+        case "SE": return "card_bg_se"
+        case "GR": return "card_bg_gr"
+        case "TR": return "card_bg_tr"
+        case "AE": return "card_bg_ae"
+        case "VN": return "card_bg_vn"
+        case "ID": return "card_bg_id"
+        case "NZ": return "card_bg_nz"
         default: return nil
         }
     }
