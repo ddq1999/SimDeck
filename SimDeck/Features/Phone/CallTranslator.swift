@@ -192,9 +192,11 @@ final class CallTranslator: ObservableObject {
             guard !Task.isCancelled, let self, self.isLiveActive else { return }
             do {
                 let translated = try await self.translateText(snippet, targetLanguage: target)
+                guard !Task.isCancelled, self.isLiveActive else { return }
                 self.lastTranslatedSnapshot = text
                 self.liveTranslation = translated
             } catch {
+                guard !Task.isCancelled, self.isLiveActive else { return }
                 self.statusText = "翻译接口异常：\(error.localizedDescription)"
             }
         }
@@ -218,17 +220,25 @@ final class CallTranslator: ObservableObject {
         request.shouldReportPartialResults = false
 
         return try await withCheckedThrowingContinuation { continuation in
+            let resumeLock = NSLock()
             var resumed = false
+            @Sendable func finish(_ result: Result<String, Error>) {
+                resumeLock.lock()
+                guard !resumed else {
+                    resumeLock.unlock()
+                    return
+                }
+                resumed = true
+                resumeLock.unlock()
+                continuation.resume(with: result)
+            }
             recognizer.recognitionTask(with: request) { result, error in
-                if resumed { return }
                 if let error {
-                    resumed = true
-                    continuation.resume(throwing: error)
+                    finish(.failure(error))
                     return
                 }
                 if let result, result.isFinal {
-                    resumed = true
-                    continuation.resume(returning: result.bestTranscription.formattedString)
+                    finish(.success(result.bestTranscription.formattedString))
                 }
             }
         }

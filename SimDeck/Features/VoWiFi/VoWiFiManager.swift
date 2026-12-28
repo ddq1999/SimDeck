@@ -287,10 +287,16 @@ final class VoWiFiManager: ObservableObject {
                     log: log
                 )
                 do {
-                    guard !Task.isCancelled && self.isEnabled else { return }
+                    guard !Task.isCancelled && self.isEnabled else {
+                        session.close()
+                        self.activeSession = nil
+                        return
+                    }
                     let reg = try await ims.register()
                     guard !Task.isCancelled && self.isEnabled else {
                         ims.stopIncomingListener()
+                        session.close()
+                        self.activeSession = nil
                         return
                     }
                     self.imsRegistration = reg
@@ -365,7 +371,13 @@ final class VoWiFiManager: ObservableObject {
                         }
                     }
                 } catch {
+                    ims.stopIncomingListener()
+                    session.close()
+                    if self.activeSession === session {
+                        self.activeSession = nil
+                    }
                     if Task.isCancelled || !self.isEnabled { return }
+                    self.isEnabled = false
                     self.failedStage = .ims
                     self.activeStage = nil
                     self.statusSummary = "ESP 隧道已通，但 IMS 注册失败：\(error.localizedDescription)"

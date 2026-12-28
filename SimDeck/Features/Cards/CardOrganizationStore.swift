@@ -147,9 +147,18 @@ final class CardOrganizationStore: ObservableObject {
             saveCardGroups()
         }
         if let orderedIDs, orderedCardIDs.isEmpty && !orderedIDs.isEmpty {
-            orderedCardIDs = orderedIDs
+            orderedCardIDs = Self.dedupOrderedIDs(orderedIDs)
             UserDefaults.standard.set(orderedCardIDs, forKey: Keys.orderedIDs)
         }
+    }
+
+    static func dedupOrderedIDs(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for id in ids where !id.isEmpty && seen.insert(id).inserted {
+            result.append(id)
+        }
+        return result
     }
 
     private func saveGroups() {

@@ -92,7 +92,7 @@ final class UserspaceESPTunnel {
         let authData = espPacket.prefix(espPacket.count - icvLen)
         let icv = espPacket.suffix(icvLen)
         let expected = IKEv2Keys.computeICV(alg: integAlg, key: intKeyIn, data: authData)
-        guard icv == expected else {
+        guard Self.constantTimeEqual(icv, expected) else {
             throw IKEv2CryptoError.icvMismatch
         }
 
@@ -109,5 +109,14 @@ final class UserspaceESPTunnel {
         }
         let payload = plaintext.prefix(plaintext.count - padLen - 2)
         return (Data(payload), nextHeader)
+    }
+
+    static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(lhs, rhs) {
+            diff |= (a ^ b)
+        }
+        return diff == 0
     }
 }

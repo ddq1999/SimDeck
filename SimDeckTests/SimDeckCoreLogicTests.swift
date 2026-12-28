@@ -63,4 +63,48 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertEqual(valid?.matchingID, "MATCH123")
         XCTAssertEqual(valid?.confirmationCodeRequired, true)
     }
+
+    func testSMSConversationsIsolateByPLMNWhenRecipientEmpty() {
+        let store = SMSStore(defaults: testDefaults)
+        store.append(SMSMessage(peer: "Bank", body: "uk", direction: .incoming, status: "已收到", plmn: "23415", recipient: ""))
+        store.append(SMSMessage(peer: "Bank", body: "de", direction: .incoming, status: "已收到", plmn: "26202", recipient: ""))
+        XCTAssertEqual(store.conversations.count, 2)
+        store.deleteConversation(id: "Bank|23415")
+        XCTAssertEqual(store.messages.count, 1)
+        XCTAssertEqual(store.messages.first?.plmn, "26202")
+    }
+
+    func testDedupOrderedIDsPreservesFirstOccurrence() {
+        let result = CardOrganizationStore.dedupOrderedIDs(["A", "B", "", "A", "C", "B"])
+        XCTAssertEqual(result, ["A", "B", "C"])
+    }
+
+    func testConstantTimeEqualAndESPTunnelRejectsTamperedICV() throws {
+        XCTAssertTrue(UserspaceESPTunnel.constantTimeEqual(Data([1, 2, 3]), Data([1, 2, 3])))
+        XCTAssertFalse(UserspaceESPTunnel.constantTimeEqual(Data([1, 2, 3]), Data([1, 2, 4])))
+        XCTAssertFalse(UserspaceESPTunnel.constantTimeEqual(Data([1, 2]), Data([1, 2, 3])))
+
+        let key = Data(repeating: 0x11, count: 32)
+        let intKey = Data(repeating: 0x22, count: 32)
+        let tunnel = UserspaceESPTunnel(
+            initiatorSPI: Data([0x01, 0x02, 0x03, 0x04]),
+            responderSPI: Data([0x05, 0x06, 0x07, 0x08]),
+            encKeyOut: key,
+            intKeyOut: intKey,
+            encKeyIn: key,
+            intKeyIn: intKey,
+            integAlg: 12,
+            innerIPv4: "10.0.0.1",
+            pcscfAddresses: [],
+            dnsAddresses: []
+        )
+        let payload = Data("hello-esp".utf8)
+        var esp = try tunnel.encapsulate(ipPacket: payload, nextHeader: 4)
+        let decapped = try tunnel.decapsulate(espPacket: esp)
+        XCTAssertEqual(decapped.payload, payload)
+        XCTAssertEqual(decapped.nextHeader, 4)
+
+        esp[esp.count - 1] ^= 0xFF
+        XCTAssertThrowsError(try tunnel.decapsulate(espPacket: esp))
+    }
 }

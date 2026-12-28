@@ -170,8 +170,13 @@ final class G711RTPEngine: @unchecked Sendable {
         }
         lock.unlock()
 
-        DispatchQueue.global(qos: .userInteractive).async {
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             for (idx, pkt) in packets.enumerated() {
+                guard let self else { return }
+                self.lock.lock()
+                let stillRunning = self.isRunning
+                self.lock.unlock()
+                guard stillRunning else { return }
                 cb(pkt)
                 if idx < 6 {
                     Thread.sleep(forTimeInterval: 0.02)

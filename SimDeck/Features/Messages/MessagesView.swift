@@ -89,6 +89,7 @@ struct MessagesView: View {
                                 SMSThreadView(
                                     peer: conv.peer,
                                     recipient: conv.recipient,
+                                    plmn: conv.plmn,
                                     recipientDisplay: lineBadge.isEmpty ? conv.recipientDisplay : lineBadge,
                                     voWiFiManager: voWiFiManager,
                                     smsStore: smsStore
@@ -393,6 +394,7 @@ private struct SMSThreadView: View {
     @EnvironmentObject private var container: AppContainer
     let peer: String
     let recipient: String
+    let plmn: String
     let recipientDisplay: String
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
@@ -401,8 +403,12 @@ private struct SMSThreadView: View {
     @State private var replyText = ""
 
     private var threadMessages: [SMSMessage] {
-        smsStore.messages
-            .filter { $0.peer == peer && ($0.recipient == recipient || recipient.isEmpty) }
+        let targetKey = recipient.isEmpty ? plmn : recipient
+        return smsStore.messages
+            .filter { msg in
+                let msgKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
+                return msg.peer == peer && (targetKey.isEmpty || msgKey == targetKey)
+            }
             .sorted { $0.timestamp < $1.timestamp }
     }
 

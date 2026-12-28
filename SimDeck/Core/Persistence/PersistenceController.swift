@@ -20,13 +20,4 @@ enum PersistenceController {
             return .failure(error)
         }
     }
-
-    static func makeContainer(inMemory: Bool = false) -> ModelContainer {
-        switch makeContainerResult(inMemory: inMemory) {
-        case .success(let container):
-            return container
-        case .failure(let error):
-            fatalError("Failed to create SwiftData ModelContainer: \(error)")
-        }
-    }
 }

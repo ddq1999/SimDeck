@@ -80,8 +80,9 @@ final class LinkedAccountsStore: ObservableObject {
         var changed = false
         for (cardKey, items) in incoming {
             var current = storage[cardKey] ?? []
-            let existingIDs = Set(current.map(\.id))
+            var existingIDs = Set(current.map(\.id))
             for item in items where !existingIDs.contains(item.id) {
+                existingIDs.insert(item.id)
                 current.append(item)
                 changed = true
             }

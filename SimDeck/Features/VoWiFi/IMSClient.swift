@@ -152,7 +152,8 @@ final class IMSClient: @unchecked Sendable {
     private var rpMsgRef: UInt8 = 0
     private var onIncomingSMS: (@Sendable (String, String) -> Void)?
     private var onCallStateChanged: (@Sendable (VoWiFiCallState) -> Void)?
-    private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?)] = [:]
+    private let rxStateLock = NSLock()
+    private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?, createdAt: Date)] = [:]
     private var recentSMSFingerprints: [String: Date] = [:]
 
     // Active VoWiFi voice call state (SIP INVITE + SDP + G.711 RTP)
@@ -763,7 +764,23 @@ final class IMSClient: @unchecked Sendable {
         activeAssociatedURI = associatedURI
         activeServiceRoute = serviceRoute
         activeSecurityVerify = securityVerify
+        gmLock.lock()
         activeGm = gm
+        gmLock.unlock()
+    }
+
+    private func currentViaPort() -> UInt16 {
+        gmLock.lock()
+        let port = activeGm != nil ? clientPortS : localPort
+        gmLock.unlock()
+        return port
+    }
+
+    private func snapshotActiveGm() -> GmIPsecParams? {
+        gmLock.lock()
+        let gm = activeGm
+        gmLock.unlock()
+        return gm
     }
 
     private func nextCSeq() -> Int {
@@ -936,7 +953,7 @@ final class IMSClient: @unchecked Sendable {
     func sendSubscribeReg() async {
         guard !activePCSCFIP.isEmpty else { return }
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredIdentityURI()
         cseqLock.lock()
@@ -992,6 +1009,10 @@ final class IMSClient: @unchecked Sendable {
         self.onCallStateChanged = nil
         clearCallState()
         session.setIncomingESPHandler(nil)
+        rxStateLock.lock()
+        ipv6FragBuffers.removeAll()
+        recentSMSFingerprints.removeAll()
+        rxStateLock.unlock()
     }
 
     private func withCallLock<T>(_ body: () -> T) -> T {
@@ -1046,7 +1067,7 @@ final class IMSClient: @unchecked Sendable {
         let newBranch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let rtpPort = UInt16(Int.random(in: 16384...32760) & ~1)
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
         let prefURI = preferredSMSIdentityURI()
         let reqURI = "sip:\(cleanDest)@\(activeHomeDomain);user=phone"
         let fromHeader = "<\(prefURI)>;tag=\(newFromTag)"
@@ -1149,7 +1170,7 @@ final class IMSClient: @unchecked Sendable {
         let cb = snap.cb
 
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
         let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: localRTP, answerCodec: codec)
         let sdpData = Data(sdp.utf8)
 
@@ -1213,7 +1234,7 @@ final class IMSClient: @unchecked Sendable {
         let cb = snap.cb
 
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
 
         if isIncoming && !connected, let incomingHeaders {
             var lines = ["SIP/2.0 486 Busy Here"]
@@ -1564,7 +1585,7 @@ final class IMSClient: @unchecked Sendable {
         let rpData = SMSPDU.buildRPDataMS2Net(msgRef: rpMsgRef, tpdu: tpdu, smsc: smsc)
 
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredSMSIdentityURI()
         let reqURI = smsc.isEmpty ? "sip:\(activeHomeDomain)" : "sip:\(smsc)@\(activeHomeDomain);user=phone"
@@ -1705,7 +1726,17 @@ final class IMSClient: @unchecked Sendable {
         let ident = (UInt32(b[4]) << 24) | (UInt32(b[5]) << 16) | (UInt32(b[6]) << 8) | UInt32(b[7])
         let chunk = p6.payload.subdata(in: 8..<p6.payload.count)
 
-        var entry = ipv6FragBuffers[ident] ?? (nextHeader: origNH, parts: [:], totalLen: nil)
+        let now = Date()
+        rxStateLock.lock()
+        defer { rxStateLock.unlock() }
+        if ipv6FragBuffers.count >= 32 {
+            ipv6FragBuffers = ipv6FragBuffers.filter { now.timeIntervalSince($0.value.createdAt) < 15 }
+            if ipv6FragBuffers.count >= 32,
+               let oldest = ipv6FragBuffers.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                ipv6FragBuffers.removeValue(forKey: oldest)
+            }
+        }
+        var entry = ipv6FragBuffers[ident] ?? (nextHeader: origNH, parts: [:], totalLen: nil, createdAt: now)
         entry.parts[offset] = chunk
         if !more {
             entry.totalLen = offset + chunk.count
@@ -1737,7 +1768,7 @@ final class IMSClient: @unchecked Sendable {
         let rawSIP: Data?
         if activeUseIPv6, let parsed6 = IPv6UDPPacket.parsePacket(innerIP) {
             guard let p6 = reassembleIPv6IfNeeded(parsed6) else { return }
-            if p6.nextHeader == 50, let gm = activeGm, let innerUDP = try? gm.unwrapESP(espPacket: p6.payload), innerUDP.count > 8 {
+            if p6.nextHeader == 50, let gm = snapshotActiveGm(), let innerUDP = try? gm.unwrapESP(espPacket: p6.payload), innerUDP.count > 8 {
                 rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
             } else if p6.nextHeader == 17, p6.payload.count > 8 {
                 let dstP = (UInt16(p6.payload[2]) << 8) | UInt16(p6.payload[3])
@@ -1758,7 +1789,7 @@ final class IMSClient: @unchecked Sendable {
                 log("   [IMS RX] 未处理的 IPv6 nextHeader=\(p6.nextHeader) (\(p6.payload.count)B)")
                 rawSIP = nil
             }
-        } else if let raw = IPv4UDPPacket.parseRawIPv4(innerIP), raw.proto == 50, let gm = activeGm,
+        } else if let raw = IPv4UDPPacket.parseRawIPv4(innerIP), raw.proto == 50, let gm = snapshotActiveGm(),
                   let innerUDP = try? gm.unwrapESP(espPacket: raw.payload), innerUDP.count > 8 {
             rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
         } else if let udp = IPv4UDPPacket.parse(innerIP) {
@@ -1892,8 +1923,13 @@ final class IMSClient: @unchecked Sendable {
                     if let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
                         let fp = "\(rp.msgRef)|\(sms.sender)|\(sms.text)"
                         let now = Date()
+                        rxStateLock.lock()
+                        if recentSMSFingerprints.count >= 200 {
+                            recentSMSFingerprints = recentSMSFingerprints.filter { now.timeIntervalSince($0.value) < 300 }
+                        }
                         let isDuplicate = recentSMSFingerprints[fp].map { now.timeIntervalSince($0) < 300 } ?? false
                         recentSMSFingerprints[fp] = now
+                        rxStateLock.unlock()
                         if !isDuplicate {
                             log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
                             onIncomingSMS?(sms.sender, sms.text)
@@ -2105,7 +2141,7 @@ final class IMSClient: @unchecked Sendable {
 
     private func sendCallACK(callID: String, remoteTarget: String, fromHdr: String, toHdr: String, cseq: Int, route: String?, branch: String? = nil) {
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
         let viaBranch = (branch?.isEmpty == false) ? branch! : "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         var lines = [
             "ACK \(remoteTarget) SIP/2.0",
@@ -2157,7 +2193,7 @@ final class IMSClient: @unchecked Sendable {
     private func sendRPAck(msgRef: UInt8, replyToHeader: String?, callIDHeader: String?) {
         let ack = SMSPDU.buildRPAckMS2Net(msgRef: msgRef)
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
-        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaPort = currentViaPort()
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredIdentityURI()
         let reqURI: String

@@ -114,16 +114,20 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             self.bytesWritten = 0
             self.remoteQueue.removeAll(keepingCapacity: true)
             self.localQueue.removeAll(keepingCapacity: true)
-        }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isRecording = true
-            self.recordingDuration = 0
-            self.durationTimer?.invalidate()
-            self.durationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    self?.recordingDuration += 1
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let stillActive = self.recordingFlag
+                self.stateLock.unlock()
+                guard stillActive else { return }
+                self.isRecording = true
+                self.recordingDuration = 0
+                self.durationTimer?.invalidate()
+                self.durationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.recordingDuration += 1
+                    }
                 }
             }
         }

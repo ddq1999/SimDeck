@@ -60,9 +60,10 @@ final class SMSTemplateStore: ObservableObject {
     }
 
     func mergeAll(_ incoming: [SMSTemplateItem]) {
-        let existingIDs = Set(templates.map(\.id))
+        var existingIDs = Set(templates.map(\.id))
         var changed = false
         for item in incoming where !existingIDs.contains(item.id) {
+            existingIDs.insert(item.id)
             templates.append(item)
             changed = true
         }

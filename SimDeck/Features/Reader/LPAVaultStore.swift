@@ -100,9 +100,10 @@ final class LPAVaultStore: ObservableObject {
     }
 
     func mergeAll(_ incoming: [LPAVaultItem]) {
-        let existingIDs = Set(items.map(\.id))
+        var existingIDs = Set(items.map(\.id))
         var changed = false
         for item in incoming where !existingIDs.contains(item.id) {
+            existingIDs.insert(item.id)
             items.append(item)
             changed = true
         }

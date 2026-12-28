@@ -740,6 +740,13 @@ final class IKEv2Session {
     }
 
     func close() {
+        espLock.lock()
+        espWaiter = nil
+        espBuffer.removeAll()
+        incomingESPHandler = nil
+        onConnectionClosed = nil
+        espPumpStarted = false
+        espLock.unlock()
         connection?.cancel()
         connection = nil
     }
@@ -824,7 +831,7 @@ final class IKEv2Session {
         let authPart = packet.prefix(packet.count - icvLen)
         let icv = packet.suffix(icvLen)
         let expected = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAr, data: authPart)
-        guard icv == expected else {
+        guard UserspaceESPTunnel.constantTimeEqual(icv, expected) else {
             throw IKEv2CryptoError.icvMismatch
         }
 
