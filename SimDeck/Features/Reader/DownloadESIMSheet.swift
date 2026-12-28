@@ -6,10 +6,15 @@ import UIKit
 struct DownloadESIMSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var usbReader: USBSmartCardReaderManager
+    @ObservedObject private var vault = LPAVaultStore.shared
+
+    var initialLPA: String = ""
+    var initialConfirmationCode: String = ""
 
     @State private var lpaInput = ""
     @State private var confirmationCode = ""
     @State private var showingScanner = false
+    @State private var showingSaveToVault = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var photoScanMessage: String?
 
@@ -32,6 +37,23 @@ struct DownloadESIMSheet: View {
                         Label("从相册选择二维码图片", systemImage: "photo.on.rectangle")
                     }
                     .disabled(usbReader.isDownloading)
+
+                    let unusedVault = vault.items.filter { !$0.isUsed }
+                    if !unusedVault.isEmpty {
+                        Menu {
+                            ForEach(unusedVault) { item in
+                                Button {
+                                    lpaInput = item.lpaString
+                                    confirmationCode = item.confirmationCode
+                                } label: {
+                                    Text("\(item.flagEmoji) \(item.title)")
+                                }
+                            }
+                        } label: {
+                            Label("从激活码库选取（\(unusedVault.count)）", systemImage: "tray.full")
+                        }
+                        .disabled(usbReader.isDownloading)
+                    }
 
                     if let photoScanMessage {
                         Text(photoScanMessage)
@@ -56,6 +78,13 @@ struct DownloadESIMSheet: View {
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         }
+                        Button {
+                            showingSaveToVault = true
+                        } label: {
+                            Label("先存入未启用激活码库", systemImage: "tray.and.arrow.down")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .disabled(usbReader.isDownloading)
                     } else if !lpaInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text("格式应为 LPA:1$SM-DP+地址$激活码")
                             .font(.caption)
@@ -151,6 +180,15 @@ struct DownloadESIMSheet: View {
             }
             .onAppear {
                 usbReader.resetDownloadState()
+                if !initialLPA.isEmpty && lpaInput.isEmpty {
+                    lpaInput = initialLPA
+                }
+                if !initialConfirmationCode.isEmpty && confirmationCode.isEmpty {
+                    confirmationCode = initialConfirmationCode
+                }
+            }
+            .sheet(isPresented: $showingSaveToVault) {
+                AddLPAVaultItemSheet(initialLPA: lpaInput, initialConfirmationCode: confirmationCode)
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }

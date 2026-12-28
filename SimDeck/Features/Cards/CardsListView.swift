@@ -11,12 +11,16 @@ struct CardsListView: View {
     @State private var showingAddCard = false
     @State private var showingBackupSheet = false
     @State private var showingAnalyticsSheet = false
+    @State private var showingLPAVault = false
+    @State private var showingGroupManager = false
+    @State private var showingReorderSheet = false
     @State private var editingMetaCard: SimCardRecord?
     @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
     @State private var deletingCard: SimCardRecord?
     @State private var keepAliveRefreshToken = 0
     @State private var activeFilter: CardFilter = .all
+    @State private var activeGroup: String = ""
     @State private var sortOption: CardSortOption = .expirySoonest
     @State private var copiedToast: String?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
@@ -24,6 +28,7 @@ struct CardsListView: View {
     @ObservedObject private var visualStore = CardVisualStore.shared
     @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var orgStore = CardOrganizationStore.shared
     private let successHaptic = UINotificationFeedbackGenerator()
 
     private enum CardFilter: String, CaseIterable {
@@ -32,6 +37,7 @@ struct CardsListView: View {
 
     private enum CardSortOption: String, CaseIterable, Identifiable {
         case expirySoonest = "到期最近"
+        case customOrder = "自定义排序"
         case newest = "最近添加"
         case country = "按国家/地区"
         case name = "按昵称"
@@ -60,6 +66,9 @@ struct CardsListView: View {
                 return d < 0
             }
         }
+        if !activeGroup.isEmpty {
+            result = result.filter { orgStore.group(for: $0.id) == activeGroup }
+        }
         if !q.isEmpty {
             result = result.filter { card in
                 let meta = metadataStore.metadata(for: card.iccid)
@@ -76,6 +85,8 @@ struct CardsListView: View {
         switch sortOption {
         case .expirySoonest:
             result.sort { ($0.daysUntilExpiry ?? Int.max) < ($1.daysUntilExpiry ?? Int.max) }
+        case .customOrder:
+            result = orgStore.sortCardsByCustomOrder(result)
         case .newest:
             result.sort { $0.createdAt > $1.createdAt }
         case .country:
@@ -109,6 +120,10 @@ struct CardsListView: View {
                         SimDeckAdaptiveContainer(maxWidth: 1120) {
                             VStack(alignment: .leading, spacing: 16) {
                                 summaryStrip
+
+                                if orgStore.hasAnyAssignedGroup {
+                                    groupFilterStrip
+                                }
 
                                 HStack {
                                     Text(activeFilter == .all ? "全部卡片 (\(filteredCards.count))" : "筛选结果 (\(filteredCards.count))")
@@ -201,6 +216,29 @@ struct CardsListView: View {
                                                 } label: {
                                                     Label("更换卡面背景", systemImage: "photo.on.rectangle.angled")
                                                 }
+                                                Menu {
+                                                    Button {
+                                                        orgStore.setGroup("", for: card.id)
+                                                    } label: {
+                                                        Label("未分组", systemImage: orgStore.group(for: card.id).isEmpty ? "checkmark" : "circle")
+                                                    }
+                                                    ForEach(orgStore.allAvailableGroups, id: \.self) { g in
+                                                        Button {
+                                                            orgStore.setGroup(g, for: card.id)
+                                                        } label: {
+                                                            Label(g, systemImage: orgStore.group(for: card.id) == g ? "checkmark" : "folder")
+                                                        }
+                                                    }
+                                                    Divider()
+                                                    Button {
+                                                        showingGroupManager = true
+                                                    } label: {
+                                                        Label("新建/管理分组…", systemImage: "folder.badge.plus")
+                                                    }
+                                                } label: {
+                                                    let curG = orgStore.group(for: card.id)
+                                                    Label(curG.isEmpty ? "设置分组" : "分组：\(curG)", systemImage: "folder")
+                                                }
                                                 if !card.iccid.isEmpty {
                                                     Button {
                                                         editingMetaCard = card
@@ -260,6 +298,27 @@ struct CardsListView: View {
                             }
 
                             Button {
+                                showingLPAVault = true
+                            } label: {
+                                Label("未启用 eSIM 库 & LPA 解析", systemImage: "tray.full")
+                            }
+
+                            Button {
+                                showingGroupManager = true
+                            } label: {
+                                Label("管理卡片分组", systemImage: "folder")
+                            }
+
+                            Button {
+                                sortOption = .customOrder
+                                showingReorderSheet = true
+                            } label: {
+                                Label("自定义排序卡片", systemImage: "arrow.up.arrow.down.square")
+                            }
+
+                            Divider()
+
+                            Button {
                                 privacyManager.isPrivacyMaskEnabled.toggle()
                             } label: {
                                 Label(
@@ -300,6 +359,15 @@ struct CardsListView: View {
             }
             .sheet(isPresented: $showingAnalyticsSheet) {
                 CardsAnalyticsView(cards: cards)
+            }
+            .sheet(isPresented: $showingLPAVault) {
+                LPAVaultView()
+            }
+            .sheet(isPresented: $showingGroupManager) {
+                CardGroupManagerSheet()
+            }
+            .sheet(isPresented: $showingReorderSheet) {
+                CardReorderSheet(allCards: cards)
             }
             .sheet(isPresented: $showingBackupSheet) {
                 SimDeckBackupSheet(cards: cards)
@@ -352,6 +420,7 @@ struct CardsListView: View {
                     let deletedID = card.id
                     container.reminderScheduler.cancelReminder(for: deletedID)
                     CardVisualStore.shared.removeAllData(for: deletedID)
+                    CardOrganizationStore.shared.removeCard(id: deletedID)
                     CarrierIconStore.shared.clearIcon(forKey: deletedID.uuidString)
                     KeepAliveHistoryStore.shared.clear(for: deletedID)
                     modelContext.delete(card)
@@ -361,6 +430,47 @@ struct CardsListView: View {
                 Text("确定删除「\(card.nickname)」及其账单和提醒记录吗？")
             }
         }
+    }
+
+    private var groupFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                groupPill(title: "全部", value: "")
+                ForEach(orgStore.allAvailableGroups, id: \.self) { g in
+                    groupPill(title: g, value: g)
+                }
+                Button {
+                    showingGroupManager = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func groupPill(title: String, value: String) -> some View {
+        let isSelected = activeGroup == value
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                activeGroup = value
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var summaryStrip: some View {

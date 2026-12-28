@@ -22,6 +22,9 @@ struct ReaderView: View {
     @State private var showVoWiFiDiagnostics = false
     @State private var showEPDGChecker = false
     @State private var showNotifications = false
+    @State private var showLPAVault = false
+    @State private var pendingVaultLPA = ""
+    @State private var pendingVaultCC = ""
     @State private var editingMetadataProfile: EUICCProfile?
     @State private var cardSyncToast: String?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
@@ -124,6 +127,15 @@ struct ReaderView: View {
                     .disabled(usbReader.isBusy)
 
                     Button {
+                        showLPAVault = true
+                    } label: {
+                        Image(systemName: "tray.full")
+                    }
+                    .accessibilityLabel("未启用激活码库")
+
+                    Button {
+                        pendingVaultLPA = ""
+                        pendingVaultCC = ""
                         showingScanner = true
                     } label: {
                         Image(systemName: "plus")
@@ -142,7 +154,21 @@ struct ReaderView: View {
                 }
             }
             .sheet(isPresented: $showingScanner) {
-                DownloadESIMSheet(usbReader: usbReader)
+                DownloadESIMSheet(
+                    usbReader: usbReader,
+                    initialLPA: pendingVaultLPA,
+                    initialConfirmationCode: pendingVaultCC
+                )
+            }
+            .sheet(isPresented: $showLPAVault) {
+                LPAVaultView { item in
+                    pendingVaultLPA = item.lpaString
+                    pendingVaultCC = item.confirmationCode
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showingScanner = true
+                    }
+                }
             }
             .sheet(isPresented: $showVoWiFiConfig) {
                 VoWiFiConfigSheet(voWiFiManager: voWiFiManager, identity: usbReader.usimIdentity)

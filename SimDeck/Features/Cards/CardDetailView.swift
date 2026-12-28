@@ -17,6 +17,8 @@ struct CardDetailView: View {
     @ObservedObject private var visualStore = CardVisualStore.shared
     @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var orgStore = CardOrganizationStore.shared
+    @State private var showGroupManager = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -128,6 +130,36 @@ struct CardDetailView: View {
                 )) {
                     ForEach(SimCardKind.allCases) { item in
                         Text(item.displayName).tag(item)
+                    }
+                }
+                LabeledContent("卡片分组") {
+                    Menu {
+                        Button {
+                            orgStore.setGroup("", for: card.id)
+                        } label: {
+                            Label("未分组", systemImage: orgStore.group(for: card.id).isEmpty ? "checkmark" : "circle")
+                        }
+                        ForEach(orgStore.allAvailableGroups, id: \.self) { g in
+                            Button {
+                                orgStore.setGroup(g, for: card.id)
+                            } label: {
+                                Label(g, systemImage: orgStore.group(for: card.id) == g ? "checkmark" : "folder")
+                            }
+                        }
+                        Divider()
+                        Button {
+                            showGroupManager = true
+                        } label: {
+                            Label("新建/管理分组…", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        let current = orgStore.group(for: card.id)
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.caption)
+                            Text(current.isEmpty ? "未分组" : current)
+                                .font(.subheadline)
+                        }
                     }
                 }
                 CountryInputRow(
@@ -370,6 +402,9 @@ struct CardDetailView: View {
         }
         .sheet(isPresented: $showingAddBill) {
             AddBillSheet(card: card)
+        }
+        .sheet(isPresented: $showGroupManager) {
+            CardGroupManagerSheet()
         }
     }
 
