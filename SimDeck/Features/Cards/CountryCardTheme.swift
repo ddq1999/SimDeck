@@ -481,21 +481,21 @@ struct CountryCardArtwork: View {
                         .frame(width: w, height: h)
                         .clipped()
 
-                    // Subtle top/bottom atmospheric scrim for crisp readability without muting the landmark art
+                    // Very light atmospheric edge vignette so landmark art stays vivid edge-to-edge
                     if !CountryCardTheme.usesLightBackground(themeKey: themeKey) {
                         LinearGradient(
                             colors: [
-                                Color.black.opacity(0.24),
+                                Color.black.opacity(0.14),
                                 Color.clear,
-                                Color.black.opacity(0.18),
-                                Color.black.opacity(0.50)
+                                Color.clear,
+                                Color.black.opacity(0.24)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     } else {
                         LinearGradient(
-                            colors: [Color.clear, Color.clear, Color.black.opacity(0.28)],
+                            colors: [Color.clear, Color.clear, Color.black.opacity(0.14)],
                             startPoint: .top,
                             endPoint: .bottom
                         )

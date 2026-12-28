@@ -765,26 +765,21 @@ struct PhysicalSimCardView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 10)
+                .padding(.top, 22)
+                .padding(.bottom, 8)
+                .shadow(color: Color.black.opacity(0.48), radius: 2.5, x: 0, y: 1)
                 .background(
-                    ZStack {
-                        LinearGradient(
-                            colors: [Color.black.opacity(0.36), Color.black.opacity(0.68)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        Rectangle()
-                            .fill(.ultraThinMaterial)
-                            .opacity(0.45)
-                            .environment(\.colorScheme, .dark)
-                    }
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: Color.black.opacity(0.14), location: 0.28),
+                            .init(color: Color.black.opacity(0.40), location: 0.68),
+                            .init(color: Color.black.opacity(0.56), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 )
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.14))
-                        .frame(height: 0.5)
-                }
 
                 // Bottom edge glowing keep-alive progress bar
                 GeometryReader { geo in
