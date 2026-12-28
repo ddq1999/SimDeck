@@ -217,6 +217,11 @@ struct DownloadESIMSheet: View {
     }
 
     private func decodeQRCode(from item: PhotosPickerItem) async {
+        defer {
+            Task { @MainActor in
+                selectedPhotoItem = nil
+            }
+        }
         do {
             guard let data = try await item.loadTransferable(type: Data.self),
                   let uiImage = UIImage(data: data),
@@ -245,12 +250,10 @@ struct DownloadESIMSheet: View {
                 } else {
                     photoScanMessage = "未在图片中识别到二维码，请确认图片清晰且包含完整二维码。"
                 }
-                selectedPhotoItem = nil
             }
         } catch {
             await MainActor.run {
                 photoScanMessage = "读取相册图片失败：\(error.localizedDescription)"
-                selectedPhotoItem = nil
             }
         }
     }

@@ -21,6 +21,8 @@ struct CardDetailView: View {
     @ObservedObject private var linkedStore = LinkedAccountsStore.shared
     @State private var showGroupManager = false
     @State private var showAddLinkedAccount = false
+    @State private var deletingLinkedAccount: LinkedAccountItem?
+    @State private var reminderDebounceTask: Task<Void, Never>?
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -56,6 +58,7 @@ struct CardDetailView: View {
                         refreshToken: keepAliveStore.revision,
                         heightOverride: 186,
                         showKeepAliveButton: false,
+                        showPrivacyToggle: false,
                         onKeepAlive: {}
                     )
                 }
@@ -201,6 +204,9 @@ struct CardDetailView: View {
                             .font(.footnote.monospaced())
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .onChange(of: card.iccid) { _, _ in
+                                syncMetadataFromCard()
+                            }
                     }
                 }
             }
@@ -265,7 +271,12 @@ struct CardDetailView: View {
                                 if digits != newVal { leadDaysText = digits }
                                 if let d = Int(digits), d >= 1, d <= 365 {
                                     card.reminderLeadDays = d
-                                    Task { await container.reminderScheduler.scheduleReminder(for: card) }
+                                    reminderDebounceTask?.cancel()
+                                    reminderDebounceTask = Task {
+                                        try? await Task.sleep(nanoseconds: 500_000_000)
+                                        guard !Task.isCancelled else { return }
+                                        await container.reminderScheduler.scheduleReminder(for: card)
+                                    }
                                 }
                             }
                     }
@@ -376,9 +387,9 @@ struct CardDetailView: View {
                             }
                             Spacer()
                         }
-                        .swipeActions(edge: .trailing) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                linkedStore.delete(id: acc.id, from: card.id)
+                                deletingLinkedAccount = acc
                             } label: {
                                 Label("删除", systemImage: "trash")
                             }
@@ -403,7 +414,7 @@ struct CardDetailView: View {
         }
         .navigationTitle(card.nickname)
         .onAppear {
-            _ = keepAliveStore.timestamps(for: card.id)
+            keepAliveStore.migrateLegacyIfNeeded(for: card.id)
             cycleDaysText = String(max(1, card.renewalCycleDays))
             leadDaysText = String(max(1, card.reminderLeadDays))
             if iconStore.iconURL(forKey: card.id.uuidString) == nil, !card.carrier.isEmpty {
@@ -414,6 +425,27 @@ struct CardDetailView: View {
                         countryCode: card.countryCode
                     )
                 }
+            }
+        }
+        .onDisappear {
+            reminderDebounceTask?.cancel()
+            reminderDebounceTask = nil
+        }
+        .confirmationDialog(
+            "删除绑定账号记录？",
+            isPresented: Binding(
+                get: { deletingLinkedAccount != nil },
+                set: { if !$0 { deletingLinkedAccount = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: deletingLinkedAccount
+        ) { acc in
+            Button("删除「\(acc.service)」", role: .destructive) {
+                linkedStore.delete(id: acc.id, from: card.id)
+                deletingLinkedAccount = nil
+            }
+            Button("取消", role: .cancel) {
+                deletingLinkedAccount = nil
             }
         }
         .sheet(isPresented: $showAppearancePicker) {
@@ -484,7 +516,9 @@ struct CardDetailView: View {
     private func deleteBills(at offsets: IndexSet) {
         let sorted = card.bills.sorted(by: { $0.date > $1.date })
         for idx in offsets {
-            modelContext.delete(sorted[idx])
+            let bill = sorted[idx]
+            bill.card = nil
+            modelContext.delete(bill)
         }
     }
 }
@@ -498,6 +532,14 @@ private struct AddBillSheet: View {
     @State private var amountText = ""
     @State private var currency = "CNY"
     @State private var date = Date()
+
+    private var parsedAmount: Double? {
+        let normalized = amountText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let v = Double(normalized), v.isFinite, v > 0 else { return nil }
+        return v
+    }
 
     var body: some View {
         NavigationStack {
@@ -527,7 +569,7 @@ private struct AddBillSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        let value = Double(amountText) ?? 0
+                        guard let value = parsedAmount else { return }
                         let bill = CardBillRecord(
                             title: title.isEmpty ? "充值" : title,
                             amount: value,
@@ -538,7 +580,7 @@ private struct AddBillSheet: View {
                         modelContext.insert(bill)
                         dismiss()
                     }
-                    .disabled((Double(amountText) ?? 0) <= 0)
+                    .disabled(parsedAmount == nil)
                 }
             }
         }

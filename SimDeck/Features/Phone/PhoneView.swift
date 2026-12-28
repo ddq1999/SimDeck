@@ -18,6 +18,7 @@ struct PhoneView: View {
     @State private var showTranslatorSettings: Bool = false
     @State private var showLiveSystemTranslation: Bool = false
     @State private var showClearHistoryConfirm: Bool = false
+    @State private var suppressNextZeroTap: Bool = false
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
@@ -480,6 +481,10 @@ struct PhoneView: View {
                     HStack(spacing: 18) {
                         ForEach(keypadRows[rowIdx], id: \.digit) { key in
                             Button {
+                                if key.digit == "0" && suppressNextZeroTap {
+                                    suppressNextZeroTap = false
+                                    return
+                                }
                                 lightImpact.impactOccurred()
                                 dialedNumber.append(key.digit)
                             } label: {
@@ -500,10 +505,8 @@ struct PhoneView: View {
                             .simultaneousGesture(
                                 LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                                     if key.digit == "0" {
+                                        suppressNextZeroTap = true
                                         mediumImpact.impactOccurred()
-                                        if dialedNumber.hasSuffix("0") {
-                                            dialedNumber.removeLast()
-                                        }
                                         dialedNumber.append("+")
                                     }
                                 }

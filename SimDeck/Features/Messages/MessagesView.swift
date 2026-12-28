@@ -434,7 +434,7 @@ private struct SMSThreadView: View {
         return smsStore.messages
             .filter { msg in
                 let msgKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
-                return msg.peer == peer && (targetKey.isEmpty || msgKey == targetKey)
+                return msg.peer == peer && msgKey == targetKey
             }
             .sorted { $0.timestamp < $1.timestamp }
     }

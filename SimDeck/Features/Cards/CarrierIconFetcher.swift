@@ -21,6 +21,8 @@ final class CarrierIconStore: ObservableObject {
         return cache
     }()
     private let urlsStorageKey = "simdeck.carrier_icon_urls.v1"
+    private let clearedKeysStorageKey = "simdeck.carrier_icon_cleared.v1"
+    private var clearedKeys: Set<String> = []
 
     private let cacheDir: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -34,6 +36,9 @@ final class CarrierIconStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
             iconURLs = decoded
         }
+        if let cleared = UserDefaults.standard.stringArray(forKey: clearedKeysStorageKey) {
+            clearedKeys = Set(cleared)
+        }
     }
 
     func iconURL(forKey key: String) -> String? {
@@ -41,11 +46,19 @@ final class CarrierIconStore: ObservableObject {
     }
 
     func setIconURL(_ urlString: String, forKey key: String) {
+        clearedKeys.remove(key)
+        UserDefaults.standard.set(Array(clearedKeys), forKey: clearedKeysStorageKey)
         iconURLs[key] = urlString
         saveURLs()
     }
 
-    func clearIcon(forKey key: String) {
+    func clearIcon(forKey key: String, suppressAutoFetch: Bool = true) {
+        if suppressAutoFetch {
+            clearedKeys.insert(key)
+        } else {
+            clearedKeys.remove(key)
+        }
+        UserDefaults.standard.set(Array(clearedKeys), forKey: clearedKeysStorageKey)
         iconURLs.removeValue(forKey: key)
         saveURLs()
     }
@@ -133,6 +146,9 @@ final class CarrierIconStore: ObservableObject {
     /// Convenience helper: auto-fetch and cache the first matching App Store icon if none is set yet.
     @discardableResult
     func fetchAndAssignIfNeeded(forKey key: String, carrier: String, countryCode: String = "") async -> String? {
+        if clearedKeys.contains(key) {
+            return nil
+        }
         if let existing = iconURLs[key], !existing.isEmpty {
             _ = await loadImage(forURL: existing)
             return existing

@@ -960,6 +960,7 @@ struct CardAppearanceSheet: View {
             .onChange(of: selectedPhotoItem) { _, item in
                 guard let item else { return }
                 Task {
+                    defer { selectedPhotoItem = nil }
                     if let data = try? await item.loadTransferable(type: Data.self) {
                         visualStore.setCustomBackground(imageData: data, for: cardID)
                     }

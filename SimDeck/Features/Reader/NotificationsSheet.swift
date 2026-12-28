@@ -3,6 +3,7 @@ import SwiftUI
 struct NotificationsSheet: View {
     @ObservedObject var usbReader: USBSmartCardReaderManager
     @Environment(\.dismiss) private var dismiss
+    @State private var deletingNotification: EUICCNotificationRecord?
 
     var body: some View {
         NavigationStack {
@@ -49,6 +50,27 @@ struct NotificationsSheet: View {
                 if usbReader.connectedSlotName != nil {
                     await usbReader.refreshNotifications()
                 }
+            }
+            .confirmationDialog(
+                "删除此通知记录？",
+                isPresented: Binding(
+                    get: { deletingNotification != nil },
+                    set: { if !$0 { deletingNotification = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: deletingNotification
+            ) { item in
+                Button("删除通知 #\(item.seqNumber)", role: .destructive) {
+                    deletingNotification = nil
+                    Task { await usbReader.removeNotification(item) }
+                }
+                Button("取消", role: .cancel) {
+                    deletingNotification = nil
+                }
+            } message: { item in
+                Text(item.isOnCard && item.status == .pending
+                     ? "该通知尚未发送给运营商，删除后将从卡内一并清除且无法恢复。"
+                     : "将清除该通知记录（若仍在当前芯片内则同步从卡内删除）。")
             }
         }
     }
@@ -117,7 +139,7 @@ struct NotificationsSheet: View {
                         .disabled(anyBusy)
                     }
                     Button(role: .destructive) {
-                        Task { await usbReader.removeNotification(item) }
+                        deletingNotification = item
                     } label: {
                         Image(systemName: "trash")
                             .foregroundStyle(anyBusy ? Color.secondary : Color.red)

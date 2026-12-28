@@ -73,16 +73,29 @@ struct CardsListView: View {
             result = result.filter { orgStore.group(for: $0.id) == activeGroup }
         }
         if !q.isEmpty {
+            let qDigits = q.filter(\.isNumber)
             result = result.filter { card in
                 let meta = metadataStore.metadata(for: card.iccid)
+                let resolvedISO = CountryCardTheme.resolveISO(countryCode: card.countryCode, phone: card.phoneNumber, iccid: card.iccid)
+                let cnCountry = resolvedISO.map { CountryLookup.name(forISO: $0) } ?? ""
+                let enCountry = resolvedISO.map { CountryCardTheme.englishName(forISO: $0) } ?? ""
+                let digitMatch: Bool = {
+                    guard qDigits.count >= 3 else { return false }
+                    return card.phoneNumber.filter(\.isNumber).contains(qDigits) ||
+                        card.iccid.filter(\.isNumber).contains(qDigits) ||
+                        (meta?.phoneNumber.filter(\.isNumber).contains(qDigits) ?? false)
+                }()
                 return card.nickname.localizedCaseInsensitiveContains(q) ||
                     card.carrier.localizedCaseInsensitiveContains(q) ||
                     card.iccid.localizedCaseInsensitiveContains(q) ||
                     card.phoneNumber.localizedCaseInsensitiveContains(q) ||
                     card.countryCode.localizedCaseInsensitiveContains(q) ||
+                    (!cnCountry.isEmpty && cnCountry.localizedCaseInsensitiveContains(q)) ||
+                    (!enCountry.isEmpty && enCountry.localizedCaseInsensitiveContains(q)) ||
                     (meta?.nickname.localizedCaseInsensitiveContains(q) ?? false) ||
                     (meta?.carrier.localizedCaseInsensitiveContains(q) ?? false) ||
-                    (meta?.phoneNumber.localizedCaseInsensitiveContains(q) ?? false)
+                    (meta?.phoneNumber.localizedCaseInsensitiveContains(q) ?? false) ||
+                    digitMatch
             }
         }
         switch sortOption {
@@ -144,7 +157,12 @@ struct CardsListView: View {
                         fallbackTitle: card.nickname,
                         fallbackCarrier: card.carrier,
                         fallbackFlag: "",
-                        store: metadataStore
+                        store: metadataStore,
+                        onSave: { meta in
+                            if !meta.nickname.isEmpty { card.nickname = meta.nickname }
+                            if !meta.carrier.isEmpty { card.carrier = meta.carrier }
+                            if !meta.phoneNumber.isEmpty { card.phoneNumber = meta.phoneNumber }
+                        }
                     )
                 }
         }
@@ -205,7 +223,7 @@ struct CardsListView: View {
                     CardVisualStore.shared.removeAllData(for: deletedID)
                     CardOrganizationStore.shared.removeCard(id: deletedID)
                     LinkedAccountsStore.shared.clear(for: deletedID)
-                    CarrierIconStore.shared.clearIcon(forKey: deletedID.uuidString)
+                    CarrierIconStore.shared.clearIcon(forKey: deletedID.uuidString, suppressAutoFetch: false)
                     KeepAliveHistoryStore.shared.clear(for: deletedID)
                     modelContext.delete(card)
                     deletingCard = nil
@@ -695,6 +713,7 @@ struct PhysicalSimCardView: View {
     let refreshToken: Int
     var heightOverride: CGFloat? = nil
     var showKeepAliveButton: Bool = true
+    var showPrivacyToggle: Bool = true
     let onKeepAlive: () -> Void
 
     private var meta: ProfileMetadata? {
@@ -947,16 +966,18 @@ struct PhysicalSimCardView: View {
                                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(Color.white.opacity(0.94))
                                 .lineLimit(1)
-                            Button {
-                                visualStore.togglePhoneMask(for: card.id)
-                            } label: {
-                                Image(systemName: isPhoneMasked ? "eye.slash" : "eye")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(Color.white.opacity(0.75))
-                                    .padding(4)
-                                    .contentShape(Rectangle())
+                            if showPrivacyToggle {
+                                Button {
+                                    visualStore.togglePhoneMask(for: card.id)
+                                } label: {
+                                    Image(systemName: isPhoneMasked ? "eye.slash" : "eye")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Color.white.opacity(0.75))
+                                        .padding(4)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         } else {
                             Text("未填写号码")
                                 .font(.caption2)
@@ -1203,9 +1224,10 @@ private struct AddSimCardSheet: View {
     private func save() {
         let rawCountry = countryCode.trimmingCharacters(in: .whitespaces)
         let resolvedCountry = CountryLookup.iso(forCountryInput: rawCountry) ?? rawCountry.uppercased()
-        var resolvedPhone = phoneNumber.trimmingCharacters(in: .whitespaces)
-        if resolvedPhone.isEmpty, let dial = CountryLookup.callingCode(forISO: resolvedCountry) {
-            resolvedPhone = "+\(dial)  "
+        var resolvedPhone = phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dial = CountryLookup.callingCode(forISO: resolvedCountry),
+           resolvedPhone == "+\(dial)" {
+            resolvedPhone = ""
         }
         let card = SimCardRecord(
             nickname: nickname.trimmingCharacters(in: .whitespaces),

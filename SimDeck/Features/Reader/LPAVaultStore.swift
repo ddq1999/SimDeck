@@ -162,6 +162,7 @@ struct LPAVaultView: View {
     @State private var showingAddSheet = false
     @State private var showingParserSheet = false
     @State private var selectedItem: LPAVaultItem?
+    @State private var deletingItem: LPAVaultItem?
     @State private var copiedToast: String?
 
     private var filteredItems: [LPAVaultItem] {
@@ -263,9 +264,9 @@ struct LPAVaultView: View {
                                 .padding(.vertical, 2)
                             }
                             .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
-                                    vault.delete(id: item.id)
+                                    deletingItem = item
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
@@ -298,7 +299,7 @@ struct LPAVaultView: View {
                                 }
                                 Divider()
                                 Button(role: .destructive) {
-                                    vault.delete(id: item.id)
+                                    deletingItem = item
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
@@ -333,6 +334,25 @@ struct LPAVaultView: View {
                         Image(systemName: "plus")
                     }
                 }
+            }
+            .confirmationDialog(
+                "删除此 eSIM 激活码？",
+                isPresented: Binding(
+                    get: { deletingItem != nil },
+                    set: { if !$0 { deletingItem = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: deletingItem
+            ) { item in
+                Button("删除「\(item.title)」", role: .destructive) {
+                    vault.delete(id: item.id)
+                    deletingItem = nil
+                }
+                Button("取消", role: .cancel) {
+                    deletingItem = nil
+                }
+            } message: { _ in
+                Text("删除后无法恢复，请确保已备份或不再需要此 LPA 激活码。")
             }
             .sheet(isPresented: $showingAddSheet) {
                 AddLPAVaultItemSheet()
@@ -465,6 +485,7 @@ struct AddLPAVaultItemSheet: View {
                 guard let item else { return }
                 scanError = nil
                 Task {
+                    defer { selectedPhotoItem = nil }
                     guard let data = try? await item.loadTransferable(type: Data.self),
                           let uiImage = UIImage(data: data),
                           let ciImage = CIImage(image: uiImage) else {
@@ -494,6 +515,7 @@ struct LPAVaultDetailSheet: View {
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @State private var showQR = false
     @State private var copied = false
+    @State private var showDeleteConfirm = false
 
     private var liveItem: LPAVaultItem {
         vault.items.first(where: { $0.id == item.id }) ?? item
@@ -590,12 +612,24 @@ struct LPAVaultDetailSheet: View {
                     }
 
                     Button(role: .destructive) {
-                        vault.delete(id: liveItem.id)
-                        dismiss()
+                        showDeleteConfirm = true
                     } label: {
                         Label("删除激活码", systemImage: "trash")
                     }
                 }
+            }
+            .confirmationDialog(
+                "确定删除「\(liveItem.title)」吗？",
+                isPresented: $showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("删除激活码", role: .destructive) {
+                    vault.delete(id: liveItem.id)
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("删除后无法恢复，请确保已备份或不再需要此激活码。")
             }
             .navigationTitle("激活码详情")
             .navigationBarTitleDisplayMode(.inline)
@@ -723,6 +757,7 @@ struct LPAParserSheet: View {
                 guard let item else { return }
                 scanError = nil
                 Task {
+                    defer { selectedPhotoItem = nil }
                     guard let data = try? await item.loadTransferable(type: Data.self),
                           let uiImage = UIImage(data: data),
                           let ciImage = CIImage(image: uiImage) else {

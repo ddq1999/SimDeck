@@ -133,6 +133,7 @@ final class SMSForwarder: ObservableObject {
     private let maxPendingQueue = 50
     private let retryDelays: [TimeInterval] = [5, 30, 120]
     private var retryLoopTask: Task<Void, Never>?
+    private var retryLoopID: UUID?
 
     private enum Keys {
         static let isEnabled = "simdeck.smsfwd.enabled"
@@ -258,6 +259,7 @@ final class SMSForwarder: ObservableObject {
         saveRetries()
         retryLoopTask?.cancel()
         retryLoopTask = nil
+        retryLoopID = nil
     }
 
     @discardableResult
@@ -343,15 +345,20 @@ final class SMSForwarder: ObservableObject {
 
     private func ensureRetryLoopRunning() {
         guard retryLoopTask == nil else { return }
+        let loopID = UUID()
+        retryLoopID = loopID
         retryLoopTask = Task { [weak self] in
+            defer {
+                if let self, self.retryLoopID == loopID {
+                    self.retryLoopTask = nil
+                    self.retryLoopID = nil
+                }
+            }
             while !Task.isCancelled {
-                guard let self else { break }
+                guard let self, self.retryLoopID == loopID else { break }
                 if self.pendingRetries.isEmpty { break }
                 await self.processDueRetries()
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
-            }
-            await MainActor.run {
-                self?.retryLoopTask = nil
             }
         }
     }

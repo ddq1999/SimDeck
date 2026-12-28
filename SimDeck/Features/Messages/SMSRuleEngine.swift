@@ -231,7 +231,9 @@ final class SMSRuleEngine: ObservableObject {
             await sendAdaptiveWebhook(url: url, message: message)
         }
 
-        if let reply = eval.autoReplyText, !message.peer.isEmpty {
+        if let reply = eval.autoReplyText,
+           !message.peer.isEmpty,
+           message.peer.contains(where: \.isNumber) {
             let now = Date()
             if let last = lastAutoReplyByPeer[message.peer], now.timeIntervalSince(last) < 60 {
                 return

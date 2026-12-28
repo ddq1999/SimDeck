@@ -19,7 +19,12 @@ struct EPDGCheckResult: Equatable {
     let resolverUsed: String
     let verdict: EPDGCheckVerdict
 
-    var allRealIPs: [String] { ipv4 + ipv6 }
+    var allRealIPs: [String] {
+        (ipv4 + ipv6).filter { ip in
+            let s = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !s.isEmpty && !s.hasPrefix("127.") && s != "0.0.0.0" && s != "::1" && s != "::"
+        }
+    }
 
     var summaryTitle: String {
         switch verdict {

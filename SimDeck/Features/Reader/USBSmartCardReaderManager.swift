@@ -476,7 +476,13 @@ final class USBSmartCardReaderManager: ObservableObject {
                     throw EUICCError.selectISDRFailed(selectResp.sw)
                 }
 
-                let nickData = Data(nickname.utf8.prefix(64))
+                // Truncate at UTF-8 character boundaries so multi-byte CJK/emoji characters are never split
+                var nickData = Data()
+                for ch in nickname {
+                    let bytes = Data(String(ch).utf8)
+                    if nickData.count + bytes.count > 64 { break }
+                    nickData.append(bytes)
+                }
                 let cmd = BERTLV.encode(
                     tag: 0xBF29,
                     children: [

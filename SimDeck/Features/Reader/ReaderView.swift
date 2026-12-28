@@ -30,9 +30,11 @@ struct ReaderView: View {
     @State private var showToolboxSheet = false
     @State private var pendingVaultLPA = ""
     @State private var pendingVaultCC = ""
+    @State private var shouldOpenScannerAfterVault = false
     @State private var editingMetadataProfile: EUICCProfile?
     @State private var cardSyncToast: String?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @ObservedObject private var patrolScheduler = ProfilePatrolScheduler.shared
 
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -152,8 +154,8 @@ struct ReaderView: View {
                             Label("未启用激活码库 & LPA 解析", systemImage: "tray.full")
                         }
                     } label: {
-                        Image(systemName: ProfilePatrolScheduler.shared.isPatrolling ? "dot.radiowaves.left.and.right" : "ellipsis.circle")
-                            .foregroundStyle(ProfilePatrolScheduler.shared.isPatrolling ? Color.green : Color.accentColor)
+                        Image(systemName: patrolScheduler.isPatrolling ? "dot.radiowaves.left.and.right" : "ellipsis.circle")
+                            .foregroundStyle(patrolScheduler.isPatrolling ? Color.green : Color.accentColor)
                     }
                     .accessibilityLabel("更多读卡器工具")
 
@@ -184,14 +186,16 @@ struct ReaderView: View {
                     initialConfirmationCode: pendingVaultCC
                 )
             }
-            .sheet(isPresented: $showLPAVault) {
+            .sheet(isPresented: $showLPAVault, onDismiss: {
+                if shouldOpenScannerAfterVault {
+                    shouldOpenScannerAfterVault = false
+                    showingScanner = true
+                }
+            }) {
                 LPAVaultView { item in
                     pendingVaultLPA = item.lpaString
                     pendingVaultCC = item.confirmationCode
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                        showingScanner = true
-                    }
+                    shouldOpenScannerAfterVault = true
                 }
             }
             .sheet(isPresented: $showPatrolSheet) {

@@ -18,7 +18,20 @@ final class KeepAliveHistoryStore: ObservableObject {
         }
     }
 
+    /// Read-only accessor safe to call from SwiftUI `View.body` without triggering UserDefaults writes.
     func timestamps(for cardID: UUID) -> [Double] {
+        let key = cardID.uuidString
+        var list = history[key] ?? []
+        let legacyTS = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(key)")
+        if legacyTS > 0 && !list.contains(where: { abs($0 - legacyTS) < 1.0 }) {
+            list.append(legacyTS)
+            list.sort(by: >)
+        }
+        return list
+    }
+
+    /// Persists any legacy single-timestamp entry into the array store (call from lifecycle hooks / backup export).
+    func migrateLegacyIfNeeded(for cardID: UUID) {
         let key = cardID.uuidString
         var list = history[key] ?? []
         let legacyTS = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(key)")
@@ -28,7 +41,6 @@ final class KeepAliveHistoryStore: ObservableObject {
             history[key] = list
             save()
         }
-        return list
     }
 
     func dates(for cardID: UUID) -> [Date] {

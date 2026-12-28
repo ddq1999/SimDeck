@@ -71,14 +71,22 @@ final class BLEReaderManager: NSObject, ObservableObject {
 
 extension BLEReaderManager: CBCentralManagerDelegate {
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let state = central.state
         Task { @MainActor in
-            self.bluetoothState = central.state
-            if central.state == .poweredOn {
+            self.bluetoothState = state
+            if state == .poweredOn {
                 self.statusMessage = "蓝牙就绪"
-            } else if central.state == .unauthorized {
-                self.statusMessage = "请在系统设置中允许蓝牙权限"
-            } else if central.state == .poweredOff {
-                self.statusMessage = "蓝牙已关闭"
+            } else {
+                self.isScanning = false
+                self.connectedReader = nil
+                self.discoveredReaders.removeAll()
+                if state == .unauthorized {
+                    self.statusMessage = "请在系统设置中允许蓝牙权限"
+                } else if state == .poweredOff {
+                    self.statusMessage = "蓝牙已关闭"
+                } else {
+                    self.statusMessage = "蓝牙不可用（\(self.stateDescription)）"
+                }
             }
         }
     }
@@ -109,7 +117,6 @@ extension BLEReaderManager: CBCentralManagerDelegate {
             let name = peripheral.name ?? "BLE 读卡器"
             self.connectedReader = DiscoveredBLEReader(id: peripheral.identifier, name: name, rssi: 0, peripheral: peripheral)
             self.statusMessage = "已连接：\(name)（APDU 通道待阶段 2 适配）"
-            peripheral.discoverServices(nil)
         }
     }
 

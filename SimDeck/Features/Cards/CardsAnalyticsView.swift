@@ -1,9 +1,21 @@
 import SwiftUI
 import Charts
+import UniformTypeIdentifiers
+
+private struct BillsCSVTransferable: Transferable {
+    let csvText: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .commaSeparatedText) { item in
+            Data(item.csvText.utf8)
+        }
+    }
+}
 
 struct CardsAnalyticsView: View {
     let cards: [SimCardRecord]
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: AppContainer
 
     enum AnalyticsTab: String, CaseIterable, Identifiable {
         case calendar = "保号日历"
@@ -65,6 +77,9 @@ struct CardsAnalyticsView: View {
                 if selectedCurrency.isEmpty {
                     selectedCurrency = availableCurrencies.first ?? "CNY"
                 }
+            }
+            .onChange(of: container.selectedTab) { _, _ in
+                dismiss()
             }
         }
     }
@@ -428,9 +443,23 @@ struct CardsAnalyticsView: View {
     private func byCardSeries(from bills: [(card: SimCardRecord, bill: CardBillRecord)], currency: String) -> [ChartEntry] {
         let items = bills.filter { $0.bill.currency.uppercased() == currency }
         let grouped = Dictionary(grouping: items) { $0.card.id }
+        var nameCounts: [String: Int] = [:]
+        for list in grouped.values {
+            if let name = list.first?.card.nickname {
+                nameCounts[name, default: 0] += 1
+            }
+        }
         return grouped.compactMap { id, list in
-            guard let name = list.first?.card.nickname else { return nil }
-            return ChartEntry(id: id.uuidString, label: name, monthDate: nil, amount: list.reduce(0) { $0 + $1.bill.amount })
+            guard let card = list.first?.card else { return nil }
+            let base = card.nickname
+            let label: String
+            if (nameCounts[base] ?? 0) > 1 {
+                let tail = card.iccid.count >= 4 ? "…\(card.iccid.suffix(4))" : "#\(id.uuidString.prefix(4))"
+                label = "\(base) (\(tail))"
+            } else {
+                label = base
+            }
+            return ChartEntry(id: id.uuidString, label: label, monthDate: nil, amount: list.reduce(0) { $0 + $1.bill.amount })
         }
         .sorted { $0.amount > $1.amount }
     }
@@ -532,8 +561,11 @@ struct CardsAnalyticsView: View {
                         HStack {
                             sectionHeader("明细记录 (\(bills.count))")
                             Spacer()
-                            if let csvURL = makeBillsCSVFile(from: bills) {
-                                ShareLink(item: csvURL) {
+                            if let csv = makeBillsCSVTransferable(from: bills) {
+                                ShareLink(
+                                    item: csv,
+                                    preview: SharePreview("SimDeck_Bills.csv", image: Image(systemName: "tablecells"))
+                                ) {
                                     Label("导出 CSV", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
                                 }
@@ -572,7 +604,7 @@ struct CardsAnalyticsView: View {
             .padding(.horizontal, 2)
     }
 
-    private func makeBillsCSVFile(from bills: [(card: SimCardRecord, bill: CardBillRecord)]) -> URL? {
+    private func makeBillsCSVTransferable(from bills: [(card: SimCardRecord, bill: CardBillRecord)]) -> BillsCSVTransferable? {
         guard !bills.isEmpty else { return nil }
         func esc(_ s: String) -> String {
             let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
@@ -592,9 +624,6 @@ struct CardsAnalyticsView: View {
                 esc(item.bill.notes)
             ].joined(separator: ","))
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("SimDeck_Bills.csv")
-        let csvText = "\u{FEFF}" + lines.joined(separator: "\n")
-        try? csvText.data(using: .utf8)?.write(to: url, options: .atomic)
-        return url
+        return BillsCSVTransferable(csvText: "\u{FEFF}" + lines.joined(separator: "\n"))
     }
 }

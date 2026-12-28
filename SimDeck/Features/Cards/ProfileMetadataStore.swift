@@ -153,6 +153,7 @@ struct ProfileMetadataEditorSheet: View {
     let fallbackCarrier: String
     let fallbackFlag: String
     @ObservedObject var store: ProfileMetadataStore
+    var onSave: ((ProfileMetadata) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var nickname = ""
@@ -160,6 +161,7 @@ struct ProfileMetadataEditorSheet: View {
     @State private var flag = ""
     @State private var phoneNumber = ""
     @State private var planNote = ""
+    @State private var showClearConfirm = false
 
     private let quickFlags = ["🇬🇧", "🇩🇪", "🇵🇭", "🇭🇰", "🇯🇵", "🇺🇸", "🇸🇬", "🇫🇷", "🇪🇸", "🇨🇳"]
 
@@ -210,11 +212,21 @@ struct ProfileMetadataEditorSheet: View {
                         .font(.caption.monospaced())
                     if store.metadata(for: iccid) != nil {
                         Button("清除本地备注", role: .destructive) {
-                            store.clearMetadata(for: iccid)
-                            dismiss()
+                            showClearConfirm = true
                         }
                     }
                 }
+            }
+            .confirmationDialog(
+                "确定清除该卡片的本地备注与元数据吗？",
+                isPresented: $showClearConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清除本地备注", role: .destructive) {
+                    store.clearMetadata(for: iccid)
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
             }
             .navigationTitle("编辑备注与元数据")
             .navigationBarTitleDisplayMode(.inline)
@@ -232,6 +244,7 @@ struct ProfileMetadataEditorSheet: View {
                             phoneNumber: phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
                         )
                         store.setMetadata(meta, for: iccid)
+                        onSave?(meta)
                         dismiss()
                     }
                 }

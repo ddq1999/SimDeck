@@ -178,6 +178,7 @@ struct CardGroupManagerSheet: View {
     @State private var newGroupName = ""
     @State private var renamingGroup: String?
     @State private var renameText = ""
+    @State private var deletingGroup: String?
 
     var body: some View {
         NavigationStack {
@@ -230,9 +231,9 @@ struct CardGroupManagerSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            .swipeActions(edge: .trailing) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
-                                    orgStore.deleteGroup(group)
+                                    deletingGroup = group
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
@@ -267,6 +268,25 @@ struct CardGroupManagerSheet: View {
                     }
                     renamingGroup = nil
                 }
+            }
+            .confirmationDialog(
+                "删除分组？",
+                isPresented: Binding(
+                    get: { deletingGroup != nil },
+                    set: { if !$0 { deletingGroup = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: deletingGroup
+            ) { group in
+                Button("删除分组「\(group)」", role: .destructive) {
+                    orgStore.deleteGroup(group)
+                    deletingGroup = nil
+                }
+                Button("取消", role: .cancel) {
+                    deletingGroup = nil
+                }
+            } message: { _ in
+                Text("仅移除分组标签，不会删除分组内的卡片。")
             }
         }
     }

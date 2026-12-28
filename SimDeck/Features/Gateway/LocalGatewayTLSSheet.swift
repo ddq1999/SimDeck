@@ -76,7 +76,7 @@ struct LocalGatewayTLSSheet: View {
                             Label(tlsManager.hasSelfSignedCert ? "重新生成自签证书" : "一键生成自签证书", systemImage: "key.radiowaves.forward")
                         }
 
-                        if tlsManager.hasSelfSignedCert, let url = exportedCERURL ?? tlsManager.exportSelfSignedCERFile() {
+                        if tlsManager.hasSelfSignedCert, let url = exportedCERURL {
                             Spacer()
                             ShareLink(item: url) {
                                 Label("导出 .cer", systemImage: "square.and.arrow.up")
@@ -224,6 +224,9 @@ struct LocalGatewayTLSSheet: View {
             }
             .onAppear {
                 server.refreshLocalAddresses()
+                if tlsManager.hasSelfSignedCert && exportedCERURL == nil {
+                    exportedCERURL = tlsManager.exportSelfSignedCERFile()
+                }
             }
             .fileImporter(
                 isPresented: $showP12Picker,

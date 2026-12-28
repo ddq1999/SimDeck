@@ -112,7 +112,7 @@ enum SimDeckBackupManager {
 
         // Ensure legacy single keep-alive keys are included in snapshot
         for card in cards {
-            _ = KeepAliveHistoryStore.shared.timestamps(for: card.id)
+            KeepAliveHistoryStore.shared.migrateLegacyIfNeeded(for: card.id)
         }
 
         let snapshot = SimDeckBackupSnapshot(
