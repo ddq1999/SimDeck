@@ -227,6 +227,37 @@ final class TelegramBotController: ObservableObject {
         }
     }
 
+    func notifyVoWiFiReconnected(phoneNumber: String, plmn: String, attempt: Int) {
+        let targets = allNotificationTargets(includeForwardOnly: true)
+        guard !targets.isEmpty else { return }
+
+        let cleanNum = phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPLMN = plmn.trimmingCharacters(in: .whitespacesAndNewlines)
+        let flag = CountryLookup.flag(forPLMN: cleanPLMN, phoneNumber: cleanNum)
+        let fallbackLine = !cleanNum.isEmpty
+            ? (flag.isEmpty ? cleanNum : "\(flag) \(cleanNum)")
+            : (!cleanPLMN.isEmpty ? (flag.isEmpty ? "PLMN \(cleanPLMN)" : "\(flag) PLMN \(cleanPLMN)") : "未知号码")
+        let lineDisplay = ProfileMetadataStore.shared.lineBadge(
+            forPhoneNumber: cleanNum,
+            plmn: cleanPLMN,
+            fallbackDisplay: fallbackLine
+        )
+        let timeStr = Date().formatted(date: .omitted, time: .standard)
+        let text = """
+        ✅ Wi-Fi 通话已自动重连恢复
+        号码：\(lineDisplay.isEmpty ? fallbackLine : lineDisplay)
+        PLMN：\(cleanPLMN.isEmpty ? "—" : cleanPLMN)
+        重试次数：第 \(attempt) 次
+        时间：\(timeStr)
+        """
+        appendLog(command: "alert:reconnected", result: cleanNum.isEmpty ? cleanPLMN : cleanNum)
+        Task {
+            for target in targets {
+                await sendMessage(text: text, replyMarkup: nil, token: target.token, chatID: target.chatID)
+            }
+        }
+    }
+
     // MARK: - Reader Plug/Unplug Monitor & Daily Heartbeat
 
     private func observeReaderPlugEvents(_ reader: USBSmartCardReaderManager) {

@@ -107,4 +107,46 @@ final class SimDeckCoreLogicTests: XCTestCase {
         esp[esp.count - 1] ^= 0xFF
         XCTAssertThrowsError(try tunnel.decapsulate(espPacket: esp))
     }
+
+    func testEncryptedBackupRoundTripAndWrongPasswordRejection() throws {
+        let sample = Data("{\"schemaVersion\":1,\"cards\":[]}".utf8)
+        let encrypted = try SimDeckBackupManager.encryptBackupData(sample, password: "MySecret#2026")
+        XCTAssertTrue(SimDeckBackupManager.isEncryptedBackup(encrypted))
+        XCTAssertFalse(SimDeckBackupManager.isEncryptedBackup(sample))
+
+        let decrypted = try SimDeckBackupManager.decryptBackupData(encrypted, password: "MySecret#2026")
+        XCTAssertEqual(decrypted, sample)
+
+        XCTAssertThrowsError(try SimDeckBackupManager.decryptBackupData(encrypted, password: "WrongPassword"))
+    }
+
+    func testConcatenatedSMSGSM7AndUCS2RoundTripAndAssembly() {
+        // Test 1: Long GSM-7 message (>160 chars) splits cleanly into 2 parts
+        let longASCII = String(repeating: "SimDeck123", count: 20) // 200 chars
+        let asciiParts = SMSPDU.encodeSubmitParts(destination: "+447700900123", text: longASCII, msgRefStart: 1, csmsRef: 42)
+        XCTAssertEqual(asciiParts.count, 2)
+
+        // Test 2: Long UCS-2 Chinese message (>70 chars) splits cleanly into 2 parts with UDH
+        let longChinese = String(repeating: "验证码测试短信内容超长分片拼接校验", count: 6) // 102 chars
+        let ucs2Parts = SMSPDU.encodeSubmitParts(destination: "+447700900123", text: longChinese, msgRefStart: 10, csmsRef: 99)
+        XCTAssertEqual(ucs2Parts.count, 2)
+
+        // Test 3: SMSConcatAssembler reassembles out-of-order segments and flushes incomplete buckets on timeout
+        let assembler = SMSConcatAssembler()
+        let p2 = SMSPDU.DecodedSMS(sender: "HSBC", text: "世界！", concat: .init(ref: 7, total: 2, part: 2))
+        let p1 = SMSPDU.DecodedSMS(sender: "HSBC", text: "你好，", concat: .init(ref: 7, total: 2, part: 1))
+        let r1 = assembler.insert(p2)
+        XCTAssertNil(r1.completed)
+        XCTAssertNotNil(r1.pendingKey)
+        let r2 = assembler.insert(p1)
+        XCTAssertEqual(r2.completed?.sender, "HSBC")
+        XCTAssertEqual(r2.completed?.text, "你好，世界！")
+
+        let incomplete = SMSPDU.DecodedSMS(sender: "Bank", text: "第一段", concat: .init(ref: 8, total: 2, part: 1))
+        let r3 = assembler.insert(incomplete)
+        XCTAssertNil(r3.completed)
+        let flushed = assembler.flush(key: r3.pendingKey!)
+        XCTAssertEqual(flushed?.text, "第一段")
+        XCTAssertNil(assembler.flush(key: r3.pendingKey!))
+    }
 }

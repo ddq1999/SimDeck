@@ -2,9 +2,22 @@ import Foundation
 
 /// Minimal zero-dependency 3GPP TS 24.011 (RP-DATA / RP-ACK) + TS 23.040 (SMS-DELIVER / SMS-SUBMIT) codec.
 enum SMSPDU {
-    struct DecodedSMS {
+    struct ConcatInfo: Equatable {
+        let ref: UInt16
+        let total: Int
+        let part: Int
+    }
+
+    struct DecodedSMS: Equatable {
         let sender: String
         let text: String
+        let concat: ConcatInfo?
+
+        init(sender: String, text: String, concat: ConcatInfo? = nil) {
+            self.sender = sender
+            self.text = text
+            self.concat = concat
+        }
     }
 
     struct ParsedRPData {
@@ -140,6 +153,8 @@ enum SMSPDU {
         guard idx <= b.count else { return nil }
         let udBytes = Array(b[idx...])
 
+        let concatInfo = hasUDH ? parseUDHConcat(udBytes: udBytes) : nil
+
         let text: String
         let coding = (dcs >> 2) & 0x03
         if coding == 2 {
@@ -179,7 +194,37 @@ enum SMSPDU {
             let slice = start < unpacked.count ? Array(unpacked[start...]) : []
             text = decodeGSM7(septets: slice)
         }
-        return DecodedSMS(sender: sender.isEmpty ? "未知号码" : sender, text: text)
+        return DecodedSMS(sender: sender.isEmpty ? "未知号码" : sender, text: text, concat: concatInfo)
+    }
+
+    private static func parseUDHConcat(udBytes: [UInt8]) -> ConcatInfo? {
+        guard !udBytes.isEmpty else { return nil }
+        let udhl = Int(udBytes[0])
+        let end = min(udBytes.count, 1 + udhl)
+        var idx = 1
+        while idx + 2 <= end {
+            let iei = udBytes[idx]
+            let iedl = Int(udBytes[idx + 1])
+            idx += 2
+            guard idx + iedl <= end else { break }
+            if iei == 0x00 && iedl == 3 {
+                let ref = UInt16(udBytes[idx])
+                let total = Int(udBytes[idx + 1])
+                let part = Int(udBytes[idx + 2])
+                if total >= 2 && part >= 1 && part <= total {
+                    return ConcatInfo(ref: ref, total: total, part: part)
+                }
+            } else if iei == 0x08 && iedl == 4 {
+                let ref = (UInt16(udBytes[idx]) << 8) | UInt16(udBytes[idx + 1])
+                let total = Int(udBytes[idx + 2])
+                let part = Int(udBytes[idx + 3])
+                if total >= 2 && part >= 1 && part <= total {
+                    return ConcatInfo(ref: ref, total: total, part: part)
+                }
+            }
+            idx += iedl
+        }
+        return nil
     }
 
     // MARK: - SMS-SUBMIT (MS→Network)
@@ -210,6 +255,88 @@ enum SMSPDU {
             }
         }
         return tpdu
+    }
+
+    /// Encodes short or long SMS into 1 or more SMS-SUBMIT TPDUs (3GPP TS 23.040 UDH CSMS, up to 8 parts).
+    static func encodeSubmitParts(
+        destination: String,
+        text: String,
+        msgRefStart: UInt8,
+        csmsRef: UInt8 = UInt8.random(in: 1...255),
+        maxParts: Int = 8
+    ) -> [Data] {
+        let clampedMax = max(1, min(maxParts, 255))
+        if let gsm7 = encodeGSM7IfPossible(text) {
+            if gsm7.count <= 160 {
+                return [encodeSubmit(destination: destination, text: text, msgRef: msgRefStart)]
+            }
+            var chunks: [[UInt8]] = []
+            var offset = 0
+            while offset < gsm7.count && chunks.count < clampedMax {
+                let end = min(gsm7.count, offset + 153)
+                chunks.append(Array(gsm7[offset..<end]))
+                offset = end
+            }
+            let total = chunks.count
+            let da = encodeAddress(destination, includeLengthInDigits: true)
+            return chunks.enumerated().map { idx, chunk in
+                let partNum = idx + 1
+                var tpdu = Data([
+                    0x51, // SMS-SUBMIT + TP-VPF=relative + TP-UDHI=1
+                    msgRefStart &+ UInt8(idx)
+                ])
+                tpdu.append(da)
+                tpdu.append(0x00) // TP-PID
+                tpdu.append(0x00) // TP-DCS = GSM-7
+                tpdu.append(0xA7) // TP-VP = 24h
+                let udh: [UInt8] = [0x05, 0x00, 0x03, csmsRef, UInt8(total), UInt8(partNum)]
+                // 6-byte UDH = 48 bits -> 7 septets header (49 bits, 1 fill bit)
+                tpdu.append(UInt8(7 + chunk.count))
+                tpdu.append(contentsOf: udh)
+                tpdu.append(packGSM7(septets: chunk, fillBits: 1))
+                return tpdu
+            }
+        } else {
+            let units = Array(text.utf16)
+            if units.count <= 70 {
+                return [encodeSubmit(destination: destination, text: text, msgRef: msgRefStart)]
+            }
+            var chunks: [[UInt16]] = []
+            var offset = 0
+            while offset < units.count && chunks.count < clampedMax {
+                var end = min(units.count, offset + 67)
+                // Avoid splitting a UTF-16 surrogate pair (e.g. Emoji) across two SMS segments
+                if end < units.count && end > offset + 1 {
+                    let last = units[end - 1]
+                    if last >= 0xD800 && last <= 0xDBFF {
+                        end -= 1
+                    }
+                }
+                chunks.append(Array(units[offset..<end]))
+                offset = end
+            }
+            let total = chunks.count
+            let da = encodeAddress(destination, includeLengthInDigits: true)
+            return chunks.enumerated().map { idx, chunk in
+                let partNum = idx + 1
+                var tpdu = Data([
+                    0x51, // SMS-SUBMIT + TP-VPF=relative + TP-UDHI=1
+                    msgRefStart &+ UInt8(idx)
+                ])
+                tpdu.append(da)
+                tpdu.append(0x00) // TP-PID
+                tpdu.append(0x08) // TP-DCS = UCS-2
+                tpdu.append(0xA7) // TP-VP = 24h
+                let udh: [UInt8] = [0x05, 0x00, 0x03, csmsRef, UInt8(total), UInt8(partNum)]
+                tpdu.append(UInt8(udh.count + chunk.count * 2))
+                tpdu.append(contentsOf: udh)
+                for u in chunk {
+                    tpdu.append(UInt8((u >> 8) & 0xFF))
+                    tpdu.append(UInt8(u & 0xFF))
+                }
+                return tpdu
+            }
+        }
     }
 
     // MARK: - Address Helpers
@@ -292,11 +419,12 @@ enum SMSPDU {
         return out
     }
 
-    private static func packGSM7(septets: [UInt8]) -> Data {
-        let totalBytes = (septets.count * 7 + 7) / 8
+    private static func packGSM7(septets: [UInt8], fillBits: Int = 0) -> Data {
+        let totalBits = fillBits + septets.count * 7
+        let totalBytes = (totalBits + 7) / 8
         var buf = [UInt8](repeating: 0, count: totalBytes)
         for (i, s) in septets.enumerated() {
-            let bitPos = i * 7
+            let bitPos = fillBits + i * 7
             let byteIdx = bitPos / 8
             let bitOffset = bitPos % 8
             buf[byteIdx] |= (s & 0x7F) << bitOffset
@@ -340,5 +468,67 @@ enum SMSPDU {
             }
         }
         return out
+    }
+}
+
+/// Thread-safe reassembler for 3GPP TS 23.040 concatenated (multi-part UDH) SMS messages.
+final class SMSConcatAssembler: @unchecked Sendable {
+    private struct Bucket {
+        let sender: String
+        let total: Int
+        var parts: [Int: String]
+        let createdAt: Date
+    }
+
+    private let lock = NSLock()
+    private var buckets: [String: Bucket] = [:]
+    private let maxBuckets = 64
+
+    /// Inserts a decoded SMS segment. Returns `(completed, nil)` when ready to deliver immediately,
+    /// or `(nil, pendingKey)` when waiting for remaining parts.
+    func insert(_ sms: SMSPDU.DecodedSMS, now: Date = Date()) -> (completed: SMSPDU.DecodedSMS?, pendingKey: String?) {
+        guard let concat = sms.concat, concat.total >= 2 else {
+            return (sms, nil)
+        }
+        let key = "\(sms.sender)|\(concat.ref)|\(concat.total)"
+        lock.lock()
+        defer { lock.unlock() }
+
+        if buckets.count >= maxBuckets {
+            buckets = buckets.filter { now.timeIntervalSince($0.value.createdAt) < 60 }
+            if buckets.count >= maxBuckets,
+               let oldest = buckets.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                buckets.removeValue(forKey: oldest)
+            }
+        }
+
+        var bucket = buckets[key] ?? Bucket(sender: sms.sender, total: concat.total, parts: [:], createdAt: now)
+        bucket.parts[concat.part] = sms.text
+        if bucket.parts.count >= bucket.total {
+            buckets.removeValue(forKey: key)
+            let joined = (1...bucket.total).compactMap { bucket.parts[$0] }.joined()
+            return (SMSPDU.DecodedSMS(sender: bucket.sender, text: joined, concat: nil), nil)
+        }
+        buckets[key] = bucket
+        return (nil, key)
+    }
+
+    /// Flushes a specific incomplete bucket (e.g. after timeout) so partial SMS is never lost.
+    func flush(key: String) -> SMSPDU.DecodedSMS? {
+        lock.lock()
+        guard let bucket = buckets.removeValue(forKey: key) else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+        let ordered = bucket.parts.keys.sorted().compactMap { bucket.parts[$0] }.joined()
+        guard !ordered.isEmpty else { return nil }
+        return SMSPDU.DecodedSMS(sender: bucket.sender, text: ordered, concat: nil)
+    }
+
+    func clear() {
+        lock.lock()
+        buckets.removeAll()
+        lock.unlock()
     }
 }

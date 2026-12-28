@@ -23,6 +23,25 @@ final class VoWiFiManager: ObservableObject {
     @Published var keepaliveSeconds = 20
     @Published var useDoHBypassFakeIP = false
     @Published var enableBackgroundKeepAlive = true
+    @Published var autoReconnectEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(autoReconnectEnabled, forKey: Self.autoReconnectKey)
+            if !autoReconnectEnabled {
+                cancelAutoReconnect()
+            }
+        }
+    }
+    @Published var autoReconnectMaxAttempts: Int = 3 {
+        didSet {
+            let clamped = max(1, min(5, autoReconnectMaxAttempts))
+            if autoReconnectMaxAttempts != clamped {
+                autoReconnectMaxAttempts = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.autoReconnectMaxKey)
+        }
+    }
+    @Published private(set) var isAutoReconnecting = false
     @Published private(set) var cachedRealEPDGIP: String = ""
     @Published private(set) var isRefreshingEPDG = false
     @Published private(set) var negotiatedIKESummary = "自动协商 (AES-128/256 + SHA1/256 + MODP/ECP)"
@@ -46,6 +65,9 @@ final class VoWiFiManager: ObservableObject {
     private var keepaliveTask: Task<Void, Never>?
     private var reRegisterTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
+    private var autoReconnectTask: Task<Void, Never>?
+    private var lastIdentity: USIMIdentity?
+    private var lastUSIMAuth: ((_ rand: Data, _ autn: Data) async throws -> USIMAuthResult)?
     private let maxLogEntries = 800
     private var currentPLMN: String = ""
     private var currentIMSI: String = ""
@@ -56,9 +78,14 @@ final class VoWiFiManager: ObservableObject {
     private var incomingRingTask: Task<Void, Never>?
     private let callHistoryKey = "simdeck.call_history.v1"
     private static let customIMEIKey = "simdeck.custom_imei.v1"
+    private static let autoReconnectKey = "simdeck.vowifi.auto_reconnect.v1"
+    private static let autoReconnectMaxKey = "simdeck.vowifi.auto_reconnect_max.v1"
 
     init() {
         customIMEI = UserDefaults.standard.string(forKey: Self.customIMEIKey) ?? ""
+        autoReconnectEnabled = UserDefaults.standard.bool(forKey: Self.autoReconnectKey)
+        let savedMax = UserDefaults.standard.integer(forKey: Self.autoReconnectMaxKey)
+        autoReconnectMaxAttempts = (1...5).contains(savedMax) ? savedMax : 3
         loadCallHistory()
     }
 
@@ -68,6 +95,7 @@ final class VoWiFiManager: ObservableObject {
         usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
     ) {
         if enabled {
+            cancelAutoReconnect()
             handshakeTask?.cancel()
             handshakeTask = Task {
                 await startHandshake(identity: identity, usimAuth: usimAuth)
@@ -105,14 +133,14 @@ final class VoWiFiManager: ObservableObject {
     func handleIdentityChanged(_ newIdentity: USIMIdentity?) {
         loadCachedRealEPDGIP(for: newIdentity)
         guard let newIdentity else {
-            if isEnabled || isRunning {
+            if isEnabled || isRunning || isAutoReconnecting {
                 stop()
             }
             needsReconnectAfterSwitch = false
             return
         }
         let switched = !currentIMSI.isEmpty && currentIMSI != newIdentity.imsi
-        if switched && (isEnabled || isRunning) {
+        if switched && (isEnabled || isRunning || isAutoReconnecting) {
             stop()
             needsReconnectAfterSwitch = true
             statusSummary = "已切卡至 PLMN \(newIdentity.plmn)，点击可重新连接 VoWiFi"
@@ -122,7 +150,8 @@ final class VoWiFiManager: ObservableObject {
 
     func startHandshake(
         identity: USIMIdentity?,
-        usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
+        usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult,
+        preserveLogs: Bool = false
     ) async {
         guard !isRunning else { return }
         guard let identity else {
@@ -132,6 +161,8 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
+        lastIdentity = identity
+        lastUSIMAuth = usimAuth
         isRunning = true
         isEnabled = true
         needsReconnectAfterSwitch = false
@@ -140,7 +171,9 @@ final class VoWiFiManager: ObservableObject {
         resolvedResult = nil
         espTunnel = nil
         imsRegistration = nil
-        logs = []
+        if !preserveLogs {
+            logs = []
+        }
 
         func log(_ msg: String) {
             let line = "[\(Self.timestamp())] \(msg)"
@@ -703,13 +736,22 @@ final class VoWiFiManager: ObservableObject {
         isRunning = false
         activeStage = nil
         failedStage = .tunnel
-        if !TelegramBotController.shared.isRemoteControlEnabled {
+        let willAutoReconnect = wasActive && autoReconnectEnabled && lastIdentity != nil && lastUSIMAuth != nil
+        if !willAutoReconnect && !TelegramBotController.shared.isRemoteControlEnabled {
             BackgroundKeepAlive.shared.stop()
         }
         statusSummary = "连接已断开：\(reason)"
         appendLogLine("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
 
-        if wasActive {
+        if willAutoReconnect, let savedIdentity = lastIdentity, let savedAuth = lastUSIMAuth {
+            scheduleAutoReconnect(
+                identity: savedIdentity,
+                usimAuth: savedAuth,
+                droppedNumber: droppedNumber,
+                droppedPLMN: droppedPLMN,
+                reason: reason
+            )
+        } else if wasActive {
             TelegramBotController.shared.notifyVoWiFiDisconnected(
                 phoneNumber: droppedNumber,
                 plmn: droppedPLMN,
@@ -718,7 +760,66 @@ final class VoWiFiManager: ObservableObject {
         }
     }
 
+    private func scheduleAutoReconnect(
+        identity: USIMIdentity,
+        usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult,
+        droppedNumber: String,
+        droppedPLMN: String,
+        reason: String
+    ) {
+        cancelAutoReconnect()
+        let maxAttempts = max(1, min(5, autoReconnectMaxAttempts))
+        let backoffs: [UInt64] = [5, 15, 45, 90, 120]
+        isAutoReconnecting = true
+
+        autoReconnectTask = Task { [weak self] in
+            defer {
+                self?.isAutoReconnecting = false
+                self?.autoReconnectTask = nil
+            }
+            for attempt in 1...maxAttempts {
+                guard !Task.isCancelled, let self, self.autoReconnectEnabled else { return }
+                let delay = backoffs[min(attempt - 1, backoffs.count - 1)]
+                self.statusSummary = "断线自动重连中：\(delay)s 后第 \(attempt)/\(maxAttempts) 次尝试…"
+                self.appendLogLine("[\(Self.timestamp())] ↻ \(delay)s 后开始第 \(attempt)/\(maxAttempts) 次自动重连…")
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard !Task.isCancelled, self.autoReconnectEnabled else { return }
+
+                await self.startHandshake(identity: identity, usimAuth: usimAuth, preserveLogs: true)
+                if self.imsRegistration != nil {
+                    self.appendLogLine("[\(Self.timestamp())] ✅ 自动重连成功（第 \(attempt) 次）")
+                    TelegramBotController.shared.notifyVoWiFiReconnected(
+                        phoneNumber: self.currentPhoneNumber.isEmpty ? droppedNumber : self.currentPhoneNumber,
+                        plmn: self.currentPLMN.isEmpty ? droppedPLMN : self.currentPLMN,
+                        attempt: attempt
+                    )
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            if !TelegramBotController.shared.isRemoteControlEnabled {
+                BackgroundKeepAlive.shared.stop()
+            }
+            self.statusSummary = "连接已断开（已自动重连 \(maxAttempts) 次失败）"
+            self.appendLogLine("[\(Self.timestamp())] ❌ 已自动重连 \(maxAttempts) 次均失败，发送断线通知")
+            TelegramBotController.shared.notifyVoWiFiDisconnected(
+                phoneNumber: droppedNumber,
+                plmn: droppedPLMN,
+                reason: "\(reason)（已自动重连 \(maxAttempts) 次失败）"
+            )
+        }
+    }
+
+    private func cancelAutoReconnect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        isAutoReconnecting = false
+    }
+
     func stop() {
+        cancelAutoReconnect()
+        lastIdentity = nil
+        lastUSIMAuth = nil
         stopIncomingRing()
         callEndedResetTask?.cancel()
         callState = .idle

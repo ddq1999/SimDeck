@@ -155,6 +155,8 @@ final class IMSClient: @unchecked Sendable {
     private let rxStateLock = NSLock()
     private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?, createdAt: Date)] = [:]
     private var recentSMSFingerprints: [String: Date] = [:]
+    private let concatAssembler = SMSConcatAssembler()
+    private var concatFlushTasks: [String: Task<Void, Never>] = [:]
 
     // Active VoWiFi voice call state (SIP INVITE + SDP + G.711 RTP)
     private let callLock = NSLock()
@@ -1009,10 +1011,14 @@ final class IMSClient: @unchecked Sendable {
         self.onCallStateChanged = nil
         clearCallState()
         session.setIncomingESPHandler(nil)
+        concatAssembler.clear()
         rxStateLock.lock()
         ipv6FragBuffers.removeAll()
         recentSMSFingerprints.removeAll()
+        let pendingFlush = Array(concatFlushTasks.values)
+        concatFlushTasks.removeAll()
         rxStateLock.unlock()
+        for t in pendingFlush { t.cancel() }
     }
 
     private func withCallLock<T>(_ body: () -> T) -> T {
@@ -1567,7 +1573,6 @@ final class IMSClient: @unchecked Sendable {
             throw IMSClientError.missingConfig("收件人或短信内容为空")
         }
 
-        rpMsgRef &+= 1
         let overrideSMSC = customSMSC?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let smscSource: String
         let smsc: String
@@ -1581,44 +1586,62 @@ final class IMSClient: @unchecked Sendable {
             smsc = SMSPDU.presetSMSC(for: identity.plmn)
             smscSource = smsc.isEmpty ? "默认" : "预设"
         }
-        let tpdu = SMSPDU.encodeSubmit(destination: cleanDest, text: text, msgRef: rpMsgRef)
-        let rpData = SMSPDU.buildRPDataMS2Net(msgRef: rpMsgRef, tpdu: tpdu, smsc: smsc)
+
+        let startRef = rpMsgRef &+ 1
+        let tpdus = SMSPDU.encodeSubmitParts(destination: cleanDest, text: text, msgRefStart: startRef)
+        rpMsgRef = startRef &+ UInt8(max(0, tpdus.count - 1))
 
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
         let viaPort = currentViaPort()
-        let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredSMSIdentityURI()
         let reqURI = smsc.isEmpty ? "sip:\(activeHomeDomain)" : "sip:\(smsc)@\(activeHomeDomain);user=phone"
 
-        var headerLines = [
-            "MESSAGE \(reqURI) SIP/2.0",
-            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
-            "Max-Forwards: 70",
-            "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
-            "To: <\(reqURI)>",
-            "Call-ID: \(UUID().uuidString.lowercased())",
-            "CSeq: 1 MESSAGE",
-            "P-Preferred-Identity: <\(prefURI)>",
-            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
-            "Request-Disposition: no-fork",
-            "Content-Type: application/vnd.3gpp.sms",
-            "Content-Length: \(rpData.count)"
-        ]
-        if let sr = activeServiceRoute, !sr.isEmpty {
-            headerLines.append("Route: \(sr)")
+        if tpdus.count > 1 {
+            log("→ 发送长短信 SMS over IP 至 \(cleanDest) (\(text.count) 字, 共 \(tpdus.count) 段, SMSC=\(smsc.isEmpty ? "默认" : smsc) [\(smscSource)])")
         }
-        if let sv = activeSecurityVerify, !sv.isEmpty {
-            headerLines.append("Require: sec-agree")
-            headerLines.append("Proxy-Require: sec-agree")
-            headerLines.append("Security-Verify: \(sv)")
-        }
-        headerLines.append("")
-        headerLines.append("")
-        var packet = Data(headerLines.joined(separator: "\r\n").utf8)
-        packet.append(rpData)
 
-        log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, SMSC=\(smsc.isEmpty ? "默认" : smsc) [\(smscSource)], RP-DATA \(rpData.count)B)")
-        try await sendSIPDatagram(packet, label: "SIP MESSAGE (SMS)")
+        for (idx, tpdu) in tpdus.enumerated() {
+            let segRef = startRef &+ UInt8(idx)
+            let rpData = SMSPDU.buildRPDataMS2Net(msgRef: segRef, tpdu: tpdu, smsc: smsc)
+            let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+
+            var headerLines = [
+                "MESSAGE \(reqURI) SIP/2.0",
+                "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
+                "Max-Forwards: 70",
+                "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
+                "To: <\(reqURI)>",
+                "Call-ID: \(UUID().uuidString.lowercased())",
+                "CSeq: 1 MESSAGE",
+                "P-Preferred-Identity: <\(prefURI)>",
+                "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
+                "Request-Disposition: no-fork",
+                "Content-Type: application/vnd.3gpp.sms",
+                "Content-Length: \(rpData.count)"
+            ]
+            if let sr = activeServiceRoute, !sr.isEmpty {
+                headerLines.append("Route: \(sr)")
+            }
+            if let sv = activeSecurityVerify, !sv.isEmpty {
+                headerLines.append("Require: sec-agree")
+                headerLines.append("Proxy-Require: sec-agree")
+                headerLines.append("Security-Verify: \(sv)")
+            }
+            headerLines.append("")
+            headerLines.append("")
+            var packet = Data(headerLines.joined(separator: "\r\n").utf8)
+            packet.append(rpData)
+
+            if tpdus.count == 1 {
+                log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, SMSC=\(smsc.isEmpty ? "默认" : smsc) [\(smscSource)], RP-DATA \(rpData.count)B)")
+            } else {
+                log("   ↳ 第 \(idx + 1)/\(tpdus.count) 段 (ref=\(segRef), RP-DATA \(rpData.count)B)")
+            }
+            try await sendSIPDatagram(packet, label: tpdus.count == 1 ? "SIP MESSAGE (SMS)" : "SIP MESSAGE (SMS \(idx + 1)/\(tpdus.count))")
+            if idx + 1 < tpdus.count {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
     }
 
     /// For MO SMS over IP (3GPP TS 24.341), prefer the `tel:` URI from P-Associated-URI
@@ -1921,7 +1944,8 @@ final class IMSClient: @unchecked Sendable {
                 switch rp.mti {
                 case 0x01:
                     if let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
-                        let fp = "\(rp.msgRef)|\(sms.sender)|\(sms.text)"
+                        let concatTag = sms.concat.map { "\($0.ref):\($0.part)/\($0.total)" } ?? "single"
+                        let fp = "\(rp.msgRef)|\(sms.sender)|\(concatTag)|\(sms.text)"
                         let now = Date()
                         rxStateLock.lock()
                         if recentSMSFingerprints.count >= 200 {
@@ -1931,8 +1955,37 @@ final class IMSClient: @unchecked Sendable {
                         recentSMSFingerprints[fp] = now
                         rxStateLock.unlock()
                         if !isDuplicate {
-                            log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
-                            onIncomingSMS?(sms.sender, sms.text)
+                            if let c = sms.concat {
+                                let res = concatAssembler.insert(sms, now: now)
+                                if let full = res.completed {
+                                    let doneKey = "\(sms.sender)|\(c.ref)|\(c.total)"
+                                    rxStateLock.lock()
+                                    let task = concatFlushTasks.removeValue(forKey: doneKey)
+                                    rxStateLock.unlock()
+                                    task?.cancel()
+                                    log("📩 收到长短信（\(c.total) 段已拼合）来自 \(full.sender)：\(full.text)")
+                                    onIncomingSMS?(full.sender, full.text)
+                                } else if let pendingKey = res.pendingKey {
+                                    log("📩 收到长短信分片 \(c.part)/\(c.total) (ref=\(c.ref)) 来自 \(sms.sender)，等待其余分片…")
+                                    rxStateLock.lock()
+                                    concatFlushTasks[pendingKey]?.cancel()
+                                    concatFlushTasks[pendingKey] = Task { [weak self] in
+                                        try? await Task.sleep(nanoseconds: 25_000_000_000)
+                                        guard !Task.isCancelled, let self else { return }
+                                        self.rxStateLock.lock()
+                                        self.concatFlushTasks.removeValue(forKey: pendingKey)
+                                        self.rxStateLock.unlock()
+                                        if let partial = self.concatAssembler.flush(key: pendingKey) {
+                                            self.log("📩 长短信等待超时，已投递已收分片来自 \(partial.sender)：\(partial.text)")
+                                            self.onIncomingSMS?(partial.sender, partial.text)
+                                        }
+                                    }
+                                    rxStateLock.unlock()
+                                }
+                            } else {
+                                log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
+                                onIncomingSMS?(sms.sender, sms.text)
+                            }
                         } else {
                             log("ℹ️ 忽略重复推送的短信 (msgRef=\(rp.msgRef), \(sms.sender))")
                         }

@@ -102,6 +102,17 @@ struct VoWiFiConfigSheet: View {
                     Text("开启后在 VoWiFi 运行期间使用静音混音维持 UDP 隧道，不打断音乐/视频；断开 VoWiFi 后自动释放。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Toggle("断线自动重连（默认关闭）", isOn: $voWiFiManager.autoReconnectEnabled)
+                    if voWiFiManager.autoReconnectEnabled {
+                        Stepper("最多自动重试：\(voWiFiManager.autoReconnectMaxAttempts) 次", value: $voWiFiManager.autoReconnectMaxAttempts, in: 1...5)
+                        Text("意外断线后将按指数退避（5s → 15s → 45s…）自动重连；重连成功或耗尽次数后向 Telegram 汇报结果。手动断开或切卡会立即取消重连。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("关闭状态下，断线将直接发送 Telegram 通知，不自动重连。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if let tunnel = voWiFiManager.espTunnel {
