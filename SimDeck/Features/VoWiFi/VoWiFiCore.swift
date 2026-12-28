@@ -20,6 +20,28 @@ enum VoWiFiStage: Int, CaseIterable {
         case .ready: return "就绪"
         }
     }
+
+    var progressLabel: String {
+        switch self {
+        case .resolve: return "解析中"
+        case .ike: return "IKE 握手"
+        case .auth: return "SIM 鉴权"
+        case .tunnel: return "建隧道"
+        case .ims: return "IMS 注册"
+        case .ready: return "已就绪"
+        }
+    }
+
+    var detailName: String {
+        switch self {
+        case .resolve: return "ePDG DNS 解析"
+        case .ike: return "IKEv2 密钥协商"
+        case .auth: return "USIM EAP-AKA 鉴权"
+        case .tunnel: return "ESP 隧道建立"
+        case .ims: return "IMS SIP 注册"
+        case .ready: return "VoWiFi 就绪"
+        }
+    }
 }
 
 struct USIMIdentity: Equatable {

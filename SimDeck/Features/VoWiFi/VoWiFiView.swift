@@ -40,7 +40,7 @@ struct VoWiFiView: View {
                 Section("IKEv2 + EAP-AKA 真鉴权与 ESP 隧道") {
                     Button {
                         voWiFiManager.toggle(
-                            enabled: !(voWiFiManager.isEnabled || voWiFiManager.isRunning),
+                            enabled: !voWiFiManager.isToggleOn,
                             identity: usbReader.usimIdentity,
                             usimAuth: { rand, autn in
                                 try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
@@ -53,9 +53,13 @@ struct VoWiFiView: View {
                                 ProgressView().tint(.white)
                                 Text("点击立即停止")
                                     .fontWeight(.semibold)
+                            } else if voWiFiManager.isAutoReconnecting {
+                                ProgressView().tint(.white)
+                                Text("取消自动重连")
+                                    .fontWeight(.semibold)
                             } else {
-                                Image(systemName: voWiFiManager.isEnabled ? "wifi.slash" : "wifi")
-                                Text(voWiFiManager.isEnabled ? "断开隧道" : "拉起 Wi-Fi 通话")
+                                Image(systemName: voWiFiManager.isReady ? "wifi.slash" : "wifi")
+                                Text(voWiFiManager.isReady ? "断开隧道" : "拉起 Wi-Fi 通话")
                                     .fontWeight(.semibold)
                             }
                             Spacer()
@@ -63,10 +67,10 @@ struct VoWiFiView: View {
                         .padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(voWiFiManager.isEnabled || voWiFiManager.isRunning ? .red : .accentColor)
+                    .tint(voWiFiManager.isToggleOn ? .red : .accentColor)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    .disabled(!voWiFiManager.isEnabled && !voWiFiManager.isRunning && usbReader.usimIdentity == nil)
+                    .disabled(!voWiFiManager.isToggleOn && usbReader.usimIdentity == nil)
 
                     Text(voWiFiManager.statusSummary)
                         .font(.footnote)

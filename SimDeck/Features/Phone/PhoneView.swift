@@ -127,7 +127,7 @@ struct PhoneView: View {
         HStack(spacing: 12) {
             SimDeckIconBadge(
                 systemImage: "phone.fill",
-                colors: voWiFiManager.isEnabled ? [.green, .teal] : [.gray, .secondary],
+                colors: voWiFiManager.isReady ? [.green, .teal] : (voWiFiManager.isRunning ? [.blue, .cyan] : [.gray, .secondary]),
                 size: 42
             )
             VStack(alignment: .leading, spacing: 2) {
@@ -138,15 +138,15 @@ struct PhoneView: View {
                 Text(activeBadge.isEmpty ? "Wi-Fi Calling 语音" : activeBadge)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text(voWiFiManager.isEnabled ? "AMR-WB / AMR / G.711 已就绪" : "请先在「读卡器」开启 Wi-Fi 通话")
+                Text(voWiFiManager.isReady ? "AMR-WB / AMR / G.711 已就绪" : (voWiFiManager.isRunning ? "正在连接 Wi-Fi 通话…" : "请先在「读卡器」开启 Wi-Fi 通话"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer()
             SimDeckStatusPill(
-                title: voWiFiManager.isEnabled ? "已连接" : "未连接",
-                color: voWiFiManager.isEnabled ? .green : .secondary
+                title: voWiFiManager.isReady ? "已连接" : (voWiFiManager.isRunning ? "连接中" : "未连接"),
+                color: voWiFiManager.isReady ? .green : (voWiFiManager.isRunning ? .blue : .secondary)
             )
         }
         .padding(14)
@@ -528,7 +528,7 @@ struct PhoneView: View {
 
     private var canDial: Bool {
         !dialedNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        voWiFiManager.isEnabled &&
+        voWiFiManager.isReady &&
         !voWiFiManager.callState.isActive
     }
 

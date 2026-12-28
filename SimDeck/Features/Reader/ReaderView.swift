@@ -472,25 +472,41 @@ struct ReaderView: View {
     // MARK: - Wi-Fi Calling Strip
 
     private var voWiFiStatusStrip: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let isReady = voWiFiManager.isReady
+        let isRunning = voWiFiManager.isRunning
+        let isAutoReconnecting = voWiFiManager.isAutoReconnecting
+        let isFailed = !isRunning && !isReady && voWiFiManager.failedStage != nil
+
+        let pillTitle: String = {
+            if isRunning { return voWiFiManager.activeStage?.progressLabel ?? "连接中" }
+            if isAutoReconnecting { return "重连中" }
+            if isReady { return "已就绪" }
+            if isFailed { return "失败" }
+            return "待开启"
+        }()
+        let pillColor: Color = {
+            if isRunning { return .blue }
+            if isAutoReconnecting { return .orange }
+            if isReady { return .green }
+            if isFailed { return .red }
+            return .secondary
+        }()
+        let badgeColors: [Color] = isReady
+            ? [.green, .mint]
+            : (isFailed ? [.red, .orange] : (isAutoReconnecting ? [.orange, .yellow] : [.blue, .teal]))
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 SimDeckIconBadge(
-                    systemImage: "wifi",
-                    colors: voWiFiManager.imsRegistration != nil ? [.green, .mint] : (voWiFiManager.failedStage != nil ? [.red, .orange] : [.blue, .teal]),
+                    systemImage: isFailed ? "wifi.exclamationmark" : "wifi",
+                    colors: badgeColors,
                     size: 36
                 )
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Wi-Fi 通话")
                             .font(.subheadline.weight(.semibold))
-                        if !voWiFiManager.isRunning {
-                            let isReady = voWiFiManager.imsRegistration != nil
-                            let isFailed = voWiFiManager.failedStage != nil
-                            SimDeckStatusPill(
-                                title: isReady ? "已就绪" : (voWiFiManager.completedStageIndex >= 1 ? "链路已通" : (isFailed ? "失败" : "待开启")),
-                                color: isReady || voWiFiManager.completedStageIndex >= 1 ? .green : (isFailed ? .red : .secondary)
-                            )
-                        }
+                        SimDeckStatusPill(title: pillTitle, color: pillColor)
                     }
                     if let identity = usbReader.usimIdentity {
                         Text("PLMN \(identity.plmn) · \(voWiFiManager.effectiveEPDGHost(for: identity))")
@@ -509,7 +525,7 @@ struct ReaderView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if voWiFiManager.isRunning {
+                if isRunning {
                     ProgressView().controlSize(.small)
                 }
                 Button {
@@ -551,7 +567,7 @@ struct ReaderView: View {
                         .foregroundStyle(.secondary)
                 }
                 Toggle("", isOn: Binding(
-                    get: { voWiFiManager.isEnabled || voWiFiManager.isRunning },
+                    get: { voWiFiManager.isToggleOn },
                     set: { newVal in
                         voWiFiManager.toggle(
                             enabled: newVal,
@@ -563,38 +579,133 @@ struct ReaderView: View {
                     }
                 ))
                 .labelsHidden()
-                .disabled(!voWiFiManager.isEnabled && !voWiFiManager.isRunning && usbReader.usimIdentity == nil)
+                .disabled(!voWiFiManager.isToggleOn && usbReader.usimIdentity == nil)
             }
 
+            // 6-stage visual stepper with checkmark / active pulse / failure xmark
             HStack(spacing: 0) {
                 ForEach(VoWiFiStage.allCases, id: \.rawValue) { stage in
-                    let isDone = stage.rawValue <= voWiFiManager.completedStageIndex
-                    let isActive = voWiFiManager.activeStage == stage
-                    let isFailed = voWiFiManager.failedStage == stage
-                    let dotColor: Color = isFailed ? .red : (isDone ? .green : (isActive ? Color.accentColor : Color(.tertiarySystemFill)))
-                    VStack(spacing: 6) {
+                    let isStageDone = stage.rawValue <= voWiFiManager.completedStageIndex
+                    let isStageActive = voWiFiManager.activeStage == stage
+                    let isStageFailed = voWiFiManager.failedStage == stage
+                    let leftLineColor: Color = {
+                        guard stage.rawValue > 0 else { return .clear }
+                        if isStageFailed { return .red.opacity(0.65) }
+                        if isStageDone || isStageActive { return .green.opacity(0.65) }
+                        return Color(.separator).opacity(0.35)
+                    }()
+                    let rightLineColor: Color = {
+                        guard stage.rawValue < VoWiFiStage.allCases.count - 1 else { return .clear }
+                        if voWiFiManager.failedStage?.rawValue == stage.rawValue + 1 { return .red.opacity(0.65) }
+                        if stage.rawValue < voWiFiManager.completedStageIndex { return .green.opacity(0.65) }
+                        if stage.rawValue == voWiFiManager.completedStageIndex && voWiFiManager.activeStage != nil {
+                            return Color.accentColor.opacity(0.55)
+                        }
+                        return Color(.separator).opacity(0.35)
+                    }()
+
+                    VStack(spacing: 5) {
                         HStack(spacing: 0) {
                             Rectangle()
-                                .fill(stage.rawValue == 0 ? Color.clear : (isDone ? Color.green.opacity(0.6) : Color(.separator).opacity(0.4)))
-                                .frame(height: 1.5)
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: isActive ? 10 : 8, height: isActive ? 10 : 8)
+                                .fill(leftLineColor)
+                                .frame(height: 2)
+
+                            ZStack {
+                                if isStageFailed {
+                                    Circle()
+                                        .fill(Color.red)
+                                        .frame(width: 18, height: 18)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white)
+                                } else if isStageDone {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 18, height: 18)
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white)
+                                } else if isStageActive {
+                                    Circle()
+                                        .fill(Color.accentColor.opacity(0.16))
+                                        .frame(width: 20, height: 20)
+                                    Circle()
+                                        .stroke(Color.accentColor, lineWidth: 2)
+                                        .frame(width: 16, height: 16)
+                                    Circle()
+                                        .fill(Color.accentColor)
+                                        .frame(width: 7, height: 7)
+                                } else {
+                                    Circle()
+                                        .fill(Color(.tertiarySystemFill))
+                                        .frame(width: 14, height: 14)
+                                }
+                            }
+                            .frame(width: 20, height: 20)
+
                             Rectangle()
-                                .fill(stage.rawValue == VoWiFiStage.allCases.count - 1 ? Color.clear : (stage.rawValue < voWiFiManager.completedStageIndex ? Color.green.opacity(0.6) : Color(.separator).opacity(0.4)))
-                                .frame(height: 1.5)
+                                .fill(rightLineColor)
+                                .frame(height: 2)
                         }
+
                         Text(stage.shortLabel)
-                            .font(.caption2)
-                            .foregroundStyle(isDone || isActive ? .primary : .secondary)
+                            .font(.caption2.weight(isStageActive || isStageFailed ? .semibold : .regular))
+                            .foregroundStyle(isStageFailed ? .red : (isStageActive ? Color.accentColor : (isStageDone ? .primary : .secondary)))
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: voWiFiManager.completedStageIndex)
-            .animation(.easeInOut(duration: 0.2), value: voWiFiManager.activeStage)
-            .animation(.easeInOut(duration: 0.2), value: voWiFiManager.failedStage)
+            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.completedStageIndex)
+            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.activeStage)
+            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.failedStage)
 
-            if voWiFiManager.needsReconnectAfterSwitch && !voWiFiManager.isEnabled && !voWiFiManager.isRunning, usbReader.usimIdentity != nil {
+            if isFailed, let failed = voWiFiManager.failedStage {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("在「\(failed.detailName)」阶段中断，开关已自动复位")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                            Text(voWiFiManager.statusSummary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            voWiFiManager.toggle(
+                                enabled: true,
+                                identity: usbReader.usimIdentity,
+                                usimAuth: { rand, autn in
+                                    try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
+                                }
+                            )
+                        } label: {
+                            Label("重新连接", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.mini)
+                        .disabled(usbReader.usimIdentity == nil)
+
+                        Button {
+                            showVoWiFiLog = true
+                        } label: {
+                            Label("查看日志", systemImage: "doc.text")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Spacer()
+                    }
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if voWiFiManager.needsReconnectAfterSwitch && !voWiFiManager.isToggleOn, usbReader.usimIdentity != nil {
                 Button {
                     voWiFiManager.toggle(
                         enabled: true,
@@ -610,12 +721,10 @@ struct ReaderView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-            }
-
-            if voWiFiManager.statusSummary != "未启动" {
+            } else if voWiFiManager.statusSummary != "未启动" {
                 Text(voWiFiManager.statusSummary)
                     .font(.caption2)
-                    .foregroundStyle(voWiFiManager.failedStage != nil ? .red : .secondary)
+                    .foregroundStyle(isReady ? .green : .secondary)
             }
 
             if !voWiFiManager.logs.isEmpty {
@@ -644,8 +753,10 @@ struct ReaderView: View {
         .padding(14)
         .simDeckCard(
             cornerRadius: 18,
-            borderColor: voWiFiManager.imsRegistration != nil ? Color.green.opacity(0.35) : Color.primary.opacity(0.06),
-            borderWidth: voWiFiManager.imsRegistration != nil ? 1.2 : 0.75
+            borderColor: isReady
+                ? Color.green.opacity(0.35)
+                : (isFailed ? Color.red.opacity(0.32) : (isRunning ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06))),
+            borderWidth: (isReady || isFailed || isRunning) ? 1.2 : 0.75
         )
     }
 

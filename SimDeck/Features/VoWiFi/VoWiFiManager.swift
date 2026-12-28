@@ -65,7 +65,16 @@ final class VoWiFiManager: ObservableObject {
     private var keepaliveTask: Task<Void, Never>?
     private var reRegisterTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
+    private var handshakeGeneration: UInt64 = 0
     private var autoReconnectTask: Task<Void, Never>?
+
+    var isToggleOn: Bool {
+        isEnabled || isRunning || isAutoReconnecting
+    }
+
+    var isReady: Bool {
+        imsRegistration != nil
+    }
     private var lastIdentity: USIMIdentity?
     private var lastUSIMAuth: ((_ rand: Data, _ autn: Data) async throws -> USIMAuthResult)?
     private let maxLogEntries = 800
@@ -97,8 +106,35 @@ final class VoWiFiManager: ObservableObject {
         if enabled {
             cancelAutoReconnect()
             handshakeTask?.cancel()
+            activeSession?.setConnectionClosedHandler(nil)
+            activeSession?.close()
+            activeSession = nil
+
+            guard let identity else {
+                isEnabled = false
+                isRunning = false
+                activeStage = nil
+                completedStageIndex = -1
+                failedStage = .resolve
+                statusSummary = "请先在「读卡器」读取包含有效 USIM 的 eSIM 卡"
+                return
+            }
+
+            handshakeGeneration &+= 1
+            let gen = handshakeGeneration
+            isEnabled = true
+            isRunning = true
+            needsReconnectAfterSwitch = false
+            completedStageIndex = -1
+            failedStage = nil
+            activeStage = .resolve
+            resolvedResult = nil
+            espTunnel = nil
+            imsRegistration = nil
+            statusSummary = "正在准备连接 VoWiFi…"
+
             handshakeTask = Task {
-                await startHandshake(identity: identity, usimAuth: usimAuth)
+                await startHandshake(identity: identity, usimAuth: usimAuth, generation: gen)
             }
         } else {
             stop()
@@ -151,14 +187,33 @@ final class VoWiFiManager: ObservableObject {
     func startHandshake(
         identity: USIMIdentity?,
         usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult,
-        preserveLogs: Bool = false
+        preserveLogs: Bool = false,
+        generation: UInt64? = nil
     ) async {
-        guard !isRunning else { return }
+        let gen: UInt64
+        if let provided = generation {
+            guard provided == handshakeGeneration else { return }
+            gen = provided
+        } else {
+            guard !isRunning else { return }
+            handshakeGeneration &+= 1
+            gen = handshakeGeneration
+        }
+
         guard let identity else {
-            isEnabled = false
-            failedStage = .resolve
-            statusSummary = "请先在「读卡器」读取包含有效 USIM 的 eSIM 卡"
+            if handshakeGeneration == gen {
+                isRunning = false
+                isEnabled = false
+                activeStage = nil
+                completedStageIndex = -1
+                failedStage = .resolve
+                statusSummary = "请先在「读卡器」读取包含有效 USIM 的 eSIM 卡"
+            }
             return
+        }
+
+        func isStale() -> Bool {
+            Task.isCancelled || self.handshakeGeneration != gen
         }
 
         lastIdentity = identity
@@ -184,7 +239,15 @@ final class VoWiFiManager: ObservableObject {
             }
         }
 
-        defer { isRunning = false }
+        defer {
+            if self.handshakeGeneration == gen {
+                self.isRunning = false
+                if self.imsRegistration == nil {
+                    self.isEnabled = false
+                    self.activeStage = nil
+                }
+            }
+        }
 
         // Stage 1: Resolve ePDG FQDN
         activeStage = .resolve
@@ -202,10 +265,12 @@ final class VoWiFiManager: ObservableObject {
         let resolved: EPDGResolveResult
         do {
             resolved = try await EPDGResolver.resolve(host: targetHost)
+            guard !isStale() else { return }
             resolvedResult = resolved
             completedStageIndex = VoWiFiStage.resolve.rawValue
             log("✅ DNS 成功 (\(resolved.latencyMs) ms): \(resolved.allAddresses.joined(separator: ", "))")
         } catch {
+            guard !isStale() else { return }
             failedStage = .resolve
             activeStage = nil
             isEnabled = false
@@ -215,7 +280,8 @@ final class VoWiFiManager: ObservableObject {
         }
 
         guard var primaryIP = resolved.primaryAddress else {
-            failedStage = .ike
+            guard !isStale() else { return }
+            failedStage = .resolve
             activeStage = nil
             isEnabled = false
             statusSummary = "ePDG DNS 未返回可用 IP 地址"
@@ -225,15 +291,18 @@ final class VoWiFiManager: ObservableObject {
         if EPDGResolver.isFakeIP(primaryIP) && useDoHBypassFakeIP && customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             log("ℹ️ 检测到 Fake-IP (\(primaryIP))，自动通过 DoH 查询真实 ePDG IP…")
             if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), let firstReal = realIPs.first {
+                guard !isStale() else { return }
                 cachedRealEPDGIP = firstReal
                 UserDefaults.standard.set(firstReal, forKey: "simdeck.real_epdg.\(identity.plmn)")
                 log("✅ DoH 真实 ePDG IP: \(realIPs.joined(separator: ", "))")
                 primaryIP = firstReal
             } else if let cached = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)"), !cached.isEmpty {
+                guard !isStale() else { return }
                 cachedRealEPDGIP = cached
                 log("ℹ️ DoH 无响应，使用缓存的真实 ePDG IP: \(cached)")
                 primaryIP = cached
             } else {
+                guard !isStale() else { return }
                 log("⚠️ DoH 未获取到真实 IP，继续尝试 \(primaryIP)")
             }
         }
@@ -254,6 +323,7 @@ final class VoWiFiManager: ObservableObject {
                 apn: customAPN,
                 usimAuth: { rand, autn in
                     await MainActor.run {
+                        guard self.handshakeGeneration == gen else { return }
                         self.completedStageIndex = max(self.completedStageIndex, VoWiFiStage.ike.rawValue)
                         self.activeStage = .auth
                         self.statusSummary = "正在通过 USB 读卡器执行 USIM EAP-AKA 鉴权…"
@@ -266,6 +336,10 @@ final class VoWiFiManager: ObservableObject {
 
             do {
                 let tunnel = try await session.establishTunnel()
+                guard !isStale() else {
+                    session.close()
+                    return
+                }
                 self.espTunnel = tunnel
                 if !tunnel.ikeSuiteSummary.isEmpty {
                     self.negotiatedIKESummary = tunnel.ikeSuiteSummary
@@ -355,16 +429,16 @@ final class VoWiFiManager: ObservableObject {
                     log: log
                 )
                 do {
-                    guard !Task.isCancelled && self.isEnabled else {
+                    guard !isStale() && self.isEnabled else {
                         session.close()
-                        self.activeSession = nil
+                        if self.activeSession === session { self.activeSession = nil }
                         return
                     }
                     let reg = try await ims.register()
-                    guard !Task.isCancelled && self.isEnabled else {
+                    guard !isStale() && self.isEnabled else {
                         ims.stopIncomingListener()
                         session.close()
-                        self.activeSession = nil
+                        if self.activeSession === session { self.activeSession = nil }
                         return
                     }
                     self.imsRegistration = reg
@@ -444,7 +518,9 @@ final class VoWiFiManager: ObservableObject {
                     if self.activeSession === session {
                         self.activeSession = nil
                     }
-                    if Task.isCancelled || !self.isEnabled { return }
+                    if isStale() || !self.isEnabled { return }
+                    self.espTunnel = nil
+                    self.imsRegistration = nil
                     self.isEnabled = false
                     self.failedStage = .ims
                     self.activeStage = nil
@@ -454,7 +530,7 @@ final class VoWiFiManager: ObservableObject {
                 return
             } catch {
                 session.close()
-                if Task.isCancelled || !self.isEnabled {
+                if isStale() || !self.isEnabled {
                     return
                 }
                 lastError = error
@@ -468,7 +544,10 @@ final class VoWiFiManager: ObservableObject {
             }
         }
 
+        guard !isStale() else { return }
         activeSession = nil
+        espTunnel = nil
+        imsRegistration = nil
         activeStage = nil
         isEnabled = false
         failedStage = (completedStageIndex >= VoWiFiStage.ike.rawValue) ? .auth : .ike
@@ -854,6 +933,7 @@ final class VoWiFiManager: ObservableObject {
     }
 
     func stop() {
+        handshakeGeneration &+= 1
         cancelAutoReconnect()
         lastIdentity = nil
         lastUSIMAuth = nil
