@@ -194,6 +194,17 @@ enum CountryCardTheme {
         Preset(id: "IE", title: "爱尔兰 · 莫赫悬崖", subtitle: "绿白橙三色 · 大西洋暮色"),
         Preset(id: "AT", title: "奥地利 · 哈尔施塔特", subtitle: "红白笔触 · 阿尔卑斯镜湖"),
         Preset(id: "NO", title: "挪威 · 盖朗厄尔峡湾", subtitle: "红蓝极光 · 飞瀑峡湾"),
+        Preset(id: "FI", title: "芬兰 · 赫尔辛基大教堂", subtitle: "蓝白极光 · 波罗的海雪夜"),
+        Preset(id: "DK", title: "丹麦 · 哥本哈根新港", subtitle: "红白十字光晕 · 彩色帆船港"),
+        Preset(id: "IS", title: "冰岛 · 斯科加瀑布", subtitle: "深蓝极光 · 火山玄武岩瀑布"),
+        Preset(id: "CZ", title: "捷克 · 布拉格查理大桥", subtitle: "蓝白红暮色 · 城堡与伏尔塔瓦河"),
+        Preset(id: "HU", title: "匈牙利 · 布达佩斯国会大厦", subtitle: "红白绿三色 · 多瑙河金辉"),
+        Preset(id: "BE", title: "比利时 · 布鲁塞尔大广场", subtitle: "黑金红三色 · 镀金尖塔夜景"),
+        Preset(id: "PL", title: "波兰 · 克拉科夫瓦维尔城堡", subtitle: "白红暮色 · 维斯瓦河倒影"),
+        Preset(id: "AM", title: "亚美尼亚 · 亚拉腊山", subtitle: "红蓝橙霞光 · 深坑修道院"),
+        Preset(id: "IN", title: "印度 · 泰姬陵", subtitle: "橙白绿暮色 · 镜池倒影"),
+        Preset(id: "KZ", title: "哈萨克斯坦 · 巴伊杰列克塔", subtitle: "天蓝金芒 · 草原暮色"),
+        Preset(id: "SA", title: "沙特阿拉伯 · 王国中心", subtitle: "皇家墨绿 · 沙漠金辉"),
         Preset(id: "TR", title: "土耳其 · 圣索菲亚大教堂", subtitle: "绯红星月 · 博斯普鲁斯与热气球"),
         Preset(id: "AE", title: "阿联酋 · 哈利法塔", subtitle: "红绿白丝带 · 迪拜天际线"),
         Preset(id: "VN", title: "越南 · 下龙湾", subtitle: "漆红金日 · 喀斯特海湾帆影"),
@@ -233,6 +244,17 @@ enum CountryCardTheme {
         case "IE": return "card_bg_ie"
         case "AT": return "card_bg_at"
         case "NO": return "card_bg_no"
+        case "FI": return "card_bg_fi"
+        case "DK": return "card_bg_dk"
+        case "IS": return "card_bg_is"
+        case "CZ": return "card_bg_cz"
+        case "HU": return "card_bg_hu"
+        case "BE": return "card_bg_be"
+        case "PL": return "card_bg_pl"
+        case "AM": return "card_bg_am"
+        case "IN": return "card_bg_in"
+        case "KZ": return "card_bg_kz"
+        case "SA": return "card_bg_sa"
         case "TR": return "card_bg_tr"
         case "AE": return "card_bg_ae"
         case "VN": return "card_bg_vn"
