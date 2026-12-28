@@ -222,6 +222,30 @@ enum CountryCardTheme {
         Preset(id: "SK", title: "斯洛伐克 · 布拉迪斯拉发城堡", subtitle: "白蓝红暮色 · 多瑙河畔"),
         Preset(id: "SI", title: "斯洛文尼亚 · 布莱德湖", subtitle: "湖心教堂 · 阿尔卑斯倒影"),
         Preset(id: "UA", title: "乌克兰 · 基辅圣索非亚", subtitle: "蓝天金麦 · 金顶晨光"),
+        Preset(id: "AZ", title: "阿塞拜疆 · 火焰塔", subtitle: "蓝红绿三色 · 里海暮色"),
+        Preset(id: "MD", title: "摩尔多瓦 · 奥尔海修道院", subtitle: "蓝黄红三色 · 悬崖峡谷"),
+        Preset(id: "AL", title: "阿尔巴尼亚 · 培拉特古城", subtitle: "绯红暮辉 · 石屋河影"),
+        Preset(id: "ME", title: "黑山 · 科托尔湾", subtitle: "红金峡湾 · 中世纪古镇"),
+        Preset(id: "CY", title: "塞浦路斯 · 爱神岩", subtitle: "铜金海岸 · 爱琴海浪"),
+        Preset(id: "MT", title: "马耳他 · 瓦莱塔大港", subtitle: "红白暮色 · 蜜金堡垒"),
+        Preset(id: "LU", title: "卢森堡 · 阿道夫大桥", subtitle: "红白蓝三色 · 峡谷石拱"),
+        Preset(id: "AR", title: "阿根廷 · 菲茨罗伊峰", subtitle: "天蓝白雪 · 巴塔哥尼亚"),
+        Preset(id: "CL", title: "智利 · 百内国家公园", subtitle: "蓝白红三色 · 花岗岩峰"),
+        Preset(id: "CO", title: "哥伦比亚 · 卡塔赫纳古城", subtitle: "黄蓝红暮色 · 加勒比海港"),
+        Preset(id: "PE", title: "秘鲁 · 马丘比丘", subtitle: "红白安第斯 · 云端梯田"),
+        Preset(id: "MA", title: "摩洛哥 · 马拉喀什", subtitle: "绯红暮色 · 阿特拉斯雪山"),
+        Preset(id: "KH", title: "柬埔寨 · 吴哥窟", subtitle: "蓝红晨曦 · 莲池塔影"),
+        Preset(id: "LA", title: "老挝 · 塔銮金塔", subtitle: "深蓝绯红 · 热带夕照"),
+        Preset(id: "MM", title: "缅甸 · 蒲甘佛塔", subtitle: "黄绿红朝雾 · 万塔晨光"),
+        Preset(id: "NP", title: "尼泊尔 · 博达哈大佛塔", subtitle: "红蓝高原 · 喜马拉雅"),
+        Preset(id: "LK", title: "斯里兰卡 · 狮子岩", subtitle: "栗红橙绿 · 丛林孤峰"),
+        Preset(id: "MN", title: "蒙古 · 辽阔草原", subtitle: "红蓝金芒 · 山河暮色"),
+        Preset(id: "UZ", title: "乌兹别克斯坦 · 撒马尔罕", subtitle: "青蓝翠绿 · 雷吉斯坦广场"),
+        Preset(id: "KG", title: "吉尔吉斯斯坦 · 伊塞克湖", subtitle: "绯红金芒 · 天山镜湖"),
+        Preset(id: "JO", title: "约旦 · 佩特拉古城", subtitle: "玫瑰砂岩 · 峡谷神殿"),
+        Preset(id: "OM", title: "阿曼 · 苏丹卡布斯清真寺", subtitle: "白红绿暮色 · 沙漠海湾"),
+        Preset(id: "KE", title: "肯尼亚 · 乞力马扎罗", subtitle: "非洲草原 · 金合欢日落"),
+        Preset(id: "PR", title: "波多黎各 · 埃尔莫罗堡", subtitle: "蓝白红暮色 · 加勒比海角"),
         Preset(id: "TR", title: "土耳其 · 圣索菲亚大教堂", subtitle: "绯红星月 · 博斯普鲁斯与热气球"),
         Preset(id: "AE", title: "阿联酋 · 哈利法塔", subtitle: "红绿白丝带 · 迪拜天际线"),
         Preset(id: "VN", title: "越南 · 下龙湾", subtitle: "漆红金日 · 喀斯特海湾帆影"),
@@ -232,70 +256,12 @@ enum CountryCardTheme {
         Preset(id: "EMERALD", title: "祖母绿", subtitle: "深林墨绿金属质感")
     ]
 
-    /// Maps supported theme/ISO keys to bundled flag+landmark artwork imagesets in Assets.xcassets.
+    /// Maps any supported 2-letter ISO code automatically to its bundled `card_bg_<iso>` imageset in Assets.xcassets.
     static func bundledArtworkName(forThemeKey key: String) -> String? {
-        switch key.uppercased() {
-        case "GB": return "card_bg_gb"
-        case "DE": return "card_bg_de"
-        case "PH": return "card_bg_ph"
-        case "GE": return "card_bg_ge"
-        case "JP": return "card_bg_jp"
-        case "KR": return "card_bg_kr"
-        case "TW": return "card_bg_tw"
-        case "TH": return "card_bg_th"
-        case "MY": return "card_bg_my"
-        case "US": return "card_bg_us"
-        case "CA": return "card_bg_ca"
-        case "AU": return "card_bg_au"
-        case "HK": return "card_bg_hk"
-        case "CN": return "card_bg_cn"
-        case "SG": return "card_bg_sg"
-        case "FR": return "card_bg_fr"
-        case "NL": return "card_bg_nl"
-        case "ES": return "card_bg_es"
-        case "IT": return "card_bg_it"
-        case "CH": return "card_bg_ch"
-        case "PT": return "card_bg_pt"
-        case "SE": return "card_bg_se"
-        case "GR": return "card_bg_gr"
-        case "IE": return "card_bg_ie"
-        case "AT": return "card_bg_at"
-        case "NO": return "card_bg_no"
-        case "FI": return "card_bg_fi"
-        case "DK": return "card_bg_dk"
-        case "IS": return "card_bg_is"
-        case "CZ": return "card_bg_cz"
-        case "HU": return "card_bg_hu"
-        case "BE": return "card_bg_be"
-        case "PL": return "card_bg_pl"
-        case "AM": return "card_bg_am"
-        case "IN": return "card_bg_in"
-        case "KZ": return "card_bg_kz"
-        case "SA": return "card_bg_sa"
-        case "MO": return "card_bg_mo"
-        case "QA": return "card_bg_qa"
-        case "IL": return "card_bg_il"
-        case "MX": return "card_bg_mx"
-        case "BR": return "card_bg_br"
-        case "EG": return "card_bg_eg"
-        case "ZA": return "card_bg_za"
-        case "EE": return "card_bg_ee"
-        case "LV": return "card_bg_lv"
-        case "LT": return "card_bg_lt"
-        case "RS": return "card_bg_rs"
-        case "RO": return "card_bg_ro"
-        case "BG": return "card_bg_bg"
-        case "HR": return "card_bg_hr"
-        case "SK": return "card_bg_sk"
-        case "SI": return "card_bg_si"
-        case "UA": return "card_bg_ua"
-        case "TR": return "card_bg_tr"
-        case "AE": return "card_bg_ae"
-        case "VN": return "card_bg_vn"
-        case "ID": return "card_bg_id"
-        case "NZ": return "card_bg_nz"
-        default: return nil
-        }
+        let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.count == 2, lower.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        let name = "card_bg_\(lower)"
+        return UIImage(named: name) != nil ? name : nil
     }
 
     static func resolveISO(countryCode: String, phone: String, iccid: String) -> String? {
