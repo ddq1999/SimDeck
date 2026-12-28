@@ -276,12 +276,14 @@ final class G711RTPEngine: @unchecked Sendable {
         }
 
         for samples in decodedChunks where !samples.isEmpty {
+            CallRecorder.shared.appendRemotePCM(samples, sampleRate: Int(fmt.sampleRate))
             guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)),
                   let ch = pcm.floatChannelData?[0] else { continue }
             pcm.frameLength = AVAudioFrameCount(samples.count)
             for i in 0..<samples.count {
                 ch[i] = Float(samples[i]) / 32768.0
             }
+            CallTranslatorAudioTap.shared.append(pcm)
             p.scheduleBuffer(pcm, completionHandler: nil)
         }
     }
@@ -359,6 +361,7 @@ final class G711RTPEngine: @unchecked Sendable {
         while outboundAccumulator.count >= frameSize {
             let frame = Array(outboundAccumulator.prefix(frameSize))
             outboundAccumulator.removeFirst(frameSize)
+            CallRecorder.shared.appendLocalPCM(frame, sampleRate: Int(activeCodec.kind.sampleRate))
             if let rtpPayload = encodeFrame(frame, codec: activeCodec) {
                 packetsToSend.append(buildRTPPacket(payload: rtpPayload, pt: activeCodec.payloadType, sampleStep: UInt32(frameSize)))
             }

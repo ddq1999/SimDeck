@@ -5,6 +5,8 @@ struct PhoneView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
+    @ObservedObject private var callRecorder = CallRecorder.shared
+    @ObservedObject private var callTranslator = CallTranslator.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var dialedNumber: String = ""
@@ -12,6 +14,9 @@ struct PhoneView: View {
     @State private var showCallLogs: Bool = false
     @State private var showInCallDTMF: Bool = false
     @State private var dtmfInput: String = ""
+    @State private var showRecordings: Bool = false
+    @State private var showTranslatorSettings: Bool = false
+    @State private var showLiveSystemTranslation: Bool = false
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
@@ -60,6 +65,33 @@ struct PhoneView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("电话")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 14) {
+                        Button {
+                            showTranslatorSettings = true
+                        } label: {
+                            Image(systemName: "globe")
+                        }
+                        .accessibilityLabel("通话翻译设置")
+
+                        Button {
+                            showRecordings = true
+                        } label: {
+                            Image(systemName: callRecorder.isRecording ? "record.circle.fill" : "waveform")
+                                .foregroundStyle(callRecorder.isRecording ? Color.red : Color.accentColor)
+                        }
+                        .accessibilityLabel("通话录音")
+                    }
+                }
+            }
+            .sheet(isPresented: $showRecordings) {
+                CallRecordingsSheet()
+            }
+            .sheet(isPresented: $showTranslatorSettings) {
+                CallTranslatorSettingsSheet()
+            }
+            .modifier(OptionalSystemTranslationModifier(isPresented: $showLiveSystemTranslation, text: callTranslator.liveTranscript))
             .onReceive(timer) { tick in
                 if case .connected = voWiFiManager.callState {
                     now = tick
@@ -69,6 +101,8 @@ struct PhoneView: View {
                 if !active {
                     showInCallDTMF = false
                     dtmfInput = ""
+                    callRecorder.stopRecording()
+                    callTranslator.stopLive()
                 }
             }
             .onAppear {
@@ -215,6 +249,90 @@ struct PhoneView: View {
                     }
                 }
                 .buttonStyle(SimDeckPressButtonStyle())
+            }
+
+            // Secondary row: local recording & live speech caption/translation
+            HStack(spacing: 12) {
+                Button {
+                    if callRecorder.isRecording {
+                        callRecorder.stopRecording()
+                    } else {
+                        let peer = voWiFiManager.callState.remoteNumber.isEmpty ? dialedNumber : voWiFiManager.callState.remoteNumber
+                        callRecorder.startRecording(phoneNumber: peer)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: callRecorder.isRecording ? "stop.circle.fill" : "record.circle")
+                        if callRecorder.isRecording {
+                            let s = Int(callRecorder.recordingDuration)
+                            Text(String(format: "停止 %02d:%02d", s / 60, s % 60))
+                                .monospacedDigit()
+                        } else {
+                            Text("本地录音")
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(callRecorder.isRecording ? Color.white : Color.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(callRecorder.isRecording ? Color.red : Color.red.opacity(0.12))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    if callTranslator.isLiveActive {
+                        callTranslator.stopLive()
+                    } else {
+                        callTranslator.startLive()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "captions.bubble")
+                        Text(callTranslator.isLiveActive ? "关闭字幕" : "字幕翻译")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(callTranslator.isLiveActive ? Color.white : Color.blue)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(callTranslator.isLiveActive ? Color.blue : Color.blue.opacity(0.12))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 2)
+
+            if callTranslator.isLiveActive || !callTranslator.statusText.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label(callTranslator.statusText.isEmpty ? "实时字幕" : callTranslator.statusText, systemImage: "waveform.and.magnifyingglass")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if #available(iOS 18.0, *), !callTranslator.liveTranscript.isEmpty {
+                            Button("系统翻译") {
+                                showLiveSystemTranslation = true
+                            }
+                            .font(.caption2.weight(.semibold))
+                        }
+                    }
+                    if !callTranslator.liveTranscript.isEmpty {
+                        Text(callTranslator.liveTranscript)
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if !callTranslator.liveTranslation.isEmpty {
+                        Divider()
+                        Text(callTranslator.liveTranslation)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(10)
+                .background(Color(.tertiarySystemFill).opacity(0.7))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             if showInCallDTMF {
