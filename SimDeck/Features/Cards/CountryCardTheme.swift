@@ -205,6 +205,23 @@ enum CountryCardTheme {
         Preset(id: "IN", title: "印度 · 泰姬陵", subtitle: "橙白绿暮色 · 镜池倒影"),
         Preset(id: "KZ", title: "哈萨克斯坦 · 巴伊杰列克塔", subtitle: "天蓝金芒 · 草原暮色"),
         Preset(id: "SA", title: "沙特阿拉伯 · 王国中心", subtitle: "皇家墨绿 · 沙漠金辉"),
+        Preset(id: "MO", title: "中国澳门 · 大三巴牌坊", subtitle: "翠绿莲韵 · 暮色天际线"),
+        Preset(id: "QA", title: "卡塔尔 · 多哈海湾", subtitle: "深栗暮色 · 伊斯兰艺术馆"),
+        Preset(id: "IL", title: "以色列 · 耶路撒冷", subtitle: "蓝白晨曦 · 古城金辉"),
+        Preset(id: "MX", title: "墨西哥 · 奇琴伊察", subtitle: "绿白红三色 · 玛雅金字塔"),
+        Preset(id: "BR", title: "巴西 · 里约热内卢", subtitle: "翠绿金蓝 · 面包山与海湾"),
+        Preset(id: "EG", title: "埃及 · 吉萨金字塔", subtitle: "红金落日 · 撒哈拉暮沙"),
+        Preset(id: "ZA", title: "南非 · 开普敦桌山", subtitle: "彩虹旗韵 · 海湾余晖"),
+        Preset(id: "EE", title: "爱沙尼亚 · 塔林老城", subtitle: "蓝黑雪夜 · 中世纪尖塔"),
+        Preset(id: "LV", title: "拉脱维亚 · 里加老城", subtitle: "栗红银白 · 黑头宫夜景"),
+        Preset(id: "LT", title: "立陶宛 · 特拉凯城堡", subtitle: "黄绿红三色 · 湖心古堡"),
+        Preset(id: "RS", title: "塞尔维亚 · 贝尔格莱德堡", subtitle: "红蓝白暮色 · 两河交汇"),
+        Preset(id: "RO", title: "罗马尼亚 · 布朗城堡", subtitle: "蓝黄红三色 · 山巅古堡"),
+        Preset(id: "BG", title: "保加利亚 · 索非亚大教堂", subtitle: "白绿红暮色 · 金顶圣殿"),
+        Preset(id: "HR", title: "克罗地亚 · 杜布罗夫尼克", subtitle: "亚得里亚蓝 · 红瓦海城"),
+        Preset(id: "SK", title: "斯洛伐克 · 布拉迪斯拉发城堡", subtitle: "白蓝红暮色 · 多瑙河畔"),
+        Preset(id: "SI", title: "斯洛文尼亚 · 布莱德湖", subtitle: "湖心教堂 · 阿尔卑斯倒影"),
+        Preset(id: "UA", title: "乌克兰 · 基辅圣索非亚", subtitle: "蓝天金麦 · 金顶晨光"),
         Preset(id: "TR", title: "土耳其 · 圣索菲亚大教堂", subtitle: "绯红星月 · 博斯普鲁斯与热气球"),
         Preset(id: "AE", title: "阿联酋 · 哈利法塔", subtitle: "红绿白丝带 · 迪拜天际线"),
         Preset(id: "VN", title: "越南 · 下龙湾", subtitle: "漆红金日 · 喀斯特海湾帆影"),
@@ -255,6 +272,23 @@ enum CountryCardTheme {
         case "IN": return "card_bg_in"
         case "KZ": return "card_bg_kz"
         case "SA": return "card_bg_sa"
+        case "MO": return "card_bg_mo"
+        case "QA": return "card_bg_qa"
+        case "IL": return "card_bg_il"
+        case "MX": return "card_bg_mx"
+        case "BR": return "card_bg_br"
+        case "EG": return "card_bg_eg"
+        case "ZA": return "card_bg_za"
+        case "EE": return "card_bg_ee"
+        case "LV": return "card_bg_lv"
+        case "LT": return "card_bg_lt"
+        case "RS": return "card_bg_rs"
+        case "RO": return "card_bg_ro"
+        case "BG": return "card_bg_bg"
+        case "HR": return "card_bg_hr"
+        case "SK": return "card_bg_sk"
+        case "SI": return "card_bg_si"
+        case "UA": return "card_bg_ua"
         case "TR": return "card_bg_tr"
         case "AE": return "card_bg_ae"
         case "VN": return "card_bg_vn"
