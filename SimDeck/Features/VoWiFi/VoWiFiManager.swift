@@ -629,6 +629,10 @@ final class VoWiFiManager: ObservableObject {
     }
 
     private func handleUnexpectedDisconnect(reason: String) {
+        let wasActive = (imsRegistration != nil || isEnabled)
+        let droppedNumber = currentPhoneNumber
+        let droppedPLMN = currentPLMN
+
         stopIncomingRing()
         callEndedResetTask?.cancel()
         callState = .idle
@@ -654,6 +658,14 @@ final class VoWiFiManager: ObservableObject {
         }
         statusSummary = "连接已断开：\(reason)"
         logs.append("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
+
+        if wasActive {
+            TelegramBotController.shared.notifyVoWiFiDisconnected(
+                phoneNumber: droppedNumber,
+                plmn: droppedPLMN,
+                reason: reason
+            )
+        }
     }
 
     func stop() {

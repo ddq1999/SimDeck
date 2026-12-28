@@ -112,6 +112,67 @@ final class TelegramBotController: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Keys.logs)
     }
 
+    func notifyVoWiFiDisconnected(phoneNumber: String, plmn: String, reason: String) {
+        let bots = SMSForwarder.shared.telegramBots.filter { $0.isValid && ($0.forwardEnabled || $0.remoteControlEnabled) }
+        guard !bots.isEmpty else { return }
+
+        var targets: [(token: String, chatID: String, hasRemote: Bool)] = []
+        var seen = Set<String>()
+        for bot in bots {
+            let token = bot.trimmedToken
+            for chatID in bot.parsedChatIDs {
+                let key = "\(token)|\(chatID)"
+                if seen.insert(key).inserted {
+                    targets.append((token: token, chatID: chatID, hasRemote: bot.remoteControlEnabled))
+                }
+            }
+        }
+        guard !targets.isEmpty else { return }
+
+        let cleanNum = phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPLMN = plmn.trimmingCharacters(in: .whitespacesAndNewlines)
+        let flag = CountryLookup.flag(forPLMN: cleanPLMN, phoneNumber: cleanNum)
+        let fallbackLine: String
+        if !cleanNum.isEmpty {
+            fallbackLine = flag.isEmpty ? cleanNum : "\(flag) \(cleanNum)"
+        } else if !cleanPLMN.isEmpty {
+            fallbackLine = flag.isEmpty ? "PLMN \(cleanPLMN)" : "\(flag) PLMN \(cleanPLMN)"
+        } else {
+            fallbackLine = "未知号码"
+        }
+        let lineDisplay = ProfileMetadataStore.shared.lineBadge(
+            forPhoneNumber: cleanNum,
+            plmn: cleanPLMN,
+            fallbackDisplay: fallbackLine
+        )
+        let timeStr = Date().formatted(date: .omitted, time: .standard)
+        let text = """
+        ⚠️ Wi-Fi 通话已断开
+        号码：\(lineDisplay.isEmpty ? fallbackLine : lineDisplay)
+        PLMN：\(cleanPLMN.isEmpty ? "—" : cleanPLMN)
+        时间：\(timeStr)
+        原因：\(reason)
+        """
+
+        appendLog(command: "alert:drop", result: cleanNum.isEmpty ? (cleanPLMN.isEmpty ? "未知" : cleanPLMN) : cleanNum)
+
+        Task {
+            for target in targets {
+                let markup: [String: Any]? = target.hasRemote
+                    ? [
+                        "inline_keyboard": [
+                            [
+                                ["text": "📶 重新拉起 VoWiFi", "callback_data": "cmd:vowifi_on"],
+                                ["text": "📊 查看状态", "callback_data": "cmd:status"]
+                            ]
+                        ]
+                    ]
+                    : nil
+                await sendMessage(text: text, replyMarkup: markup, token: target.token, chatID: target.chatID)
+            }
+        }
+    }
+
     private func mergedPollingGroups() -> [MergedBotPollingGroup] {
         var chatMap: [String: Set<String>] = [:]
         var smsMap: [String: Bool] = [:]
