@@ -88,6 +88,7 @@ final class CallTranslator: ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var lastTranslatedSnapshot = ""
     private var translateDebounceTask: Task<Void, Never>?
+    private var liveAuthRequested = false
 
     private enum Keys {
         static let sourceLocale = "simdeck.translator.source_locale"
@@ -114,6 +115,7 @@ final class CallTranslator: ObservableObject {
 
     func startLive() {
         guard !isLiveActive else { return }
+        liveAuthRequested = true
         liveTranscript = ""
         liveTranslation = ""
         lastTranslatedSnapshot = ""
@@ -121,8 +123,9 @@ final class CallTranslator: ObservableObject {
 
         SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.liveAuthRequested else { return }
                 guard authStatus == .authorized else {
+                    self.liveAuthRequested = false
                     self.statusText = "未授予语音识别权限，请在系统设置中开启"
                     return
                 }
@@ -168,6 +171,7 @@ final class CallTranslator: ObservableObject {
     }
 
     func stopLive() {
+        liveAuthRequested = false
         translateDebounceTask?.cancel()
         translateDebounceTask = nil
         CallTranslatorAudioTap.shared.finish()

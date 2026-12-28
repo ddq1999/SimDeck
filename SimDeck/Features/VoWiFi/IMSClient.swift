@@ -132,7 +132,12 @@ final class IMSClient: @unchecked Sendable {
     }()
     private var callID = UUID().uuidString.lowercased()
     private var fromTag = String(UUID().uuidString.prefix(8)).lowercased()
+    private let gmLock = NSLock()
+    private let cseqLock = NSLock()
     private var cseq = 1
+    private var subscribeCallID = UUID().uuidString.lowercased()
+    private var subscribeCSeq = 0
+    private var reRegisterAuthInFlight = false
 
     // Saved registered session state for SMS over IP / SUBSCRIBE / keepalive
     private var activeGm: GmIPsecParams?
@@ -274,7 +279,11 @@ final class IMSClient: @unchecked Sendable {
         for pcscfIP in orderedPCSCF {
             callID = UUID().uuidString.lowercased()
             fromTag = String(UUID().uuidString.prefix(8)).lowercased()
+            cseqLock.lock()
             cseq = 1
+            subscribeCallID = UUID().uuidString.lowercased()
+            subscribeCSeq = 0
+            cseqLock.unlock()
             do {
                 let res = try await registerWithPCSCF(
                     localIP: localIP,
@@ -757,11 +766,26 @@ final class IMSClient: @unchecked Sendable {
         activeGm = gm
     }
 
+    private func nextCSeq() -> Int {
+        cseqLock.lock()
+        defer { cseqLock.unlock() }
+        cseq += 1
+        return cseq
+    }
+
+    private func currentCSeq() -> Int {
+        cseqLock.lock()
+        defer { cseqLock.unlock() }
+        return cseq
+    }
+
     /// Sends a periodic SIP re-REGISTER over the active Gm IPsec/ESP tunnel so IMS registration does not expire overnight.
     func sendReRegister() async {
         guard !activePCSCFIP.isEmpty else { return }
-        cseq += 1
+        let seq = nextCSeq()
+        gmLock.lock()
         let viaPort = activeGm != nil ? clientPortS : localPort
+        gmLock.unlock()
         let impi = "\(identity.imsi)@\(activeHomeDomain)"
         let reAuth = "Digest username=\"\(impi)\", realm=\"\(activeHomeDomain)\", nonce=\"\", uri=\"sip:\(activeHomeDomain)\", response=\"\""
         let req = buildRegister(
@@ -777,9 +801,114 @@ final class IMSClient: @unchecked Sendable {
         )
         do {
             try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER")
-            log("↻ 已发送定期 SIP re-REGISTER 续期 (CSeq=\(cseq))")
+            log("↻ 已发送定期 SIP re-REGISTER 续期 (CSeq=\(seq))")
         } catch {
             log("⚠️ SIP re-REGISTER 发送失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func handleReRegister401(wwwAuth: String) async {
+        cseqLock.lock()
+        guard !reRegisterAuthInFlight else {
+            cseqLock.unlock()
+            return
+        }
+        reRegisterAuthInFlight = true
+        cseqLock.unlock()
+        defer {
+            cseqLock.lock()
+            reRegisterAuthInFlight = false
+            cseqLock.unlock()
+        }
+
+        let params = parseDigestParams(wwwAuth)
+        guard let realm = params["realm"], !realm.isEmpty,
+              let nonceB64 = params["nonce"],
+              let nonceBytes = Data(base64Encoded: nonceB64),
+              nonceBytes.count >= 32 else {
+            log("⚠️ re-REGISTER 401 缺少有效 nonce/realm")
+            return
+        }
+        let qop = params["qop"]
+        let opaque = params["opaque"]
+        let rand = nonceBytes.subdata(in: 0..<16)
+        let autn = nonceBytes.subdata(in: 16..<32)
+
+        do {
+            let authResult = try await usimAuth(rand, autn)
+            let impi = "\(identity.imsi)@\(activeHomeDomain)"
+            let digestURI = "sip:\(activeHomeDomain)"
+            switch authResult {
+            case .syncFailure(let auts):
+                let seq = nextCSeq()
+                gmLock.lock()
+                let viaPort = activeGm != nil ? clientPortS : localPort
+                gmLock.unlock()
+                let resyncAuth = "Digest username=\"\(impi)\", realm=\"\(realm)\", nonce=\"\(nonceB64)\", uri=\"\(digestURI)\", response=\"\", auts=\"\(auts.base64EncodedString())\""
+                let req = buildRegister(
+                    localIP: activeLocalIP,
+                    useIPv6: activeUseIPv6,
+                    homeDomain: activeHomeDomain,
+                    impu: activeIMPU,
+                    viaPort: viaPort,
+                    contactPort: viaPort,
+                    authHeader: resyncAuth,
+                    securityClient: activeSecurityVerify != nil ? securityClientHeader() : nil,
+                    securityVerify: activeSecurityVerify
+                )
+                try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER (AUTS)")
+                log("↻ re-REGISTER SQN 不同步，已发送 AUTS 同步 (CSeq=\(seq))")
+
+            case .success(let res, _, _):
+                let nc = "00000001"
+                let cnonce = String(UUID().uuidString.prefix(8)).lowercased()
+                let responseHex = computeAKAv1MD5Response(
+                    username: impi,
+                    realm: realm,
+                    resBytes: res,
+                    method: "REGISTER",
+                    uri: digestURI,
+                    nonce: nonceB64,
+                    qop: qop,
+                    nc: nc,
+                    cnonce: cnonce
+                )
+                var authParts = [
+                    "username=\"\(impi)\"",
+                    "realm=\"\(realm)\"",
+                    "nonce=\"\(nonceB64)\"",
+                    "uri=\"\(digestURI)\"",
+                    "response=\"\(responseHex)\"",
+                    "algorithm=AKAv1-MD5"
+                ]
+                if let qop, qop.contains("auth") {
+                    authParts.append("qop=auth")
+                    authParts.append("nc=\(nc)")
+                    authParts.append("cnonce=\"\(cnonce)\"")
+                }
+                if let opaque {
+                    authParts.append("opaque=\"\(opaque)\"")
+                }
+                let seq = nextCSeq()
+                gmLock.lock()
+                let viaPort = activeGm != nil ? clientPortS : localPort
+                gmLock.unlock()
+                let req = buildRegister(
+                    localIP: activeLocalIP,
+                    useIPv6: activeUseIPv6,
+                    homeDomain: activeHomeDomain,
+                    impu: activeIMPU,
+                    viaPort: viaPort,
+                    contactPort: viaPort,
+                    authHeader: "Digest " + authParts.joined(separator: ", "),
+                    securityClient: activeSecurityVerify != nil ? securityClientHeader() : nil,
+                    securityVerify: activeSecurityVerify
+                )
+                try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER [401 auth]")
+                log("✅ 已响应 re-REGISTER 401 质询并重发鉴权注册 (CSeq=\(seq))")
+            }
+        } catch {
+            log("⚠️ re-REGISTER 401 重鉴权失败：\(error.localizedDescription)")
         }
     }
 
@@ -810,14 +939,19 @@ final class IMSClient: @unchecked Sendable {
         let viaPort = activeGm != nil ? clientPortS : localPort
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredIdentityURI()
+        cseqLock.lock()
+        subscribeCSeq += 1
+        let subSeq = subscribeCSeq
+        let subCallID = subscribeCallID
+        cseqLock.unlock()
         var lines = [
             "SUBSCRIBE \(prefURI) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
             "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
             "To: <\(prefURI)>",
-            "Call-ID: \(UUID().uuidString.lowercased())",
-            "CSeq: 1 SUBSCRIBE",
+            "Call-ID: \(subCallID)",
+            "CSeq: \(subSeq) SUBSCRIBE",
             "Event: reg",
             "Expires: 3600",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>",
@@ -1512,7 +1646,10 @@ final class IMSClient: @unchecked Sendable {
 
     private func sendSIPDatagram(_ sipData: Data, label: String) async throws {
         let outerNH: UInt8 = activeUseIPv6 ? 41 : 4
-        if var gm = activeGm {
+        let gmSnapshot: (esp: Data, portS: UInt16)? = try {
+            gmLock.lock()
+            defer { gmLock.unlock() }
+            guard var gm = activeGm else { return nil }
             let udp: Data
             if activeUseIPv6 {
                 guard let u6 = IPv6UDPPacket.buildUDP(srcIP: activeLocalIP, srcPort: clientPortC, dstIP: activePCSCFIP, dstPort: gm.serverPortS, payload: sipData) else {
@@ -1530,6 +1667,10 @@ final class IMSClient: @unchecked Sendable {
             }
             let gmESP = try gm.wrapESP(udpDatagram: udp)
             activeGm = gm
+            return (gmESP, gm.serverPortS)
+        }()
+        if let gmSnapshot {
+            let gmESP = gmSnapshot.esp
             let frags: [Data]
             if activeUseIPv6 {
                 frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
@@ -1676,6 +1817,15 @@ final class IMSClient: @unchecked Sendable {
                         log("   [IMS 体] \(bodyText.replacingOccurrences(of: "\r\n", with: " | ").prefix(400))")
                     }
                 }
+            }
+            if code == 401,
+               let cseqVal = headers["cseq"]?.uppercased(),
+               cseqVal.contains("REGISTER"),
+               let wwwAuth = headers["www-authenticate"] {
+                Task { [weak self] in
+                    await self?.handleReRegister401(wwwAuth: wwwAuth)
+                }
+                return
             }
             handleCallSIPResponse(code: code, reason: reason, headers: headers, bodyData: bodyData)
             return

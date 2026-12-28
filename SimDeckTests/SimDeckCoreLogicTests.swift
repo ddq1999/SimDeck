@@ -3,9 +3,23 @@ import XCTest
 
 @MainActor
 final class SimDeckCoreLogicTests: XCTestCase {
+    private var suiteName = ""
+    private var testDefaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "com.example.simdeck.tests.\(UUID().uuidString)"
+        testDefaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        testDefaults.removePersistentDomain(forName: suiteName)
+        testDefaults = nil
+        super.tearDown()
+    }
+
     func testSMSMergeDeduplicatesWithinSameBatchAndCountsKept() {
-        let store = SMSStore()
-        store.clear()
+        let store = SMSStore(defaults: testDefaults)
 
         let dupID = UUID()
         let msg1 = SMSMessage(id: dupID, peer: "+441234", body: "a", direction: .incoming, timestamp: Date(), status: "已收到")
@@ -17,8 +31,7 @@ final class SimDeckCoreLogicTests: XCTestCase {
     }
 
     func testSMSMergeCountsKeptWhenAtCap() {
-        let store = SMSStore()
-        store.clear()
+        let store = SMSStore(defaults: testDefaults)
 
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         for i in 0..<200 {

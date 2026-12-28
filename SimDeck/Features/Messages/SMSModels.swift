@@ -84,11 +84,19 @@ final class SMSStore: ObservableObject {
     @Published private(set) var messages: [SMSMessage] = []
     @Published private(set) var unreadIDs: Set<UUID> = []
 
-    private let storageKey = "simdeck.sms.messages.v1"
-    private let unreadStorageKey = "simdeck.sms.unread_ids.v1"
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private let unreadStorageKey: String
     private let maxMessages = 200
 
-    init() {
+    init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = "simdeck.sms.messages.v1",
+        unreadStorageKey: String = "simdeck.sms.unread_ids.v1"
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        self.unreadStorageKey = unreadStorageKey
         load()
     }
 
@@ -214,11 +222,11 @@ final class SMSStore: ObservableObject {
     }
 
     private func load() {
-        if let data = UserDefaults.standard.data(forKey: storageKey),
+        if let data = defaults.data(forKey: storageKey),
            let decoded = try? JSONDecoder().decode([SMSMessage].self, from: data) {
             messages = decoded
         }
-        if let raw = UserDefaults.standard.stringArray(forKey: unreadStorageKey) {
+        if let raw = defaults.stringArray(forKey: unreadStorageKey) {
             let validIDs = Set(messages.map(\.id))
             unreadIDs = Set(raw.compactMap(UUID.init(uuidString:))).intersection(validIDs)
         }
@@ -226,10 +234,10 @@ final class SMSStore: ObservableObject {
 
     private func save() {
         guard let encoded = try? JSONEncoder().encode(messages) else { return }
-        UserDefaults.standard.set(encoded, forKey: storageKey)
+        defaults.set(encoded, forKey: storageKey)
     }
 
     private func saveUnread() {
-        UserDefaults.standard.set(unreadIDs.map(\.uuidString), forKey: unreadStorageKey)
+        defaults.set(unreadIDs.map(\.uuidString), forKey: unreadStorageKey)
     }
 }
