@@ -10,13 +10,41 @@ final class BackgroundKeepAlive: @unchecked Sendable {
     private var player: AVAudioPlayerNode?
     private var isRunning = false
     private let lock = NSLock()
+    private var interruptionObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
 
-    private init() {}
+    private init() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            guard let self,
+                  let info = notification.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+                return
+            }
+            if type == .ended {
+                self.resumeIfNeeded()
+            }
+        }
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] _ in
+            self?.rebuildIfNeeded()
+        }
+    }
 
     func start() {
         lock.lock(); defer { lock.unlock() }
         guard !isRunning else { return }
+        startLocked()
+    }
 
+    private func startLocked() {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -54,6 +82,37 @@ final class BackgroundKeepAlive: @unchecked Sendable {
             self.player = nil
             self.isRunning = false
         }
+    }
+
+    private func resumeIfNeeded() {
+        lock.lock(); defer { lock.unlock() }
+        guard isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+        if let engine, !engine.isRunning {
+            do {
+                try engine.start()
+                if let player, !player.isPlaying {
+                    player.play()
+                }
+            } catch {
+                player?.stop()
+                self.engine = nil
+                self.player = nil
+                startLocked()
+            }
+        }
+    }
+
+    private func rebuildIfNeeded() {
+        lock.lock(); defer { lock.unlock() }
+        guard isRunning else { return }
+        player?.stop()
+        engine?.stop()
+        player = nil
+        engine = nil
+        startLocked()
     }
 
     func stop() {

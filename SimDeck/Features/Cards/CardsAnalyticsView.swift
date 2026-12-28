@@ -131,7 +131,10 @@ struct CardsAnalyticsView: View {
     }
 
     private var calendarContent: some View {
-        ScrollView {
+        let byDay = expiryByDay
+        let monthCards = cardsForDisplayedMonth
+        let upcoming = upcomingCards
+        return ScrollView {
             SimDeckAdaptiveContainer(maxWidth: 820) {
                 VStack(alignment: .leading, spacing: 16) {
                     // Month card
@@ -152,8 +155,8 @@ struct CardsAnalyticsView: View {
                             VStack(spacing: 2) {
                                 Text(monthTitle)
                                     .font(.headline)
-                                if !cardsForDisplayedMonth.isEmpty {
-                                    Text("本月到期 \(cardsForDisplayedMonth.count) 张")
+                                if !monthCards.isEmpty {
+                                    Text("本月到期 \(monthCards.count) 张")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -197,7 +200,7 @@ struct CardsAnalyticsView: View {
 
                             ForEach(Array(monthDays.enumerated()), id: \.offset) { _, date in
                                 if let date {
-                                    dayCell(date)
+                                    dayCell(date, dayCards: byDay[date] ?? [])
                                 } else {
                                     Color.clear.frame(height: 44)
                                 }
@@ -217,7 +220,7 @@ struct CardsAnalyticsView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                     // Selected day cards
-                    if let day = selectedDay, let dayCards = expiryByDay[day], !dayCards.isEmpty {
+                    if let day = selectedDay, let dayCards = byDay[day], !dayCards.isEmpty {
                         sectionHeader("\(day.formatted(date: .abbreviated, time: .omitted)) 到期 (\(dayCards.count))")
                         VStack(spacing: 10) {
                             ForEach(dayCards) { card in
@@ -228,7 +231,7 @@ struct CardsAnalyticsView: View {
 
                     // Upcoming 60-day list
                     sectionHeader("近期与已过期清单（60天内）")
-                    if upcomingCards.isEmpty {
+                    if upcoming.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "checkmark.seal.fill")
                                 .font(.title2)
@@ -243,7 +246,7 @@ struct CardsAnalyticsView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     } else {
                         VStack(spacing: 10) {
-                            ForEach(upcomingCards) { card in
+                            ForEach(upcoming) { card in
                                 cardExpiryRow(card)
                             }
                         }
@@ -254,11 +257,10 @@ struct CardsAnalyticsView: View {
         }
     }
 
-    private func dayCell(_ date: Date) -> some View {
+    private func dayCell(_ date: Date, dayCards: [SimCardRecord]) -> some View {
         let dayNum = calendar.component(.day, from: date)
         let isToday = calendar.isDateInToday(date)
         let isSelected = selectedDay.map { calendar.isDate($0, inSameDayAs: date) } ?? false
-        let dayCards = expiryByDay[date] ?? []
 
         return Button {
             selectedDay = date
@@ -387,8 +389,8 @@ struct CardsAnalyticsView: View {
         return result.sorted { $0.bill.date > $1.bill.date }
     }
 
-    private var totalsByCurrency: [(currency: String, total: Double, count: Int)] {
-        let grouped = Dictionary(grouping: filteredBills) { $0.bill.currency.uppercased() }
+    private func totalsByCurrency(from bills: [(card: SimCardRecord, bill: CardBillRecord)]) -> [(currency: String, total: Double, count: Int)] {
+        let grouped = Dictionary(grouping: bills) { $0.bill.currency.uppercased() }
         return grouped.map { cur, items in
             (currency: cur, total: items.reduce(0) { $0 + $1.bill.amount }, count: items.count)
         }
@@ -396,7 +398,7 @@ struct CardsAnalyticsView: View {
     }
 
     private var availableCurrencies: [String] {
-        let list = totalsByCurrency.map(\.currency)
+        let list = totalsByCurrency(from: filteredBills).map(\.currency)
         return list.isEmpty ? Array(Set(allBills.map { $0.bill.currency.uppercased() })).sorted() : list
     }
 
@@ -407,9 +409,8 @@ struct CardsAnalyticsView: View {
         let amount: Double
     }
 
-    private var monthlySeries: [ChartEntry] {
-        let cur = selectedCurrency.isEmpty ? (availableCurrencies.first ?? "CNY") : selectedCurrency
-        let items = filteredBills.filter { $0.bill.currency.uppercased() == cur }
+    private func monthlySeries(from bills: [(card: SimCardRecord, bill: CardBillRecord)], currency: String) -> [ChartEntry] {
+        let items = bills.filter { $0.bill.currency.uppercased() == currency }
         let grouped = Dictionary(grouping: items) { item -> Date in
             let comps = calendar.dateComponents([.year, .month], from: item.bill.date)
             return calendar.date(from: comps) ?? item.bill.date
@@ -424,9 +425,8 @@ struct CardsAnalyticsView: View {
         }
     }
 
-    private var byCardSeries: [ChartEntry] {
-        let cur = selectedCurrency.isEmpty ? (availableCurrencies.first ?? "CNY") : selectedCurrency
-        let items = filteredBills.filter { $0.bill.currency.uppercased() == cur }
+    private func byCardSeries(from bills: [(card: SimCardRecord, bill: CardBillRecord)], currency: String) -> [ChartEntry] {
+        let items = bills.filter { $0.bill.currency.uppercased() == currency }
         let grouped = Dictionary(grouping: items) { $0.card.id }
         return grouped.compactMap { id, list in
             guard let name = list.first?.card.nickname else { return nil }
@@ -436,7 +436,15 @@ struct CardsAnalyticsView: View {
     }
 
     private var billsContent: some View {
-        ScrollView {
+        let bills = filteredBills
+        let totals = totalsByCurrency(from: bills)
+        let activeCurrency = (selectedCurrency.isEmpty || !totals.contains(where: { $0.currency == selectedCurrency }))
+            ? (totals.first?.currency ?? "CNY")
+            : selectedCurrency
+        let mSeries = monthlySeries(from: bills, currency: activeCurrency)
+        let cSeries = byCardSeries(from: bills, currency: activeCurrency)
+
+        return ScrollView {
             SimDeckAdaptiveContainer(maxWidth: 820) {
                 VStack(alignment: .leading, spacing: 16) {
                     Picker("统计周期", selection: $billPeriod) {
@@ -446,7 +454,7 @@ struct CardsAnalyticsView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    if totalsByCurrency.isEmpty {
+                    if totals.isEmpty {
                         ContentUnavailableView(
                             "暂无账单记录",
                             systemImage: "chart.bar.xaxis",
@@ -457,8 +465,8 @@ struct CardsAnalyticsView: View {
                         // Currency totals strip
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 12) {
-                                ForEach(totalsByCurrency, id: \.currency) { item in
-                                    let isSelected = (selectedCurrency.isEmpty ? totalsByCurrency.first?.currency : selectedCurrency) == item.currency
+                                ForEach(totals, id: \.currency) { item in
+                                    let isSelected = activeCurrency == item.currency
                                     Button {
                                         selectedCurrency = item.currency
                                     } label: {
@@ -481,10 +489,9 @@ struct CardsAnalyticsView: View {
                         }
 
                         // Monthly chart
-                        let mSeries = monthlySeries
                         if !mSeries.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("按月趋势（\(selectedCurrency.isEmpty ? (totalsByCurrency.first?.currency ?? "") : selectedCurrency)）")
+                                Text("按月趋势（\(activeCurrency)）")
                                     .font(.subheadline.weight(.semibold))
                                 Chart(mSeries) { entry in
                                     BarMark(
@@ -502,11 +509,11 @@ struct CardsAnalyticsView: View {
                         }
 
                         // By-card chart
-                        if !byCardSeries.isEmpty {
+                        if !cSeries.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("按卡片分布（\(selectedCurrency.isEmpty ? (totalsByCurrency.first?.currency ?? "") : selectedCurrency)）")
+                                Text("按卡片分布（\(activeCurrency)）")
                                     .font(.subheadline.weight(.semibold))
-                                Chart(byCardSeries) { entry in
+                                Chart(cSeries) { entry in
                                     BarMark(
                                         x: .value("金额", entry.amount),
                                         y: .value("卡片", entry.label)
@@ -514,7 +521,7 @@ struct CardsAnalyticsView: View {
                                     .foregroundStyle(Color.teal.gradient)
                                     .cornerRadius(5)
                                 }
-                                .frame(height: max(120, CGFloat(byCardSeries.count) * 34))
+                                .frame(height: max(120, CGFloat(cSeries.count) * 34))
                             }
                             .padding(14)
                             .background(Color(.secondarySystemGroupedBackground))
@@ -523,9 +530,9 @@ struct CardsAnalyticsView: View {
 
                         // Recent bill list
                         HStack {
-                            sectionHeader("明细记录 (\(filteredBills.count))")
+                            sectionHeader("明细记录 (\(bills.count))")
                             Spacer()
-                            if let csvURL = makeBillsCSVFile() {
+                            if let csvURL = makeBillsCSVFile(from: bills) {
                                 ShareLink(item: csvURL) {
                                     Label("导出 CSV", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
@@ -533,7 +540,7 @@ struct CardsAnalyticsView: View {
                             }
                         }
                         VStack(spacing: 8) {
-                            ForEach(filteredBills, id: \.bill.id) { item in
+                            ForEach(bills, id: \.bill.id) { item in
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.bill.title)
@@ -565,15 +572,15 @@ struct CardsAnalyticsView: View {
             .padding(.horizontal, 2)
     }
 
-    private func makeBillsCSVFile() -> URL? {
-        guard !filteredBills.isEmpty else { return nil }
+    private func makeBillsCSVFile(from bills: [(card: SimCardRecord, bill: CardBillRecord)]) -> URL? {
+        guard !bills.isEmpty else { return nil }
         func esc(_ s: String) -> String {
             let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
             return "\"\(escaped)\""
         }
         let fmt = ISO8601DateFormatter()
         var lines = ["日期,卡片昵称,运营商,国家,项目,金额,币种,备注"]
-        for item in filteredBills {
+        for item in bills {
             lines.append([
                 esc(fmt.string(from: item.bill.date)),
                 esc(item.card.nickname),

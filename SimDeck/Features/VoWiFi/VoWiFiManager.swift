@@ -570,7 +570,7 @@ final class VoWiFiManager: ObservableObject {
             pendingCallStartDate = nil
             isCallMuted = false
             isCallSpeaker = false
-            if isEnabled && enableBackgroundKeepAlive {
+            if (isEnabled && enableBackgroundKeepAlive) || TelegramBotController.shared.isRemoteControlEnabled {
                 BackgroundKeepAlive.shared.start()
             }
             scheduleCallIdleReset()

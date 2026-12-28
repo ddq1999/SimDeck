@@ -561,7 +561,7 @@ private struct CallRecordingDetailSheet: View {
         }
         do {
             if audioPlayer == nil {
-                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 try AVAudioSession.sharedInstance().setActive(true)
                 audioPlayer = try AVAudioPlayer(contentsOf: fileURL)
             }
