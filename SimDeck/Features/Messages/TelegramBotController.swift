@@ -39,6 +39,7 @@ final class TelegramBotController: ObservableObject {
     private var activeGroups: [String: MergedBotPollingGroup] = [:]
     private var lastUpdateIDs: [String: Int64] = [:]
     private var seededTokens: Set<String> = []
+    private var registeredMenuTokens: Set<String> = []
     private let maxLogs = 15
 
     private enum Keys {
@@ -77,6 +78,7 @@ final class TelegramBotController: ObservableObject {
             activeGroups.removeValue(forKey: token)
             tokenStatuses.removeValue(forKey: token)
             seededTokens.remove(token)
+            registeredMenuTokens.remove(token)
         }
 
         // Update merged permissions for active tokens & start new ones
@@ -134,6 +136,10 @@ final class TelegramBotController: ObservableObject {
     }
 
     private func runPollLoop(forToken token: String) async {
+        if !registeredMenuTokens.contains(token) {
+            await registerBotMenu(token: token)
+            registeredMenuTokens.insert(token)
+        }
         while !Task.isCancelled, let group = activeGroups[token] {
             let isSeeded = seededTokens.contains(token)
             let timeout = isSeeded ? 20 : 0
@@ -210,13 +216,15 @@ final class TelegramBotController: ObservableObject {
             let cbID = cb["id"] as? String ?? ""
             let data = cb["data"] as? String ?? ""
             let fromID = stringifyID((cb["from"] as? [String: Any])?["id"])
-            let msgChatID = stringifyID(((cb["message"] as? [String: Any])?["chat"] as? [String: Any])?["id"])
+            let msgDict = cb["message"] as? [String: Any]
+            let msgChatID = stringifyID((msgDict?["chat"] as? [String: Any])?["id"])
+            let msgID = (msgDict?["message_id"] as? Int64) ?? (msgDict?["message_id"] as? Int).map(Int64.init)
             guard group.allowedChatIDs.contains(msgChatID),
                   fromID.isEmpty || group.allowedChatIDs.contains(fromID) || msgChatID.hasPrefix("-") else {
                 return
             }
             await answerCallback(id: cbID, token: group.token)
-            await handleCallback(data, group: group, chatID: msgChatID)
+            await handleCallback(data, group: group, chatID: msgChatID, messageID: msgID)
             return
         }
 
@@ -235,14 +243,40 @@ final class TelegramBotController: ObservableObject {
         await handleCommand(text.trimmingCharacters(in: .whitespacesAndNewlines), group: group, chatID: chatID)
     }
 
-    private func handleCallback(_ data: String, group: MergedBotPollingGroup, chatID: String) async {
+    private func handleCallback(_ data: String, group: MergedBotPollingGroup, chatID: String, messageID: Int64?) async {
         switch data {
+        case "cmd:menu":
+            await upsertPanel(
+                text: buildMenuText(allowSMS: group.allowRemoteSMS),
+                replyMarkup: mainMenuMarkup(),
+                token: group.token,
+                chatID: chatID,
+                messageID: messageID
+            )
+            appendLog(command: "btn:menu", result: "打开主菜单")
         case "cmd:status":
-            await sendMessage(text: buildStatusText(allowSMS: group.allowRemoteSMS), replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
-            appendLog(command: "btn:status", result: "已回传状态")
+            await upsertPanel(
+                text: buildStatusText(allowSMS: group.allowRemoteSMS),
+                replyMarkup: mainMenuMarkup(),
+                token: group.token,
+                chatID: chatID,
+                messageID: messageID
+            )
+            appendLog(command: "btn:status", result: "已刷新状态")
         case "cmd:list":
-            await sendProfileList(token: group.token, chatID: chatID)
-            appendLog(command: "btn:list", result: "已回传卡列表")
+            await sendProfileList(token: group.token, chatID: chatID, messageID: messageID)
+            appendLog(command: "btn:list", result: "已打开卡列表")
+        case "cmd:sms_help":
+            let tip = group.allowRemoteSMS
+                ? "📨 远程发短信格式：\n/sms <对方号码> <短信内容>\n\n示例：\n/sms +447884490307 Hello"
+                : "🔒 此 Bot 尚未开启远程发短信。\n请在 SimDeck「信息 → 转发与 TG 控制」中开启「允许远程发短信」。"
+            await upsertPanel(
+                text: tip,
+                replyMarkup: ["inline_keyboard": [[["text": "⬅️ 返回主菜单", "callback_data": "cmd:menu"]]]],
+                token: group.token,
+                chatID: chatID,
+                messageID: messageID
+            )
         case "cmd:vowifi_on":
             await runVoWiFiConnect(group: group, chatID: chatID)
         case "cmd:vowifi_off":
@@ -257,31 +291,53 @@ final class TelegramBotController: ObservableObject {
     }
 
     private func handleCommand(_ raw: String, group: MergedBotPollingGroup, chatID: String) async {
+        // Support direct taps on persistent Reply Keyboard buttons
+        switch raw {
+        case "📊 状态", "🔄 刷新状态", "状态":
+            await sendMessage(text: buildStatusText(allowSMS: group.allowRemoteSMS), replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
+            appendLog(command: "kb:status", result: "已回传状态")
+            return
+        case "📇 卡槽/切卡", "切卡":
+            await sendProfileList(token: group.token, chatID: chatID, messageID: nil)
+            appendLog(command: "kb:list", result: "已回传卡列表")
+            return
+        case "📶 拉起 VoWiFi":
+            await runVoWiFiConnect(group: group, chatID: chatID)
+            return
+        case "🔌 断开 VoWiFi":
+            await runVoWiFiDisconnect(group: group, chatID: chatID)
+            return
+        case "☰ 菜单", "菜单":
+            await sendMessage(text: buildMenuText(allowSMS: group.allowRemoteSMS), replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
+            return
+        default:
+            break
+        }
+
         let parts = raw.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
         guard let first = parts.first else { return }
         let cmd = String(first).split(separator: "@").first.map(String.init)?.lowercased() ?? ""
 
         switch cmd {
         case "/start", "/menu", "/help":
-            let help = """
-            \(buildStatusText(allowSMS: group.allowRemoteSMS))
-
-            可用指令：
-            /status — 查看当前状态
-            /list — 列出卡内 eSIM（带快捷按钮）
-            /switch <序号> [on] — 切卡（加 on 自动拉起 VoWiFi）
-            /vowifi on|off — 拉起或断开 VoWiFi
-            /sms <号码> <内容> — 发送短信（需开启远程发信）
-            """
-            await sendMessage(text: help, replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
-            appendLog(command: cmd, result: "已发送菜单")
+            // Send persistent bottom shortcut keyboard on /start, then inline visual panel
+            if cmd == "/start" {
+                await sendMessage(
+                    text: "已启用快捷控制面板，可直接点左下角「☰ 菜单」或下方按钮操作。",
+                    replyMarkup: persistentReplyKeyboardMarkup(),
+                    token: group.token,
+                    chatID: chatID
+                )
+            }
+            await sendMessage(text: buildMenuText(allowSMS: group.allowRemoteSMS), replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
+            appendLog(command: cmd, result: "已发送可视化面板")
 
         case "/status":
             await sendMessage(text: buildStatusText(allowSMS: group.allowRemoteSMS), replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
             appendLog(command: "/status", result: "已回传状态")
 
         case "/list":
-            await sendProfileList(token: group.token, chatID: chatID)
+            await sendProfileList(token: group.token, chatID: chatID, messageID: nil)
             appendLog(command: "/list", result: "已回传卡列表")
 
         case "/switch":
@@ -310,21 +366,21 @@ final class TelegramBotController: ObservableObject {
         }
     }
 
-    private func sendProfileList(token: String, chatID: String) async {
+    private func sendProfileList(token: String, chatID: String, messageID: Int64?) async {
         guard let reader = usbReader else {
-            await sendMessage(text: "❌ 读卡器未初始化", replyMarkup: nil, token: token, chatID: chatID)
+            await upsertPanel(text: "❌ 读卡器未初始化", replyMarkup: mainMenuMarkup(), token: token, chatID: chatID, messageID: messageID)
             return
         }
         guard reader.connectedSlotName != nil else {
-            await sendMessage(text: "⚠️ 未检测到已连接的 USB 读卡器 / 卡槽", replyMarkup: mainMenuMarkup(), token: token, chatID: chatID)
+            await upsertPanel(text: "⚠️ 未检测到已连接的 USB 读卡器 / 卡槽", replyMarkup: mainMenuMarkup(), token: token, chatID: chatID, messageID: messageID)
             return
         }
         if reader.profiles.isEmpty {
-            await sendMessage(text: "当前卡内暂无 Profile（可点击 App 刷新）", replyMarkup: mainMenuMarkup(), token: token, chatID: chatID)
+            await upsertPanel(text: "当前卡内暂无 Profile（可在 App 内刷新读卡器）", replyMarkup: mainMenuMarkup(), token: token, chatID: chatID, messageID: messageID)
             return
         }
 
-        var lines = ["📇 卡槽内 eSIM 列表："]
+        var lines = ["📇 卡槽内 eSIM 列表（点击按钮直接操作）："]
         var keyboard: [[[String: String]]] = []
         for (idx, p) in reader.profiles.enumerated() {
             let num = idx + 1
@@ -335,8 +391,11 @@ final class TelegramBotController: ObservableObject {
                 ["text": "切 \(num)+VoWiFi", "callback_data": "swv:\(num)"]
             ])
         }
-        keyboard.append([["text": "🔄 刷新状态", "callback_data": "cmd:status"]])
-        await sendMessage(text: lines.joined(separator: "\n"), replyMarkup: ["inline_keyboard": keyboard], token: token, chatID: chatID)
+        keyboard.append([
+            ["text": "🔄 刷新列表", "callback_data": "cmd:list"],
+            ["text": "⬅️ 返回主菜单", "callback_data": "cmd:menu"]
+        ])
+        await upsertPanel(text: lines.joined(separator: "\n"), replyMarkup: ["inline_keyboard": keyboard], token: token, chatID: chatID, messageID: messageID)
     }
 
     private func runSwitchProfile(index: Int, startVoWiFi: Bool, group: MergedBotPollingGroup, chatID: String) async {
@@ -500,6 +559,14 @@ final class TelegramBotController: ObservableObject {
         """
     }
 
+    private func buildMenuText(allowSMS: Bool) -> String {
+        """
+        \(buildStatusText(allowSMS: allowSMS))
+
+        👇 直接点击下方按钮操作，或点左下角「☰ 菜单」快速选择指令：
+        """
+    }
+
     private func mainMenuMarkup() -> [String: Any] {
         [
             "inline_keyboard": [
@@ -510,9 +577,104 @@ final class TelegramBotController: ObservableObject {
                 [
                     ["text": "📶 拉起 VoWiFi", "callback_data": "cmd:vowifi_on"],
                     ["text": "🔌 断开 VoWiFi", "callback_data": "cmd:vowifi_off"]
+                ],
+                [
+                    ["text": "📨 发短信说明", "callback_data": "cmd:sms_help"]
                 ]
             ]
         ]
+    }
+
+    private func persistentReplyKeyboardMarkup() -> [String: Any] {
+        [
+            "keyboard": [
+                [
+                    ["text": "📊 状态"],
+                    ["text": "📇 卡槽/切卡"]
+                ],
+                [
+                    ["text": "📶 拉起 VoWiFi"],
+                    ["text": "🔌 断开 VoWiFi"]
+                ],
+                [
+                    ["text": "☰ 菜单"]
+                ]
+            ],
+            "resize_keyboard": true,
+            "is_persistent": true
+        ]
+    }
+
+    private func registerBotMenu(token: String) async {
+        // 1. Register localized commands shown when tapping Telegram's bottom-left ☰ Menu button
+        if let cmdURL = URL(string: "https://api.telegram.org/bot\(token)/setMyCommands") {
+            var req = URLRequest(url: cmdURL)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 10
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let payload: [String: Any] = [
+                "commands": [
+                    ["command": "menu", "description": "打开可视化控制面板"],
+                    ["command": "status", "description": "查看读卡器与 VoWiFi 状态"],
+                    ["command": "list", "description": "eSIM 卡槽列表与一键切卡"],
+                    ["command": "vowifi", "description": "拉起或断开 VoWiFi（on/off）"],
+                    ["command": "sms", "description": "远程发送短信（号码 内容）"]
+                ]
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            _ = try? await URLSession.shared.data(for: req)
+        }
+
+        // 2. Ensure the bottom-left button displays the commands menu (☰)
+        if let btnURL = URL(string: "https://api.telegram.org/bot\(token)/setChatMenuButton") {
+            var req = URLRequest(url: btnURL)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 10
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let payload: [String: Any] = [
+                "menu_button": ["type": "commands"]
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            _ = try? await URLSession.shared.data(for: req)
+        }
+    }
+
+    private func upsertPanel(text: String, replyMarkup: [String: Any]?, token: String, chatID: String, messageID: Int64?) async {
+        if let messageID, await editMessageText(text: text, replyMarkup: replyMarkup, token: token, chatID: chatID, messageID: messageID) {
+            return
+        }
+        await sendMessage(text: text, replyMarkup: replyMarkup, token: token, chatID: chatID)
+    }
+
+    private func editMessageText(text: String, replyMarkup: [String: Any]?, token: String, chatID: String, messageID: Int64) async -> Bool {
+        guard let url = URL(string: "https://api.telegram.org/bot\(token)/editMessageText") else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = [
+            "chat_id": chatID,
+            "message_id": messageID,
+            "text": text,
+            "disable_web_page_preview": true
+        ]
+        if let replyMarkup {
+            payload["reply_markup"] = replyMarkup
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                return true
+            }
+            // Treat "message is not modified" as success to avoid spamming duplicate panels
+            if let str = String(data: data, encoding: .utf8), str.contains("message is not modified") {
+                return true
+            }
+            return false
+        } catch {
+            return false
+        }
     }
 
     private func sendMessage(text: String, replyMarkup: [String: Any]?, token: String, chatID: String) async {
