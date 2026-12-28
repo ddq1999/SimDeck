@@ -403,18 +403,24 @@ struct CardsAnalyticsView: View {
     private struct ChartEntry: Identifiable {
         let id: String
         let label: String
+        let monthDate: Date?
         let amount: Double
     }
 
     private var monthlySeries: [ChartEntry] {
         let cur = selectedCurrency.isEmpty ? (availableCurrencies.first ?? "CNY") : selectedCurrency
         let items = filteredBills.filter { $0.bill.currency.uppercased() == cur }
+        let grouped = Dictionary(grouping: items) { item -> Date in
+            let comps = calendar.dateComponents([.year, .month], from: item.bill.date)
+            return calendar.date(from: comps) ?? item.bill.date
+        }
+        let distinctYears = Set(grouped.keys.map { calendar.component(.year, from: $0) }).count
         let fmt = DateFormatter()
-        fmt.dateFormat = "yy-MM"
-        let grouped = Dictionary(grouping: items) { fmt.string(from: $0.bill.date) }
-        return grouped.keys.sorted().map { key in
-            let sum = (grouped[key] ?? []).reduce(0) { $0 + $1.bill.amount }
-            return ChartEntry(id: key, label: String(key.dropFirst(3)) + "月", amount: sum)
+        fmt.dateFormat = distinctYears > 1 ? "yy/MM" : "M月"
+        return grouped.keys.sorted().map { monthDate in
+            let sum = (grouped[monthDate] ?? []).reduce(0) { $0 + $1.bill.amount }
+            let label = fmt.string(from: monthDate)
+            return ChartEntry(id: String(monthDate.timeIntervalSince1970), label: label, monthDate: monthDate, amount: sum)
         }
     }
 
@@ -424,7 +430,7 @@ struct CardsAnalyticsView: View {
         let grouped = Dictionary(grouping: items) { $0.card.id }
         return grouped.compactMap { id, list in
             guard let name = list.first?.card.nickname else { return nil }
-            return ChartEntry(id: id.uuidString, label: name, amount: list.reduce(0) { $0 + $1.bill.amount })
+            return ChartEntry(id: id.uuidString, label: name, monthDate: nil, amount: list.reduce(0) { $0 + $1.bill.amount })
         }
         .sorted { $0.amount > $1.amount }
     }
@@ -475,11 +481,12 @@ struct CardsAnalyticsView: View {
                         }
 
                         // Monthly chart
-                        if !monthlySeries.isEmpty {
+                        let mSeries = monthlySeries
+                        if !mSeries.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("按月趋势（\(selectedCurrency.isEmpty ? (totalsByCurrency.first?.currency ?? "") : selectedCurrency)）")
                                     .font(.subheadline.weight(.semibold))
-                                Chart(monthlySeries) { entry in
+                                Chart(mSeries) { entry in
                                     BarMark(
                                         x: .value("月份", entry.label),
                                         y: .value("金额", entry.amount)

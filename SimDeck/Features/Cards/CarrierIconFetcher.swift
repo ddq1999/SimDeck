@@ -15,7 +15,11 @@ final class CarrierIconStore: ObservableObject {
     static let shared = CarrierIconStore()
 
     @Published private(set) var iconURLs: [String: String] = [:]
-    private var memoryImages: [String: UIImage] = [:]
+    private var memoryImages: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 80
+        return cache
+    }()
     private let urlsStorageKey = "simdeck.carrier_icon_urls.v1"
 
     private let cacheDir: URL = {
@@ -58,10 +62,11 @@ final class CarrierIconStore: ObservableObject {
     }
 
     func image(forURL urlString: String) -> UIImage? {
-        if let cached = memoryImages[urlString] { return cached }
+        let cacheKey = urlString as NSString
+        if let cached = memoryImages.object(forKey: cacheKey) { return cached }
         let file = diskPath(forURL: urlString)
         if let data = try? Data(contentsOf: file), let img = UIImage(data: data) {
-            memoryImages[urlString] = img
+            memoryImages.setObject(img, forKey: cacheKey)
             return img
         }
         return nil
@@ -73,7 +78,7 @@ final class CarrierIconStore: ObservableObject {
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
             guard let img = UIImage(data: data) else { return nil }
-            memoryImages[urlString] = img
+            memoryImages.setObject(img, forKey: urlString as NSString)
             try? data.write(to: diskPath(forURL: urlString), options: .atomic)
             return img
         } catch {

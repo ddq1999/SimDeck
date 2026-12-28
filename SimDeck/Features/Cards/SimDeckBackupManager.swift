@@ -340,8 +340,8 @@ struct SimDeckBackupSheet: View {
     @State private var exportDoc: SimDeckBackupDocument?
     @State private var showExporter = false
     @State private var showImporter = false
-    @State private var includeSMS = true
-    @State private var includeCalls = true
+    @State private var includeSMS = false
+    @State private var includeCalls = false
     @State private var includeLPAVault = false
     @State private var statusMessage: String?
     @State private var isError = false
@@ -399,7 +399,7 @@ struct SimDeckBackupSheet: View {
                         Label("从备份文件恢复", systemImage: "square.and.arrow.down")
                     }
                 } footer: {
-                    Text("包含卡片信息、账单、保号历史、备注、图标 URL、卡面主题、IMEI 以及可选的短信和通话记录（不含相册自定义图片原图）。恢复时智能合并，不会重复创建。")
+                    Text("导出文件为明文 JSON（含卡片信息、账单、保号历史、分组、排序、绑定账号、短信模板、备注、图标 URL、卡面主题、IMEI）。为保护隐私，短信、通话记录与未启用激活码库默认关闭，可按需开启。恢复时智能合并，兼容旧版备份。")
                 }
 
                 if let statusMessage {

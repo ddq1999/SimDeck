@@ -9,7 +9,11 @@ final class CardVisualStore: ObservableObject {
     static let shared = CardVisualStore()
 
     @Published private(set) var revision: Int = 0
-    private var memoryImages: [String: UIImage] = [:]
+    private var memoryImages: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 40
+        return cache
+    }()
     private let themeStorageKey = "simdeck.card_theme_overrides.v1"
     private let maskedStorageKey = "simdeck.card_phone_masked.v1"
     private var themeOverrides: [String: String] = [:]
@@ -66,36 +70,39 @@ final class CardVisualStore: ObservableObject {
 
     func customBackgroundImage(for cardID: UUID) -> UIImage? {
         let key = cardID.uuidString
-        if let cached = memoryImages[key] { return cached }
+        let cacheKey = key as NSString
+        if let cached = memoryImages.object(forKey: cacheKey) { return cached }
         let file = bgDir.appendingPathComponent("\(key).jpg")
         guard let data = try? Data(contentsOf: file), let img = UIImage(data: data) else {
             return nil
         }
-        memoryImages[key] = img
+        memoryImages.setObject(img, forKey: cacheKey)
         return img
     }
 
     func hasCustomBackground(for cardID: UUID) -> Bool {
-        let file = bgDir.appendingPathComponent("\(cardID.uuidString).jpg")
-        return memoryImages[cardID.uuidString] != nil || FileManager.default.fileExists(atPath: file.path)
+        let key = cardID.uuidString
+        let file = bgDir.appendingPathComponent("\(key).jpg")
+        return memoryImages.object(forKey: key as NSString) != nil || FileManager.default.fileExists(atPath: file.path)
     }
 
     func setCustomBackground(imageData: Data, for cardID: UUID) {
         let key = cardID.uuidString
+        let cacheKey = key as NSString
         let file = bgDir.appendingPathComponent("\(key).jpg")
         // Downscale & compress so card scrolling stays silky smooth and disk usage stays tiny.
         if let source = UIImage(data: imageData) {
             let resized = Self.downscale(image: source, maxDimension: 1200)
             if let jpeg = resized.jpegData(compressionQuality: 0.82) {
                 try? jpeg.write(to: file, options: .atomic)
-                memoryImages[key] = resized
+                memoryImages.setObject(resized, forKey: cacheKey)
                 revision &+= 1
                 return
             }
         }
         try? imageData.write(to: file, options: .atomic)
         if let img = UIImage(data: imageData) {
-            memoryImages[key] = img
+            memoryImages.setObject(img, forKey: cacheKey)
         }
         revision &+= 1
     }
@@ -104,7 +111,7 @@ final class CardVisualStore: ObservableObject {
         let key = cardID.uuidString
         let file = bgDir.appendingPathComponent("\(key).jpg")
         try? FileManager.default.removeItem(at: file)
-        memoryImages.removeValue(forKey: key)
+        memoryImages.removeObject(forKey: key as NSString)
         revision &+= 1
     }
 
@@ -113,7 +120,7 @@ final class CardVisualStore: ObservableObject {
         let key = cardID.uuidString
         let file = bgDir.appendingPathComponent("\(key).jpg")
         try? FileManager.default.removeItem(at: file)
-        memoryImages.removeValue(forKey: key)
+        memoryImages.removeObject(forKey: key as NSString)
         themeOverrides.removeValue(forKey: key)
         if let data = try? JSONEncoder().encode(themeOverrides) {
             UserDefaults.standard.set(data, forKey: themeStorageKey)

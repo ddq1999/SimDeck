@@ -11,7 +11,9 @@ enum SimDeckTab: Hashable {
 
 @MainActor
 final class AppContainer: ObservableObject {
-    let modelContainer: ModelContainer
+    @Published private(set) var modelContainer: ModelContainer?
+    @Published private(set) var persistenceError: String?
+
     let keychain: KeychainStore
     let reminderScheduler: ReminderScheduler
     let bleReader: BLEReaderManager
@@ -24,9 +26,18 @@ final class AppContainer: ObservableObject {
     @Published var selectedTab: SimDeckTab = .cards
     @Published var pendingDialNumber: String?
     @Published var pendingSMSRecipient: String?
+    private let inMemory: Bool
 
     init(inMemory: Bool = false) {
-        self.modelContainer = PersistenceController.makeContainer(inMemory: inMemory)
+        self.inMemory = inMemory
+        switch PersistenceController.makeContainerResult(inMemory: inMemory) {
+        case .success(let container):
+            self.modelContainer = container
+            self.persistenceError = nil
+        case .failure(let error):
+            self.modelContainer = nil
+            self.persistenceError = error.localizedDescription
+        }
         self.keychain = KeychainStore(service: "com.example.simdeck")
         self.reminderScheduler = ReminderScheduler()
         self.bleReader = BLEReaderManager()
@@ -36,6 +47,17 @@ final class AppContainer: ObservableObject {
         self.bonjourBrowser = BonjourServiceBrowser()
         self.voWiFiEngine = StubVoWiFiEngine()
         TelegramBotController.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
+    }
+
+    func retryPersistence() {
+        switch PersistenceController.makeContainerResult(inMemory: inMemory) {
+        case .success(let container):
+            self.modelContainer = container
+            self.persistenceError = nil
+        case .failure(let error):
+            self.modelContainer = nil
+            self.persistenceError = error.localizedDescription
+        }
     }
 
     func openDialer(number: String) {

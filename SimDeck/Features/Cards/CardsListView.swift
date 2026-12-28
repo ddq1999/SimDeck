@@ -118,6 +118,7 @@ struct CardsListView: View {
                         .buttonStyle(.borderedProminent)
                     }
                 } else {
+                    let visibleCards = filteredCards
                     ScrollView {
                         SimDeckAdaptiveContainer(maxWidth: 1120) {
                             VStack(alignment: .leading, spacing: 16) {
@@ -128,7 +129,7 @@ struct CardsListView: View {
                                 }
 
                                 HStack {
-                                    Text(activeFilter == .all ? "全部卡片 (\(filteredCards.count))" : "筛选结果 (\(filteredCards.count))")
+                                    Text(activeFilter == .all ? "全部卡片 (\(visibleCards.count))" : "筛选结果 (\(visibleCards.count))")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                     if activeFilter != .all || !activeGroup.isEmpty {
@@ -167,7 +168,7 @@ struct CardsListView: View {
                                 }
                                 .padding(.horizontal, 2)
 
-                                if filteredCards.isEmpty {
+                                if visibleCards.isEmpty {
                                     ContentUnavailableView(
                                         "没有匹配的卡片",
                                         systemImage: "line.3.horizontal.decrease.circle",
@@ -177,7 +178,7 @@ struct CardsListView: View {
                                     .padding(.vertical, 24)
                                 } else {
                                     LazyVGrid(columns: gridColumns, spacing: 16) {
-                                        ForEach(filteredCards) { card in
+                                        ForEach(visibleCards) { card in
                                             NavigationLink(destination: CardDetailView(card: card)) {
                                                 PhysicalSimCardView(
                                                     card: card,
