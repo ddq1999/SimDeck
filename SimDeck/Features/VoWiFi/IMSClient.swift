@@ -1689,6 +1689,7 @@ final class IMSClient: @unchecked Sendable {
     }
 
     private func sendSIPDatagram(_ sipData: Data, label: String) async throws {
+        VoWiFiPacketTracer.shared.recordSIP(isOutbound: true, sipData: sipData, srcPort: currentViaPort(), dstPort: remotePort)
         let outerNH: UInt8 = activeUseIPv6 ? 41 : 4
         let gmSnapshot: (esp: Data, portS: UInt16)? = try {
             gmLock.lock()
@@ -1834,6 +1835,7 @@ final class IMSClient: @unchecked Sendable {
         }
 
         guard let sipBytes = rawSIP, !sipBytes.isEmpty else { return }
+        VoWiFiPacketTracer.shared.recordSIP(isOutbound: false, sipData: sipBytes, srcPort: remotePort, dstPort: currentViaPort())
         let sep = Data("\r\n\r\n".utf8)
         guard let range = sipBytes.range(of: sep),
               let headerText = String(data: sipBytes.subdata(in: 0..<range.lowerBound), encoding: .utf8) else {

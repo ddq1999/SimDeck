@@ -221,10 +221,16 @@ final class SMSForwarder: ObservableObject {
     }
 
     func forwardIfEnabled(message: SMSMessage) {
-        guard isEnabled, message.direction == .incoming else { return }
-        guard activeChannelCount > 0 else { return }
+        guard message.direction == .incoming else { return }
+        let eval = SMSRuleEngine.shared.evaluate(message: message)
         Task {
-            await dispatch(message: message, allowRetry: true)
+            await SMSRuleEngine.shared.executeSideEffects(for: message, eval: eval)
+            guard isEnabled, activeChannelCount > 0 else { return }
+            if eval.suppressDefaultForward {
+                appendLog(channel: "规则静音", succeeded: true, summary: eval.matchedRules.map(\.name).joined(separator: ","))
+                return
+            }
+            await dispatch(message: message, allowRetry: true, restrictedBotIDs: eval.restrictedBotIDs)
         }
     }
 
@@ -255,12 +261,17 @@ final class SMSForwarder: ObservableObject {
     }
 
     @discardableResult
-    private func dispatch(message: SMSMessage, forceSend: Bool = false, allowRetry: Bool = true) async -> [String] {
+    private func dispatch(
+        message: SMSMessage,
+        forceSend: Bool = false,
+        allowRetry: Bool = true,
+        restrictedBotIDs: Set<UUID>? = nil
+    ) async -> [String] {
         var summaries: [String] = []
         let lineTag = message.recipientDisplay.isEmpty ? "" : " [\(message.recipientDisplay)]"
         let title = "SimDeck 短信 · \(message.peer)\(lineTag)"
 
-        if (isEnabled || forceSend), barkEnabled, !trimmed(barkURL).isEmpty {
+        if restrictedBotIDs == nil, (isEnabled || forceSend), barkEnabled, !trimmed(barkURL).isEmpty {
             let res = await sendBark(title: title, body: message.body)
             appendLog(channel: "Bark", succeeded: res.ok, summary: res.detail)
             summaries.append("Bark: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
@@ -285,6 +296,7 @@ final class SMSForwarder: ObservableObject {
             }
 
             for bot in telegramBots where bot.forwardEnabled && bot.isValid {
+                if let restrictedBotIDs, !restrictedBotIDs.contains(bot.id) { continue }
                 let markup = (bot.remoteControlEnabled && bot.remoteSMSEnabled) ? replyMarkupForSMS : nil
                 for chatID in bot.parsedChatIDs {
                     let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
@@ -298,7 +310,7 @@ final class SMSForwarder: ObservableObject {
             }
         }
 
-        if (isEnabled || forceSend), webhookEnabled, !trimmed(webhookURL).isEmpty {
+        if restrictedBotIDs == nil, (isEnabled || forceSend), webhookEnabled, !trimmed(webhookURL).isEmpty {
             let res = await sendWebhook(message: message)
             appendLog(channel: "Webhook", succeeded: res.ok, summary: res.detail)
             summaries.append("Webhook: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
@@ -549,12 +561,24 @@ struct SMSForwardSettingsSheet: View {
     @State private var testResult: String?
     @State private var showingAddBot = false
     @State private var editingBot: TelegramBotConfig?
+    @State private var showingRuleManager = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     Toggle("启用短信自动转发", isOn: $forwarder.isEnabled)
+                    Button {
+                        showingRuleManager = true
+                    } label: {
+                        HStack {
+                            Label("短信自动化规则引擎（分流 / 静音 / 自动回复）", systemImage: "line.3.horizontal.decrease.circle")
+                            Spacer()
+                            Text("\(SMSRuleEngine.shared.rules.filter(\.isEnabled).count) 条生效")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if !forwarder.pendingRetries.isEmpty {
                         HStack {
                             Label("待重试队列：\(forwarder.pendingRetries.count) 条", systemImage: "arrow.triangle.2.circlepath")
@@ -750,6 +774,9 @@ struct SMSForwardSettingsSheet: View {
                 TelegramBotConfigEditorSheet(initial: TelegramBotConfig()) { saved in
                     forwarder.addTelegramBot(saved)
                 }
+            }
+            .sheet(isPresented: $showingRuleManager) {
+                SMSRuleManagerSheet()
             }
             .sheet(item: $editingBot) { bot in
                 TelegramBotConfigEditorSheet(initial: bot) { saved in

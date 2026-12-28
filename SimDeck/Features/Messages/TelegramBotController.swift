@@ -258,6 +258,17 @@ final class TelegramBotController: ObservableObject {
         }
     }
 
+    func broadcastPatrolReport(_ text: String) {
+        let targets = allNotificationTargets(includeForwardOnly: true)
+        guard !targets.isEmpty else { return }
+        appendLog(command: "patrol:report", result: "已推送巡检战报")
+        Task {
+            for target in targets {
+                await sendMessage(text: text, replyMarkup: nil, token: target.token, chatID: target.chatID)
+            }
+        }
+    }
+
     // MARK: - Reader Plug/Unplug Monitor & Daily Heartbeat
 
     private func observeReaderPlugEvents(_ reader: USBSmartCardReaderManager) {
@@ -536,6 +547,16 @@ final class TelegramBotController: ObservableObject {
         case "cmd:log":
             await sendVoWiFiLogPanel(token: group.token, chatID: chatID, messageID: messageID)
             appendLog(command: "btn:log", result: "查看运行日志")
+        case "cmd:patrol":
+            let reply = ProfilePatrolScheduler.shared.startPatrol(trigger: "Telegram 按钮")
+            await upsertPanel(
+                text: "🛰 \(reply)",
+                replyMarkup: mainMenuMarkup(),
+                token: group.token,
+                chatID: chatID,
+                messageID: messageID
+            )
+            appendLog(command: "btn:patrol", result: reply)
         case "cmd:sms_start", "cmd:sms_help":
             await startSMSWizard(group: group, chatID: chatID, prefilledRecipient: nil, messageID: messageID)
         case "sms:cancel":
@@ -715,6 +736,18 @@ final class TelegramBotController: ObservableObject {
         case "/log":
             await sendVoWiFiLogPanel(token: group.token, chatID: chatID, messageID: nil)
             appendLog(command: "/log", result: "查看运行日志")
+
+        case "/patrol":
+            let arg = parts.count >= 2 ? String(parts[1]).lowercased() : ""
+            if arg == "stop" || arg == "cancel" {
+                ProfilePatrolScheduler.shared.stopPatrol()
+                await sendMessage(text: "⏹ 已发送中止多卡巡检指令。", replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
+                appendLog(command: "/patrol stop", result: "中止巡检")
+            } else {
+                let reply = ProfilePatrolScheduler.shared.startPatrol(trigger: "Telegram /patrol")
+                await sendMessage(text: "🛰 \(reply)", replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
+                appendLog(command: "/patrol", result: reply)
+            }
 
         case "/switch":
             guard parts.count >= 2, let idx = Int(parts[1]) else {
@@ -1097,7 +1130,8 @@ final class TelegramBotController: ObservableObject {
                     ["text": "🪵 运行日志", "callback_data": "cmd:log"]
                 ],
                 [
-                    ["text": "📨 发短信（向导）", "callback_data": "cmd:sms_start"]
+                    ["text": "📨 发短信（向导）", "callback_data": "cmd:sms_start"],
+                    ["text": "🛰 多卡巡检", "callback_data": "cmd:patrol"]
                 ]
             ]
         ]
@@ -1148,7 +1182,8 @@ final class TelegramBotController: ObservableObject {
                     ["command": "vowifi", "description": "拉起或断开 VoWiFi（on/off）"],
                     ["command": "sms", "description": "发短信（交互向导或直发）"],
                     ["command": "recent", "description": "查看最近 5 条短信"],
-                    ["command": "log", "description": "查看 VoWiFi 最近日志"]
+                    ["command": "log", "description": "查看 VoWiFi 最近日志"],
+                    ["command": "patrol", "description": "多卡巡检收积压短信（stop 可中止）"]
                 ]
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)

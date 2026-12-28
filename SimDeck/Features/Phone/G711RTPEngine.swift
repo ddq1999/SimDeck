@@ -62,6 +62,8 @@ final class G711RTPEngine: @unchecked Sendable {
         self.isRunning = true
         lock.unlock()
 
+        VoWiFiPacketTracer.shared.resetQuality(codecName: codec.displayName, sampleRate: Int(codec.kind.sampleRate))
+
         BackgroundKeepAlive.shared.stop()
 
         let sampleRate = codec.kind.sampleRate
@@ -203,6 +205,9 @@ final class G711RTPEngine: @unchecked Sendable {
         let payload = Array(b[headerLen...])
 
         var toPlay: [(pt: UInt8, payload: [UInt8])] = []
+        var gapSkipsThisPacket = 0
+        var staleDropThisPacket = 0
+        var currentJitterDepth = 0
         lock.lock()
         let running = isRunning
         let p = player
@@ -218,7 +223,9 @@ final class G711RTPEngine: @unchecked Sendable {
                 let delta = Int16(bitPattern: pktSeq &- last)
                 return delta <= 0 && delta > -2000
             }()
-            if !isStale && !jitterPackets.contains(where: { $0.seq == pktSeq }) {
+            if isStale {
+                staleDropThisPacket = 1
+            } else if !jitterPackets.contains(where: { $0.seq == pktSeq }) {
                 let now = CFAbsoluteTimeGetCurrent()
                 jitterPackets.append((seq: pktSeq, pt: pt, payload: payload, arrivedAt: now))
                 jitterPackets.sort { Int16(bitPattern: $0.seq &- $1.seq) < 0 }
@@ -233,6 +240,9 @@ final class G711RTPEngine: @unchecked Sendable {
                             let step = Int16(bitPattern: head.seq &- last)
                             let waitedTooLong = (now - head.arrivedAt) >= jitterMaxWaitSeconds
                             if step == 1 || jitterPackets.count > jitterMaxFrames || waitedTooLong {
+                                if step > 1 {
+                                    gapSkipsThisPacket += 1
+                                }
                                 jitterPackets.removeFirst()
                                 lastPlayedSeq = head.seq
                                 toPlay.append((head.pt, head.payload))
@@ -247,8 +257,20 @@ final class G711RTPEngine: @unchecked Sendable {
                     }
                 }
             }
+            currentJitterDepth = jitterPackets.count
         }
         lock.unlock()
+        if running {
+            VoWiFiPacketTracer.shared.recordRTPStats(
+                isOutbound: false,
+                jitterDepth: currentJitterDepth,
+                gapSkipDelta: gapSkipsThisPacket,
+                staleDropDelta: staleDropThisPacket
+            )
+            if (pktSeq & 0x0F) == 0 {
+                VoWiFiPacketTracer.shared.recordRTPHeader(isOutbound: false, rtpPacket: rtpPacket)
+            }
+        }
         guard running, let p, let fmt, !toPlay.isEmpty else { return }
 
         var decodedChunks: [[Int16]] = []
@@ -378,6 +400,7 @@ final class G711RTPEngine: @unchecked Sendable {
 
         if let callback {
             for pkt in packetsToSend {
+                VoWiFiPacketTracer.shared.recordRTPStats(isOutbound: true)
                 callback(pkt)
             }
         }

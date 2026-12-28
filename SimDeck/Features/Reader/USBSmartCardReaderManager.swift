@@ -1454,4 +1454,210 @@ final class USBSmartCardReaderManager: ObservableObject {
         notifications.removeAll { $0.id == record.id }
         saveNotificationsToStorage()
     }
+
+    // MARK: - eUICC Advanced Toolbox (Info2 / EF_SMS / APDU Console)
+
+    struct EUICCInfo2Report: Equatable {
+        let atr: String
+        let profileVersion: String
+        let svn: String
+        let firmwareVersion: String
+        let freeNonVolatileBytes: Int?
+        let freeVolatileBytes: Int?
+        let ciPKIDsForSigning: [String]
+        let ciPKIDsForVerification: [String]
+        let rawHex: String
+    }
+
+    struct StoredSIMSMSItem: Identifiable, Equatable {
+        let id: Int
+        let statusByte: UInt8
+        let sender: String
+        let text: String
+    }
+
+    struct APDUConsoleResult: Identifiable, Equatable {
+        let id = UUID()
+        let timestamp = Date()
+        let commandHex: String
+        let responseHex: String
+        let swHex: String
+        let swMeaning: String
+        let isSuccess: Bool
+    }
+
+    func readEUICCInfo2() async throws -> EUICCInfo2Report {
+        guard let slotName = connectedSlotName else {
+            throw EUICCError.slotUnavailable
+        }
+        return try await withCardSession(slotName: slotName) { card, atr in
+            let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
+            guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
+                throw EUICCError.selectISDRFailed(sel.sw)
+            }
+            let req = Data([0xBF, 0x22, 0x00]) // ES10b GetEUICCInfo2
+            let resp = try await Self.sendES10(card: card, payload: req)
+            let nodes = BERTLV.parse(resp)
+            let root = nodes.first(where: { $0.tag == 0xBF22 }) ?? nodes.first
+
+            func versionStr(_ data: Data?) -> String {
+                guard let d = data, !d.isEmpty else { return "—" }
+                return d.map { String($0) }.joined(separator: ".")
+            }
+            func hexStr(_ data: Data) -> String {
+                data.map { String(format: "%02X", $0) }.joined()
+            }
+            func parseUInt(_ data: Data) -> Int {
+                var val = 0
+                for b in data { val = (val << 8) | Int(b) }
+                return val
+            }
+
+            let profileVer = versionStr(root?.first(tag: 0x81)?.value)
+            let svn = versionStr(root?.first(tag: 0x82)?.value)
+            let fwVer = versionStr(root?.first(tag: 0x83)?.value)
+
+            var freeNV: Int? = nil
+            var freeRAM: Int? = nil
+            if let extNode = root?.first(tag: 0x84) {
+                let inner = BERTLV.parse(extNode.value)
+                if let nv = inner.first(where: { $0.tag == 0x82 }) {
+                    freeNV = parseUInt(nv.value)
+                }
+                if let ram = inner.first(where: { $0.tag == 0x83 }) {
+                    freeRAM = parseUInt(ram.value)
+                }
+            }
+
+            let signCIs = (root?.first(tag: 0xAA)?.children ?? []).map { hexStr($0.value) }
+            let verifyCIs = (root?.first(tag: 0xA9)?.children ?? []).map { hexStr($0.value) }
+
+            return EUICCInfo2Report(
+                atr: atr ?? "—",
+                profileVersion: profileVer,
+                svn: svn,
+                firmwareVersion: fwVer,
+                freeNonVolatileBytes: freeNV,
+                freeVolatileBytes: freeRAM,
+                ciPKIDsForSigning: signCIs,
+                ciPKIDsForVerification: verifyCIs,
+                rawHex: resp.map { String(format: "%02X", $0) }.joined(separator: " ")
+            )
+        }
+    }
+
+    func readCardStoredSMS() async throws -> [StoredSIMSMSItem] {
+        guard let slotName = connectedSlotName else {
+            throw EUICCError.slotUnavailable
+        }
+        return try await withCardSession(slotName: slotName) { card, _ in
+            let selUSIM = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.usimAID, le: nil)
+            guard selUSIM.sw == 0x9000 || (selUSIM.sw & 0xFF00) == 0x6100 else {
+                throw EUICCError.apduError(selUSIM.sw)
+            }
+            let selSMS = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x04, data: Data([0x6F, 0x3C]), le: nil)
+            guard selSMS.sw == 0x9000 || (selSMS.sw & 0xFF00) == 0x6100 else {
+                throw EUICCError.apduError(selSMS.sw)
+            }
+
+            var items: [StoredSIMSMSItem] = []
+            for rec in 1...40 {
+                let r = try await Self.transmit(card: card, cla: 0x00, ins: 0xB2, p1: UInt8(rec), p2: 0x04, data: nil, le: 176)
+                if r.sw == 0x6A83 { break } // Record not found -> end of EF_SMS
+                guard r.sw == 0x9000, r.data.count >= 4 else { continue }
+                let status = r.data[0]
+                // Bit 0 == 0 means free/deleted record (0x00)
+                guard (status & 0x01) == 0x01 else { continue }
+                let smscLen = Int(r.data[1])
+                let tpduStart = 2 + smscLen
+                guard tpduStart < r.data.count else { continue }
+                let tpdu = Data(r.data[tpduStart..<r.data.count])
+                if let decoded = SMSPDU.decodeDeliver(tpdu: tpdu), !decoded.text.isEmpty {
+                    items.append(StoredSIMSMSItem(
+                        id: rec,
+                        statusByte: status,
+                        sender: decoded.sender,
+                        text: decoded.text
+                    ))
+                }
+            }
+            return items
+        }
+    }
+
+    func sendRawAPDUHex(_ rawHex: String) async throws -> APDUConsoleResult {
+        guard let slotName = connectedSlotName else {
+            throw EUICCError.slotUnavailable
+        }
+        let cleaned = rawHex
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+            .uppercased()
+        guard cleaned.count >= 8, cleaned.count % 2 == 0 else {
+            throw EUICCError.es10Error("APDU 需为至少 4 字节（8 位）的偶数长度十六进制字符串")
+        }
+        var bytes: [UInt8] = []
+        var idx = cleaned.startIndex
+        while idx < cleaned.endIndex {
+            let next = cleaned.index(idx, offsetBy: 2)
+            guard let b = UInt8(cleaned[idx..<next], radix: 16) else {
+                throw EUICCError.es10Error("包含无效十六进制字符：\(cleaned[idx..<next])")
+            }
+            bytes.append(b)
+            idx = next
+        }
+
+        let cla = bytes[0]
+        let ins = bytes[1]
+        let p1 = bytes[2]
+        let p2 = bytes[3]
+        var data: Data? = nil
+        var le: Int? = nil
+        if bytes.count == 5 {
+            le = bytes[4] == 0 ? 256 : Int(bytes[4])
+        } else if bytes.count > 5 {
+            let lc = Int(bytes[4])
+            guard 5 + lc <= bytes.count else {
+                throw EUICCError.es10Error("Lc=\(lc) 超出实际数据长度 (\(bytes.count - 5)B)")
+            }
+            data = Data(bytes[5..<(5 + lc)])
+            if 5 + lc < bytes.count {
+                let rawLe = bytes[5 + lc]
+                le = rawLe == 0 ? 256 : Int(rawLe)
+            }
+        }
+
+        let resp = try await withCardSession(slotName: slotName) { card, _ in
+            try await Self.transmit(card: card, cla: cla, ins: ins, p1: p1, p2: p2, data: data, le: le)
+        }
+        let cmdFormatted = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        let respFormatted = resp.data.map { String(format: "%02X", $0) }.joined(separator: " ")
+        let swHex = String(format: "%04X", resp.sw)
+        return APDUConsoleResult(
+            commandHex: cmdFormatted,
+            responseHex: respFormatted.isEmpty ? "(空)" : respFormatted,
+            swHex: swHex,
+            swMeaning: Self.describeSW(resp.sw),
+            isSuccess: resp.sw == 0x9000 || (resp.sw & 0xFF00) == 0x6100
+        )
+    }
+
+    static func describeSW(_ sw: UInt16) -> String {
+        switch sw {
+        case 0x9000: return "成功 (Normal Processing)"
+        case 0x6700: return "长度错误 (Wrong Length)"
+        case 0x6982: return "安全条件不满足 (Security Status Not Satisfied)"
+        case 0x6985: return "使用条件不满足 (Conditions of Use Not Satisfied)"
+        case 0x6A80: return "数据域参数错误 (Incorrect Parameters in Data)"
+        case 0x6A82: return "文件或应用未找到 (File / AID Not Found)"
+        case 0x6A83: return "记录未找到 (Record Not Found)"
+        case 0x6A86: return "P1/P2 参数错误 (Incorrect P1-P2)"
+        case 0x6D00: return "指令不支持 (INS Not Supported)"
+        case 0x6E00: return "CLA 类型不支持 (CLA Not Supported)"
+        default:
+            if (sw & 0xFF00) == 0x6100 { return "仍有 \(sw & 0xFF) 字节可读 (More Data)" }
+            if (sw & 0xFF00) == 0x6C00 { return "期望 Le=\(sw & 0xFF) (Wrong Le)" }
+            return "状态字 0x\(String(format: "%04X", sw))"
+        }
+    }
 }

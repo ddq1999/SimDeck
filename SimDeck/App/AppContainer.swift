@@ -47,6 +47,9 @@ final class AppContainer: ObservableObject {
         self.bonjourBrowser = BonjourServiceBrowser()
         self.voWiFiEngine = StubVoWiFiEngine()
         TelegramBotController.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
+        ProfilePatrolScheduler.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
+        SMSRuleEngine.shared.attach(voWiFiManager: voWiFiManager)
+        LocalGatewayServer.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
     }
 
     func retryPersistence() {

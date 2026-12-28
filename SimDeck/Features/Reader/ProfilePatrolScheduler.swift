@@ -1,0 +1,643 @@
+import Foundation
+import SwiftUI
+
+struct KeepAliveSMSRule: Codable, Equatable {
+    var enabled: Bool = false
+    var recipient: String = ""
+    var body: String = ""
+    var minDaysBetweenSends: Int = 25
+    var lastSentAt: Date? = nil
+}
+
+struct PatrolCardResult: Identifiable, Codable, Equatable {
+    let id: UUID
+    let iccid: String
+    let title: String
+    let registered: Bool
+    let phoneNumber: String
+    let newSMSCount: Int
+    let keepAliveSMSSent: Bool
+    let note: String
+
+    init(
+        id: UUID = UUID(),
+        iccid: String,
+        title: String,
+        registered: Bool,
+        phoneNumber: String,
+        newSMSCount: Int,
+        keepAliveSMSSent: Bool,
+        note: String
+    ) {
+        self.id = id
+        self.iccid = iccid
+        self.title = title
+        self.registered = registered
+        self.phoneNumber = phoneNumber
+        self.newSMSCount = newSMSCount
+        self.keepAliveSMSSent = keepAliveSMSSent
+        self.note = note
+    }
+}
+
+struct PatrolRunReport: Identifiable, Codable, Equatable {
+    let id: UUID
+    let startedAt: Date
+    let finishedAt: Date
+    let trigger: String
+    let results: [PatrolCardResult]
+    let wasCancelled: Bool
+
+    var totalNewSMS: Int {
+        results.reduce(0) { $0 + $1.newSMSCount }
+    }
+
+    var registeredCount: Int {
+        results.filter(\.registered).count
+    }
+
+    func formattedTelegramSummary() -> String {
+        let dur = max(1, Int(finishedAt.timeIntervalSince(startedAt)))
+        var lines = [
+            wasCancelled ? "⏹ 多卡巡检已中止（\(trigger)）" : "🛰 多卡巡检完成（\(trigger)）",
+            "巡检：\(results.count) 张 · 成功注册 \(registeredCount) 张 · 收到积压短信 \(totalNewSMS) 条 · 用时 \(dur)s",
+            ""
+        ]
+        for r in results {
+            let icon = r.registered ? "✅" : "⚠️"
+            let num = r.phoneNumber.isEmpty ? "" : " (\(r.phoneNumber))"
+            let smsTag = r.newSMSCount > 0 ? " · 📩+\(r.newSMSCount)" : ""
+            let kaTag = r.keepAliveSMSSent ? " · 🛡️已发保号短信" : ""
+            lines.append("\(icon) \(r.title)\(num)\(smsTag)\(kaTag)\(r.note.isEmpty ? "" : " — \(r.note)")")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Automated multi-profile VoWiFi patrol scheduler:
+/// Cycles through selected eSIM profiles, registers VoWiFi to harvest queued SMS (auto-forwarded to TG),
+/// optionally sends scheduled keep-alive SMS, then restores the primary profile & VoWiFi session.
+@MainActor
+final class ProfilePatrolScheduler: ObservableObject {
+    static let shared = ProfilePatrolScheduler()
+
+    @Published var selectedICCIDs: Set<String> {
+        didSet { saveSelection() }
+    }
+    @Published var dwellSeconds: Int {
+        didSet {
+            let clamped = max(20, min(120, dwellSeconds))
+            if dwellSeconds != clamped { dwellSeconds = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: Keys.dwellSeconds)
+        }
+    }
+    @Published var dailyScheduleEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(dailyScheduleEnabled, forKey: Keys.dailyEnabled)
+            if dailyScheduleEnabled { ensureScheduleTimerRunning() }
+        }
+    }
+    @Published var scheduleHour: Int {
+        didSet { UserDefaults.standard.set(scheduleHour, forKey: Keys.scheduleHour) }
+    }
+    @Published var scheduleMinute: Int {
+        didSet { UserDefaults.standard.set(scheduleMinute, forKey: Keys.scheduleMinute) }
+    }
+    @Published var restorePrimaryCard: Bool {
+        didSet { UserDefaults.standard.set(restorePrimaryCard, forKey: Keys.restorePrimary) }
+    }
+    @Published var keepAliveRules: [String: KeepAliveSMSRule] {
+        didSet { saveKeepAliveRules() }
+    }
+
+    @Published private(set) var isPatrolling = false
+    @Published private(set) var currentStepText = ""
+    @Published private(set) var currentIndex = 0
+    @Published private(set) var totalCount = 0
+    @Published private(set) var reports: [PatrolRunReport] = []
+
+    private weak var usbReader: USBSmartCardReaderManager?
+    private weak var voWiFiManager: VoWiFiManager?
+    private var patrolTask: Task<Void, Never>?
+    private var scheduleTask: Task<Void, Never>?
+
+    private enum Keys {
+        static let selectedICCIDs = "simdeck.patrol.selected_iccids.v1"
+        static let dwellSeconds = "simdeck.patrol.dwell_seconds.v1"
+        static let dailyEnabled = "simdeck.patrol.daily_enabled.v1"
+        static let scheduleHour = "simdeck.patrol.hour.v1"
+        static let scheduleMinute = "simdeck.patrol.minute.v1"
+        static let restorePrimary = "simdeck.patrol.restore_primary.v1"
+        static let keepAliveRules = "simdeck.patrol.keepalive_rules.v1"
+        static let reports = "simdeck.patrol.reports.v1"
+        static let lastRunDate = "simdeck.patrol.last_run_date.v1"
+    }
+
+    private init() {
+        selectedICCIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.selectedICCIDs) ?? [])
+        let savedDwell = UserDefaults.standard.integer(forKey: Keys.dwellSeconds)
+        dwellSeconds = (20...120).contains(savedDwell) ? savedDwell : 45
+        dailyScheduleEnabled = UserDefaults.standard.bool(forKey: Keys.dailyEnabled)
+        if UserDefaults.standard.object(forKey: Keys.scheduleHour) == nil {
+            scheduleHour = 3
+        } else {
+            scheduleHour = UserDefaults.standard.integer(forKey: Keys.scheduleHour)
+        }
+        scheduleMinute = UserDefaults.standard.integer(forKey: Keys.scheduleMinute)
+        if UserDefaults.standard.object(forKey: Keys.restorePrimary) == nil {
+            restorePrimaryCard = true
+        } else {
+            restorePrimaryCard = UserDefaults.standard.bool(forKey: Keys.restorePrimary)
+        }
+        if let data = UserDefaults.standard.data(forKey: Keys.keepAliveRules),
+           let decoded = try? JSONDecoder().decode([String: KeepAliveSMSRule].self, from: data) {
+            keepAliveRules = decoded
+        } else {
+            keepAliveRules = [:]
+        }
+        if let data = UserDefaults.standard.data(forKey: Keys.reports),
+           let decoded = try? JSONDecoder().decode([PatrolRunReport].self, from: data) {
+            reports = decoded
+        }
+    }
+
+    func attach(usbReader: USBSmartCardReaderManager, voWiFiManager: VoWiFiManager) {
+        self.usbReader = usbReader
+        self.voWiFiManager = voWiFiManager
+        if dailyScheduleEnabled {
+            ensureScheduleTimerRunning()
+        }
+    }
+
+    func toggleProfileSelection(iccid: String) {
+        if selectedICCIDs.contains(iccid) {
+            selectedICCIDs.remove(iccid)
+        } else {
+            selectedICCIDs.insert(iccid)
+        }
+    }
+
+    func keepAliveRule(for iccid: String) -> KeepAliveSMSRule {
+        keepAliveRules[iccid] ?? KeepAliveSMSRule()
+    }
+
+    func setKeepAliveRule(_ rule: KeepAliveSMSRule, for iccid: String) {
+        if !rule.enabled && rule.recipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            keepAliveRules.removeValue(forKey: iccid)
+        } else {
+            keepAliveRules[iccid] = rule
+        }
+    }
+
+    @discardableResult
+    func startPatrol(trigger: String = "手动") -> String {
+        guard !isPatrolling else { return "巡检正在进行中" }
+        guard let reader = usbReader, let manager = voWiFiManager else {
+            return "读卡器或 VoWiFi 服务未就绪"
+        }
+        guard reader.connectedSlotName != nil else {
+            return "USB 读卡器未连接，无法巡检"
+        }
+        let allProfiles = reader.profiles
+        guard !allProfiles.isEmpty else {
+            return "当前卡内未读取到任何 eSIM Profile"
+        }
+        let targets: [EUICCProfile] = selectedICCIDs.isEmpty
+            ? allProfiles
+            : allProfiles.filter { selectedICCIDs.contains($0.iccid) }
+        guard !targets.isEmpty else {
+            return "已勾选的巡检卡片不在当前读卡器中"
+        }
+
+        isPatrolling = true
+        currentIndex = 0
+        totalCount = targets.count
+        currentStepText = "准备巡检 \(targets.count) 张卡…"
+
+        patrolTask = Task { [weak self] in
+            await self?.runPatrol(targets: targets, reader: reader, manager: manager, trigger: trigger)
+        }
+        return "已启动多卡巡检（共 \(targets.count) 张，每张驻留 \(dwellSeconds)s）"
+    }
+
+    func stopPatrol() {
+        patrolTask?.cancel()
+        patrolTask = nil
+    }
+
+    private func runPatrol(
+        targets: [EUICCProfile],
+        reader: USBSmartCardReaderManager,
+        manager: VoWiFiManager,
+        trigger: String
+    ) async {
+        let startedAt = Date()
+        let originalPrimary = reader.profiles.first(where: \.isEnabled)
+        let wasVoWiFiOnline = (manager.imsRegistration != nil || manager.isEnabled)
+        var results: [PatrolCardResult] = []
+        var cancelled = false
+
+        defer {
+            isPatrolling = false
+            currentStepText = ""
+            patrolTask = nil
+        }
+
+        for (idx, profile) in targets.enumerated() {
+            if Task.isCancelled {
+                cancelled = true
+                break
+            }
+            currentIndex = idx + 1
+            let title = ProfileMetadataStore.shared.displayTitle(for: profile)
+            currentStepText = "[\(idx + 1)/\(targets.count)] 正在切换到 \(title)…"
+
+            // Disconnect previous temporary tunnel cleanly before switching card
+            if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
+                manager.stop()
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            }
+            if Task.isCancelled { cancelled = true; break }
+
+            // Switch profile if not already enabled
+            let currentlyEnabled = reader.profiles.first(where: \.isEnabled)?.iccid == profile.iccid
+            if !currentlyEnabled {
+                await reader.setProfileEnabled(profile, enabled: true)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            if Task.isCancelled { cancelled = true; break }
+
+            guard let identity = reader.usimIdentity else {
+                results.append(PatrolCardResult(
+                    iccid: profile.iccid,
+                    title: title,
+                    registered: false,
+                    phoneNumber: "",
+                    newSMSCount: 0,
+                    keepAliveSMSSent: false,
+                    note: "未读到 USIM IMSI"
+                ))
+                continue
+            }
+
+            let smsBefore = manager.smsStore.messages.count
+            currentStepText = "[\(idx + 1)/\(targets.count)] 正在为 \(title) 拉起 VoWiFi…"
+            await manager.startHandshake(
+                identity: identity,
+                usimAuth: { rand, autn in
+                    try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
+                }
+            )
+            if Task.isCancelled { cancelled = true; break }
+
+            if manager.imsRegistration != nil {
+                var kaSent = false
+                var note = ""
+                var rule = keepAliveRule(for: profile.iccid)
+                let cleanDest = rule.recipient.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanBody = rule.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                if rule.enabled && !cleanDest.isEmpty && !cleanBody.isEmpty {
+                    let minInterval = TimeInterval(max(1, rule.minDaysBetweenSends)) * 86400
+                    let due = rule.lastSentAt.map { Date().timeIntervalSince($0) >= minInterval } ?? true
+                    if due {
+                        currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 发送自动保号短信…"
+                        await manager.sendSMS(to: cleanDest, text: cleanBody)
+                        rule.lastSentAt = Date()
+                        setKeepAliveRule(rule, for: profile.iccid)
+                        kaSent = true
+                    }
+                }
+
+                // Wait dwellSeconds so SMSC pushes queued offline SMS
+                let dwell = dwellSeconds
+                for sec in stride(from: dwell, through: 1, by: -1) {
+                    if Task.isCancelled {
+                        cancelled = true
+                        break
+                    }
+                    currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 监听积压短信中（剩余 \(sec)s）"
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                let smsAfter = manager.smsStore.messages.count
+                let receivedDelta = max(0, smsAfter - smsBefore - (kaSent ? 1 : 0))
+                if cancelled {
+                    note = "已中止"
+                }
+                results.append(PatrolCardResult(
+                    iccid: profile.iccid,
+                    title: title,
+                    registered: true,
+                    phoneNumber: manager.currentPhoneNumber,
+                    newSMSCount: receivedDelta,
+                    keepAliveSMSSent: kaSent,
+                    note: note
+                ))
+            } else {
+                results.append(PatrolCardResult(
+                    iccid: profile.iccid,
+                    title: title,
+                    registered: false,
+                    phoneNumber: "",
+                    newSMSCount: 0,
+                    keepAliveSMSSent: false,
+                    note: manager.statusSummary
+                ))
+            }
+        }
+
+        // Restore original primary profile and VoWiFi state
+        if restorePrimaryCard, let primary = originalPrimary {
+            currentStepText = "正在恢复主力卡 \(ProfileMetadataStore.shared.displayTitle(for: primary))…"
+            if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
+                manager.stop()
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            }
+            if reader.profiles.first(where: \.isEnabled)?.iccid != primary.iccid {
+                await reader.setProfileEnabled(primary, enabled: true)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            if wasVoWiFiOnline, let primaryID = reader.usimIdentity {
+                await manager.startHandshake(
+                    identity: primaryID,
+                    usimAuth: { rand, autn in
+                        try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
+                    }
+                )
+            }
+        }
+
+        let report = PatrolRunReport(
+            id: UUID(),
+            startedAt: startedAt,
+            finishedAt: Date(),
+            trigger: trigger,
+            results: results,
+            wasCancelled: cancelled
+        )
+        reports.insert(report, at: 0)
+        if reports.count > 10 {
+            reports = Array(reports.prefix(10))
+        }
+        saveReports()
+
+        TelegramBotController.shared.broadcastPatrolReport(report.formattedTelegramSummary())
+    }
+
+    private func ensureScheduleTimerRunning() {
+        guard scheduleTask == nil else { return }
+        scheduleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                if self.dailyScheduleEnabled && !self.isPatrolling {
+                    self.checkDailySchedule()
+                }
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+            }
+            self?.scheduleTask = nil
+        }
+    }
+
+    private func checkDailySchedule() {
+        let now = Date()
+        let cal = Calendar.current
+        let h = cal.component(.hour, from: now)
+        let m = cal.component(.minute, from: now)
+        guard h == scheduleHour && m == scheduleMinute else { return }
+
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        let today = fmt.string(from: now)
+        if UserDefaults.standard.string(forKey: Keys.lastRunDate) == today { return }
+        UserDefaults.standard.set(today, forKey: Keys.lastRunDate)
+
+        _ = startPatrol(trigger: "每日定时")
+    }
+
+    private func saveSelection() {
+        UserDefaults.standard.set(Array(selectedICCIDs), forKey: Keys.selectedICCIDs)
+    }
+
+    private func saveKeepAliveRules() {
+        if let data = try? JSONEncoder().encode(keepAliveRules) {
+            UserDefaults.standard.set(data, forKey: Keys.keepAliveRules)
+        }
+    }
+
+    private func saveReports() {
+        if let data = try? JSONEncoder().encode(reports) {
+            UserDefaults.standard.set(data, forKey: Keys.reports)
+        }
+    }
+}
+
+struct ProfilePatrolSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var usbReader: USBSmartCardReaderManager
+    @ObservedObject private var scheduler = ProfilePatrolScheduler.shared
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @State private var editingKeepAliveProfile: EUICCProfile?
+    @State private var toast: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if scheduler.isPatrolling {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text(scheduler.currentStepText)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            if scheduler.totalCount > 0 {
+                                ProgressView(value: Double(scheduler.currentIndex), total: Double(scheduler.totalCount))
+                            }
+                            Button(role: .destructive) {
+                                scheduler.stopPatrol()
+                            } label: {
+                                Label("中止本次巡检", systemImage: "stop.circle.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        Button {
+                            toast = scheduler.startPatrol(trigger: "手动")
+                        } label: {
+                            Label("立即开始多卡巡检", systemImage: "play.circle.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(usbReader.connectedSlotName == nil || usbReader.profiles.isEmpty)
+                    }
+                    if let toast {
+                        Text(toast).font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("多卡巡检收割")
+                } footer: {
+                    Text("依次切卡并短暂拉起 VoWiFi 收取各沉睡号码的积压离线短信（自动触发 TG 转发），结束后自动切回主力卡。也可通过 Telegram 发送 /patrol 远程启动。")
+                }
+
+                Section("巡检策略") {
+                    Stepper("每张卡驻留：\(scheduler.dwellSeconds) 秒", value: $scheduler.dwellSeconds, in: 20...120, step: 5)
+                    Toggle("巡检完自动恢复原主力卡与 VoWiFi", isOn: $scheduler.restorePrimaryCard)
+                    Toggle("每日定时自动巡检", isOn: $scheduler.dailyScheduleEnabled)
+                    if scheduler.dailyScheduleEnabled {
+                        HStack {
+                            Text("定时时间")
+                            Spacer()
+                            Picker("时", selection: $scheduler.scheduleHour) {
+                                ForEach(0..<24, id: \.self) { h in
+                                    Text(String(format: "%02d时", h)).tag(h)
+                                }
+                            }
+                            .labelsHidden()
+                            Picker("分", selection: $scheduler.scheduleMinute) {
+                                ForEach([0, 15, 30, 45], id: \.self) { m in
+                                    Text(String(format: "%02d分", m)).tag(m)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+                    }
+                }
+
+                Section {
+                    if usbReader.profiles.isEmpty {
+                        Text("连接 USB 读卡器并读取 eSIM 后可勾选需要巡检的卡片；未勾选任何卡时默认巡检全部。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(usbReader.profiles) { profile in
+                            let selected = scheduler.selectedICCIDs.isEmpty || scheduler.selectedICCIDs.contains(profile.iccid)
+                            let ka = scheduler.keepAliveRule(for: profile.iccid)
+                            HStack(spacing: 10) {
+                                Button {
+                                    if scheduler.selectedICCIDs.isEmpty {
+                                        // Seed with all except tapped
+                                        var all = Set(usbReader.profiles.map(\.iccid))
+                                        all.remove(profile.iccid)
+                                        scheduler.selectedICCIDs = all
+                                    } else {
+                                        scheduler.toggleProfileSelection(iccid: profile.iccid)
+                                    }
+                                } label: {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(profile.flagEmoji) \(metadataStore.displayTitle(for: profile))")
+                                        .font(.subheadline.weight(.medium))
+                                    Text(ka.enabled ? "自动保号短信：→ \(ka.recipient)（每 \(ka.minDaysBetweenSends) 天）" : "仅监听积压短信")
+                                        .font(.caption2)
+                                        .foregroundStyle(ka.enabled ? .green : .secondary)
+                                }
+                                Spacer()
+                                Button {
+                                    editingKeepAliveProfile = profile
+                                } label: {
+                                    Image(systemName: ka.enabled ? "shield.checkered" : "slider.horizontal.3")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("巡检卡片队列")
+                        Spacer()
+                        if !scheduler.selectedICCIDs.isEmpty {
+                            Button("全选") { scheduler.selectedICCIDs.removeAll() }
+                                .font(.caption)
+                        }
+                    }
+                }
+
+                if !scheduler.reports.isEmpty {
+                    Section("最近巡检战报") {
+                        ForEach(scheduler.reports.prefix(5)) { report in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("\(report.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(report.trigger)")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Text("成功 \(report.registeredCount)/\(report.results.count) · 📩+\(report.totalNewSMS)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                ForEach(report.results) { r in
+                                    Text("\(r.registered ? "✅" : "⚠️") \(r.title) \(r.newSMSCount > 0 ? "📩+\(r.newSMSCount)" : "") \(r.keepAliveSMSSent ? "🛡️" : "") \(r.note)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("多卡定时巡检")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(item: $editingKeepAliveProfile) { profile in
+                PatrolKeepAliveRuleEditor(profile: profile)
+            }
+        }
+    }
+}
+
+private struct PatrolKeepAliveRuleEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let profile: EUICCProfile
+    @ObservedObject private var scheduler = ProfilePatrolScheduler.shared
+    @State private var rule = KeepAliveSMSRule()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("巡检到此卡时自动发保号短信", isOn: $rule.enabled)
+                    TextField("接收号码（如运营商查询短号或自己号码）", text: $rule.recipient)
+                        .keyboardType(.phonePad)
+                    TextField("短信内容（如 BAL 或 Hi）", text: $rule.body)
+                    Stepper("最小发送间隔：\(rule.minDaysBetweenSends) 天", value: $rule.minDaysBetweenSends, in: 1...180)
+                    if let last = rule.lastSentAt {
+                        LabeledContent("上次自动发送", value: last.formatted(date: .abbreviated, time: .shortened))
+                    }
+                } header: {
+                    Text(ProfileMetadataStore.shared.displayTitle(for: profile))
+                } footer: {
+                    Text("仅在巡检成功注册 VoWiFi 且距离上次发送已满设定天数时自动发送一次，避免重复扣费。")
+                }
+            }
+            .navigationTitle("自动保号短信设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                rule = scheduler.keepAliveRule(for: profile.iccid)
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        scheduler.setKeepAliveRule(rule, for: profile.iccid)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}

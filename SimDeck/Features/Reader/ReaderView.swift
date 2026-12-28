@@ -26,6 +26,8 @@ struct ReaderView: View {
     @State private var showEPDGChecker = false
     @State private var showNotifications = false
     @State private var showLPAVault = false
+    @State private var showPatrolSheet = false
+    @State private var showToolboxSheet = false
     @State private var pendingVaultLPA = ""
     @State private var pendingVaultCC = ""
     @State private var editingMetadataProfile: EUICCProfile?
@@ -133,12 +135,27 @@ struct ReaderView: View {
                     }
                     .disabled(usbReader.isBusy)
 
-                    Button {
-                        showLPAVault = true
+                    Menu {
+                        Button {
+                            showPatrolSheet = true
+                        } label: {
+                            Label("多卡定时巡检（收积压短信）", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                        Button {
+                            showToolboxSheet = true
+                        } label: {
+                            Label("eUICC 工程箱（Info2 / 卡内短信 / APDU）", systemImage: "wrench.and.screwdriver")
+                        }
+                        Button {
+                            showLPAVault = true
+                        } label: {
+                            Label("未启用激活码库 & LPA 解析", systemImage: "tray.full")
+                        }
                     } label: {
-                        Image(systemName: "tray.full")
+                        Image(systemName: ProfilePatrolScheduler.shared.isPatrolling ? "dot.radiowaves.left.and.right" : "ellipsis.circle")
+                            .foregroundStyle(ProfilePatrolScheduler.shared.isPatrolling ? Color.green : Color.accentColor)
                     }
-                    .accessibilityLabel("未启用激活码库")
+                    .accessibilityLabel("更多读卡器工具")
 
                     Button {
                         pendingVaultLPA = ""
@@ -176,6 +193,12 @@ struct ReaderView: View {
                         showingScanner = true
                     }
                 }
+            }
+            .sheet(isPresented: $showPatrolSheet) {
+                ProfilePatrolSheet(usbReader: usbReader)
+            }
+            .sheet(isPresented: $showToolboxSheet) {
+                EUICCToolboxSheet(usbReader: usbReader, voWiFiManager: voWiFiManager)
             }
             .sheet(isPresented: $showVoWiFiConfig) {
                 VoWiFiConfigSheet(voWiFiManager: voWiFiManager, identity: usbReader.usimIdentity)

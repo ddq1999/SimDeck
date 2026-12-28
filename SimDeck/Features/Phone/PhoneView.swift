@@ -205,6 +205,25 @@ struct PhoneView: View {
                     .font(.title2.weight(.semibold).monospacedDigit())
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
+
+                let _ = now // trigger 1s HUD refresh while connected
+                let q = VoWiFiPacketTracer.shared.snapshotQuality()
+                if q.sampleRate > 0 {
+                    HStack(spacing: 10) {
+                        Label("\(q.codecName)", systemImage: "waveform.path.ecg")
+                        Text("RX \(q.rxPackets) / TX \(q.txPackets)")
+                        Text("抖动 \(q.jitterDepth)")
+                        if q.gapSkips > 0 {
+                            Text("跳帧 \(q.gapSkips)").foregroundStyle(.orange)
+                        }
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(Capsule())
+                }
             }
 
             HStack(spacing: 16) {

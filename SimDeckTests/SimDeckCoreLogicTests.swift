@@ -149,4 +149,58 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertEqual(flushed?.text, "第一段")
         XCTAssertNil(assembler.flush(key: r3.pendingKey!))
     }
+
+    func testSMSRuleEngineMatchingAndRouting() {
+        let engine = SMSRuleEngine(defaults: testDefaults)
+        let botID = UUID()
+        let muteRule = SMSAutomationRule(
+            name: "屏蔽广告",
+            senderPattern: "Promo|AD",
+            bodyPattern: "退订",
+            actionType: .muteForward,
+            markAsRead: true
+        )
+        let routeRule = SMSAutomationRule(
+            name: "银行定向",
+            senderPattern: "HSBC",
+            bodyPattern: "",
+            actionType: .routeToBots,
+            targetBotIDs: [botID]
+        )
+        engine.add(muteRule)
+        engine.add(routeRule)
+
+        let adMsg = SMSMessage(peer: "PromoUK", body: "促销活动，回复TD退订", direction: .incoming, status: "已收到")
+        let adEval = engine.evaluate(message: adMsg)
+        XCTAssertTrue(adEval.suppressDefaultForward)
+        XCTAssertTrue(adEval.markAsRead)
+
+        let bankMsg = SMSMessage(peer: "HSBC", body: "Transaction alert", direction: .incoming, status: "已收到")
+        let bankEval = engine.evaluate(message: bankMsg)
+        XCTAssertFalse(bankEval.suppressDefaultForward)
+        XCTAssertEqual(bankEval.restrictedBotIDs, Set([botID]))
+    }
+
+    func testLocalGatewayPrivateIPFilterAndPCAPSanitization() {
+        XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("192.168.1.25"))
+        XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("10.0.0.5"))
+        XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("172.16.8.1"))
+        XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("100.100.12.34"))
+        XCTAssertFalse(LocalGatewayServer.isPrivateNetworkIP("8.8.8.8"))
+        XCTAssertFalse(LocalGatewayServer.isPrivateNetworkIP("172.32.0.1"))
+
+        let rawSIP = Data("REGISTER sip:ims SIP/2.0\r\nAuthorization: Digest response=\"deadbeef1234\", auts=\"abcd==\"\r\n\r\n".utf8)
+        let cleaned = String(data: VoWiFiPacketTracer.sanitizeSIP(rawSIP), encoding: .utf8) ?? ""
+        XCTAssertFalse(cleaned.contains("deadbeef1234"))
+        XCTAssertFalse(cleaned.contains("abcd=="))
+        XCTAssertTrue(cleaned.contains("response=\"<redacted>\""))
+
+        let tracer = VoWiFiPacketTracer.shared
+        tracer.clear()
+        tracer.recordSIP(isOutbound: true, sipData: rawSIP)
+        let pcap = tracer.exportPCAPData()
+        XCTAssertGreaterThan(pcap.count, 24)
+        XCTAssertEqual(pcap.prefix(4), Data([0xD4, 0xC3, 0xB2, 0xA1]))
+        tracer.clear()
+    }
 }

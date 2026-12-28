@@ -5,6 +5,7 @@ struct GatewayView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var container: AppContainer
     @ObservedObject var bonjourBrowser: BonjourServiceBrowser
+    @ObservedObject private var localServer = LocalGatewayServer.shared
     @Query(sort: \GatewayEndpoint.name) private var endpoints: [GatewayEndpoint]
 
     @State private var showingAddGateway = false
@@ -12,10 +13,104 @@ struct GatewayView: View {
     @State private var addPresetURL = "http://192.168.1.1:8080"
     @State private var probeResults: [UUID: GatewayHealthResult] = [:]
     @State private var probingIDs: Set<UUID> = []
+    @State private var copiedBanner: String?
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack(spacing: 12) {
+                        SimDeckIconBadge(
+                            systemImage: localServer.isRunning ? "lock.shield.fill" : "shield.lefthalf.filled",
+                            colors: localServer.isRunning ? [.green, .teal] : [.gray, .secondary],
+                            size: 36
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("本机局域网 Web / API 网关")
+                                .font(.subheadline.weight(.semibold))
+                            Text(localServer.statusText)
+                                .font(.caption)
+                                .foregroundStyle(localServer.isRunning ? .green : .secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { localServer.isRunning },
+                            set: { on in
+                                if on { localServer.start() } else { localServer.stop() }
+                            }
+                        ))
+                        .labelsHidden()
+                    }
+                    .padding(.vertical, 2)
+
+                    Picker("自动关闭倒计时", selection: $localServer.autoStopDuration) {
+                        ForEach(LocalGatewayServer.AutoStopDuration.allCases) { opt in
+                            Text(opt.label).tag(opt)
+                        }
+                    }
+                    .disabled(localServer.isRunning)
+
+                    Toggle("允许写操作（发短信 / 切卡 / 开关 VoWiFi）", isOn: $localServer.allowWriteActions)
+
+                    if localServer.isRunning {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("访问地址：\(localServer.primaryURLString)")
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                                Spacer()
+                                Button("复制") {
+                                    UIPasteboard.general.string = localServer.primaryURLString
+                                    copiedBanner = "已复制局域网地址"
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            HStack {
+                                Text("Token：\(localServer.accessToken.prefix(6))••••\(localServer.accessToken.suffix(6))")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("复制 Token") {
+                                    UIPasteboard.general.string = localServer.accessToken
+                                    copiedBanner = "已复制 Bearer Token（请妥善保管）"
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                Button("重置") {
+                                    localServer.rotateToken()
+                                    copiedBanner = "已生成新 Token，旧 Token 立即失效"
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            HStack(spacing: 12) {
+                                Text("已处理请求：\(localServer.requestCount)")
+                                if localServer.blockedAuthCount > 0 {
+                                    Text("已拦截未授权：\(localServer.blockedAuthCount)")
+                                        .foregroundStyle(.orange)
+                                }
+                                if let stopAt = localServer.autoStopAt {
+                                    Text("将于 \(stopAt.formatted(date: .omitted, time: .shortened)) 自动关闭")
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if let copiedBanner {
+                        Text(copiedBanner)
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    }
+                } header: {
+                    Text("本机软网关服务（安全模式）")
+                } footer: {
+                    Text("默认关闭（零开放端口）。开启后仅允许私网/Tailscale IP 访问，强制 256-bit Bearer Token 常量时间校验，错 5 次锁定 10 分钟，默认只读。建议仅在自家私网或 Tailscale 隧道内开启。")
+                }
+
                 Section("局域网发现 (Bonjour)") {
                     Button {
                         if bonjourBrowser.isSearching {

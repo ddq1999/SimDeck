@@ -141,6 +141,12 @@ final class SMSStore: ObservableObject {
         saveUnread()
     }
 
+    func markRead(id: UUID) {
+        if unreadIDs.remove(id) != nil {
+            saveUnread()
+        }
+    }
+
     func updateStatus(id: UUID, status: String) {
         guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[idx].status = status
