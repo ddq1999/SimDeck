@@ -25,12 +25,13 @@ final class G711RTPEngine: @unchecked Sendable {
     private var amrWBEnc: UnsafeMutableRawPointer?
     private var amrWBDec: UnsafeMutableRawPointer?
 
-    // Lightweight RTP jitter buffer (reorder out-of-order packets, 60ms prebuffer, 240ms cap)
-    private var jitterPackets: [(seq: UInt16, pt: UInt8, payload: [UInt8])] = []
+    // Lightweight RTP jitter buffer (reorder out-of-order packets, 60ms prebuffer, 80ms gap-skip deadline, 240ms cap)
+    private var jitterPackets: [(seq: UInt16, pt: UInt8, payload: [UInt8], arrivedAt: CFAbsoluteTime)] = []
     private var lastPlayedSeq: UInt16?
     private var jitterPrimed = false
     private let jitterTargetFrames = 3
     private let jitterMaxFrames = 12
+    private let jitterMaxWaitSeconds: CFAbsoluteTime = 0.08
 
     // Speech bit counts per Frame Type (RFC 4867 / 3GPP TS 26.101 & TS 26.201)
     private static let amrNBBits: [Int] = [95, 103, 118, 134, 148, 159, 204, 244, 39]
@@ -213,18 +214,20 @@ final class G711RTPEngine: @unchecked Sendable {
                 return delta <= 0 && delta > -2000
             }()
             if !isStale && !jitterPackets.contains(where: { $0.seq == pktSeq }) {
-                jitterPackets.append((seq: pktSeq, pt: pt, payload: payload))
+                let now = CFAbsoluteTimeGetCurrent()
+                jitterPackets.append((seq: pktSeq, pt: pt, payload: payload, arrivedAt: now))
                 jitterPackets.sort { Int16(bitPattern: $0.seq &- $1.seq) < 0 }
                 if !jitterPrimed && jitterPackets.count >= jitterTargetFrames {
                     jitterPrimed = true
                 }
                 if jitterPrimed {
-                    // Drain in-order head frames (and force-drain if buffer exceeds max cap)
+                    // Drain in-order head frames, skip permanently missing gaps after 80ms wait or cap overflow
                     while !jitterPackets.isEmpty {
                         let head = jitterPackets[0]
                         if let last = lastPlayedSeq {
                             let step = Int16(bitPattern: head.seq &- last)
-                            if step == 1 || jitterPackets.count > jitterMaxFrames {
+                            let waitedTooLong = (now - head.arrivedAt) >= jitterMaxWaitSeconds
+                            if step == 1 || jitterPackets.count > jitterMaxFrames || waitedTooLong {
                                 jitterPackets.removeFirst()
                                 lastPlayedSeq = head.seq
                                 toPlay.append((head.pt, head.payload))

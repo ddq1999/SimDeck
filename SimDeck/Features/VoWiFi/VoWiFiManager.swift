@@ -44,7 +44,9 @@ final class VoWiFiManager: ObservableObject {
     private var activeSession: IKEv2Session?
     private var activeIMSClient: IMSClient?
     private var keepaliveTask: Task<Void, Never>?
+    private var reRegisterTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
+    private let maxLogEntries = 800
     private var currentPLMN: String = ""
     private var currentIMSI: String = ""
     private var pendingCallNumber: String = ""
@@ -143,7 +145,7 @@ final class VoWiFiManager: ObservableObject {
         func log(_ msg: String) {
             let line = "[\(Self.timestamp())] \(msg)"
             Task { @MainActor in
-                self.logs.append(line)
+                self.appendLogLine(line)
             }
         }
 
@@ -346,6 +348,20 @@ final class VoWiFiManager: ObservableObject {
                             await MainActor.run {
                                 self?.activeSession?.sendNATKeepalive()
                             }
+                        }
+                    }
+
+                    // Periodic SIP re-REGISTER + SUBSCRIBE reg refresh before IMS Expires lapses overnight
+                    self.reRegisterTask?.cancel()
+                    let refreshInterval = max(180, Int(Double(reg.expiresSeconds) * 0.75))
+                    log("   已启动 SIP 注册续期（每 \(refreshInterval)s，Expires=\(reg.expiresSeconds)s）")
+                    self.reRegisterTask = Task { [weak self] in
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: UInt64(refreshInterval) * 1_000_000_000)
+                            guard !Task.isCancelled else { break }
+                            guard let self, self.isEnabled, let client = self.activeIMSClient else { break }
+                            await client.sendReRegister()
+                            await client.sendSubscribeReg()
                         }
                     }
                 } catch {
@@ -642,6 +658,8 @@ final class VoWiFiManager: ObservableObject {
         isCallSpeaker = false
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        reRegisterTask?.cancel()
+        reRegisterTask = nil
         activeIMSClient?.stopIncomingListener()
         activeIMSClient = nil
         activeSession?.close()
@@ -657,7 +675,7 @@ final class VoWiFiManager: ObservableObject {
             BackgroundKeepAlive.shared.stop()
         }
         statusSummary = "连接已断开：\(reason)"
-        logs.append("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
+        appendLogLine("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
 
         if wasActive {
             TelegramBotController.shared.notifyVoWiFiDisconnected(
@@ -678,6 +696,8 @@ final class VoWiFiManager: ObservableObject {
         isCallSpeaker = false
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        reRegisterTask?.cancel()
+        reRegisterTask = nil
         if !TelegramBotController.shared.isRemoteControlEnabled {
             BackgroundKeepAlive.shared.stop()
         }
@@ -709,6 +729,13 @@ final class VoWiFiManager: ObservableObject {
 
     func clearLogs() {
         logs = []
+    }
+
+    private func appendLogLine(_ line: String) {
+        logs.append(line)
+        if logs.count > maxLogEntries {
+            logs.removeFirst(logs.count - maxLogEntries)
+        }
     }
 
     private func maskIMSI(_ imsi: String) -> String {

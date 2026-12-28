@@ -157,6 +157,11 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         let copy = samples
         writerQueue.async { [weak self] in
             guard let self, self.activeHandle != nil else { return }
+            if sampleRate != self.activeSampleRate && self.bytesWritten == 0 && sampleRate >= 8000 {
+                self.activeSampleRate = sampleRate
+                try? self.activeHandle?.seek(toOffset: 0)
+                self.activeHandle?.write(Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16))
+            }
             self.localQueue.append(contentsOf: copy)
             self.drainMixedFrames(flushAll: false)
         }

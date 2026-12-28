@@ -540,8 +540,16 @@ final class IKEv2Session {
                     pumpNext()
                     return
                 }
-                // Skip IKE keepalive / non-ESP packets (4-byte zero marker or 1-byte 0xFF)
-                if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
+                // Skip 1-byte NAT-T keepalive; handle incoming IKEv2 control packets (DPD INFORMATIONAL / DELETE) after 0x00000000 non-ESP marker
+                if data.count <= 1 {
+                    pumpNext()
+                    return
+                }
+                if data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0]) {
+                    let ike = data.subdata(in: 4..<data.count)
+                    if ike.count >= 28 {
+                        self.handleInboundIKEControl(conn: conn, ikePacket: ike)
+                    }
                     pumpNext()
                     return
                 }
@@ -558,6 +566,9 @@ final class IKEv2Session {
                     self.espLock.unlock()
                     handler(data)
                 } else {
+                    if self.espBuffer.count >= 128 {
+                        self.espBuffer.removeFirst()
+                    }
                     self.espBuffer.append(data)
                     self.espLock.unlock()
                 }
@@ -653,6 +664,79 @@ final class IKEv2Session {
         let decapped = try tunnel.decapsulate(espPacket: espIn)
         log("   [ESP OK] decap=\(decapped.payload.count)B nextHdr=\(decapped.nextHeader)")
         return decapped.payload
+    }
+
+    private func handleInboundIKEControl(conn: NWConnection, ikePacket: Data) {
+        guard ikePacket.count >= 28 else { return }
+        let exchangeType = ikePacket[18]
+        let flags = ikePacket[19]
+        // Only handle responder-initiated INFORMATIONAL requests (exchangeType=37, Response flag 0x20 == 0)
+        guard exchangeType == 37, (flags & 0x20) == 0, let ikeKeys = self.keys else {
+            return
+        }
+        let msgID: UInt32 = (UInt32(ikePacket[20]) << 24)
+            | (UInt32(ikePacket[21]) << 16)
+            | (UInt32(ikePacket[22]) << 8)
+            | UInt32(ikePacket[23])
+
+        var isDelete = false
+        if let payloads = try? decryptSKResponse(ikePacket, keys: ikeKeys) {
+            if payloads.contains(where: { $0.type == 42 }) {
+                isDelete = true
+            }
+        }
+
+        // Send RFC 7296 encrypted empty INFORMATIONAL response (DPD ACK / DELETE ACK)
+        do {
+            // 16-byte plaintext: 15 zero pad bytes + padLen(15)
+            let plaintext = Data(repeating: 0, count: 15) + Data([15])
+            let iv = randomBytes(16)
+            let cipher = try AESCBCHelper.encrypt(data: plaintext, key: ikeKeys.skEi, iv: iv)
+            let icvLen = ikeKeys.suite.icvBytes
+            let skPayloadLen = 4 + iv.count + cipher.count + icvLen
+            let totalLen = 28 + skPayloadLen
+
+            var resp = Data()
+            resp.append(spiI)
+            resp.append(spiR)
+            resp.append(contentsOf: [
+                46,   // SK
+                0x20, // v2.0
+                37,   // INFORMATIONAL
+                0x28, // Initiator (original) + Response flag (0x20 | 0x08)
+                UInt8((msgID >> 24) & 0xFF),
+                UInt8((msgID >> 16) & 0xFF),
+                UInt8((msgID >> 8) & 0xFF),
+                UInt8(msgID & 0xFF),
+                UInt8((totalLen >> 24) & 0xFF),
+                UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF),
+                UInt8(totalLen & 0xFF),
+                0x00, 0x00, // next payload = None
+                UInt8((skPayloadLen >> 8) & 0xFF),
+                UInt8(skPayloadLen & 0xFF)
+            ])
+            resp.append(iv)
+            resp.append(cipher)
+            resp.append(IKEv2Keys.computeICV(alg: ikeKeys.suite.integAlg, key: ikeKeys.skAi, data: resp))
+
+            conn.send(content: wrapNATT(resp), completion: .contentProcessed { _ in })
+            if isDelete {
+                log("   [IKE] 收到 ePDG DELETE 请求 (mid=\(msgID))，已回复 ACK 并关闭隧道")
+            } else {
+                log("   [IKE DPD] 已响应 ePDG 保活探测 (mid=\(msgID))")
+            }
+        } catch {
+            log("   [IKE DPD] 构造 INFORMATIONAL 响应失败: \(error.localizedDescription)")
+        }
+
+        if isDelete {
+            espLock.lock()
+            let cb = onConnectionClosed
+            onConnectionClosed = nil
+            espLock.unlock()
+            cb?("ePDG 发送 IKEv2 DELETE 断开连接")
+        }
     }
 
     func close() {

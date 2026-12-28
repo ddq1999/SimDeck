@@ -17,6 +17,7 @@ final class UserspaceESPTunnel {
     let pcscfIPv6Addresses: [String]
     let dnsAddresses: [String]
 
+    private let seqLock = NSLock()
     private var outboundSeq: UInt32 = 0
     private var icvBytes: Int { integAlg == 2 ? 12 : (integAlg == 13 ? 24 : 16) }
 
@@ -49,7 +50,10 @@ final class UserspaceESPTunnel {
     }
 
     func encapsulate(ipPacket: Data, nextHeader: UInt8 = 4) throws -> Data {
+        seqLock.lock()
         outboundSeq &+= 1
+        let seq = outboundSeq
+        seqLock.unlock()
         var iv = [UInt8](repeating: 0, count: 16)
         _ = SecRandomCopyBytes(kSecRandomDefault, 16, &iv)
         let ivData = Data(iv)
@@ -69,10 +73,10 @@ final class UserspaceESPTunnel {
         var esp = Data()
         esp.append(responderSPI)
         esp.append(contentsOf: [
-            UInt8((outboundSeq >> 24) & 0xFF),
-            UInt8((outboundSeq >> 16) & 0xFF),
-            UInt8((outboundSeq >> 8) & 0xFF),
-            UInt8(outboundSeq & 0xFF)
+            UInt8((seq >> 24) & 0xFF),
+            UInt8((seq >> 16) & 0xFF),
+            UInt8((seq >> 8) & 0xFF),
+            UInt8(seq & 0xFF)
         ])
         esp.append(ivData)
         esp.append(ciphertext)

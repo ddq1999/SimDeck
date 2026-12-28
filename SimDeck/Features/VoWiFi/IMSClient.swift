@@ -7,6 +7,7 @@ struct IMSRegistrationResult {
     let reason: String
     let associatedURI: String?
     let pcscfIP: String
+    let expiresSeconds: Int
 }
 
 enum IMSClientError: LocalizedError {
@@ -431,12 +432,14 @@ final class IMSClient: @unchecked Sendable {
                 if parsed2.statusCode == 200 {
                     let assoc = parsed2.headers["p-associated-uri"]
                     let sroute = parsed2.headers["service-route"]
+                    let exp = Self.parseRegistrationExpires(headers: parsed2.headers)
                     saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: secServerHeader, gm: gm)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
                         associatedURI: assoc,
-                        pcscfIP: pcscfIP
+                        pcscfIP: pcscfIP,
+                        expiresSeconds: exp
                     )
                 }
                 log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
@@ -461,12 +464,14 @@ final class IMSClient: @unchecked Sendable {
                 if parsed2.statusCode == 200 {
                     let assoc = parsed2.headers["p-associated-uri"]
                     let sroute = parsed2.headers["service-route"]
+                    let exp = Self.parseRegistrationExpires(headers: parsed2.headers)
                     saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: nil, gm: nil)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
                         associatedURI: assoc,
-                        pcscfIP: pcscfIP
+                        pcscfIP: pcscfIP,
+                        expiresSeconds: exp
                     )
                 }
                 log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
@@ -749,6 +754,52 @@ final class IMSClient: @unchecked Sendable {
         activeServiceRoute = serviceRoute
         activeSecurityVerify = securityVerify
         activeGm = gm
+    }
+
+    /// Sends a periodic SIP re-REGISTER over the active Gm IPsec/ESP tunnel so IMS registration does not expire overnight.
+    func sendReRegister() async {
+        guard !activePCSCFIP.isEmpty else { return }
+        cseq += 1
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let impi = "\(identity.imsi)@\(activeHomeDomain)"
+        let reAuth = "Digest username=\"\(impi)\", realm=\"\(activeHomeDomain)\", nonce=\"\", uri=\"sip:\(activeHomeDomain)\", response=\"\""
+        let req = buildRegister(
+            localIP: activeLocalIP,
+            useIPv6: activeUseIPv6,
+            homeDomain: activeHomeDomain,
+            impu: activeIMPU,
+            viaPort: viaPort,
+            contactPort: viaPort,
+            authHeader: reAuth,
+            securityClient: activeSecurityVerify != nil ? securityClientHeader() : nil,
+            securityVerify: activeSecurityVerify
+        )
+        do {
+            try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER")
+            log("↻ 已发送定期 SIP re-REGISTER 续期 (CSeq=\(cseq))")
+        } catch {
+            log("⚠️ SIP re-REGISTER 发送失败：\(error.localizedDescription)")
+        }
+    }
+
+    private static func parseRegistrationExpires(headers: [String: String]) -> Int {
+        if let contact = headers["contact"] {
+            let parts = contact.split(separator: ";")
+            for part in parts {
+                let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+                if kv.count == 2 && kv[0].lowercased() == "expires",
+                   let secs = Int(kv[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+                   secs >= 60 {
+                    return min(secs, 7200)
+                }
+            }
+        }
+        if let raw = headers["expires"],
+           let secs = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           secs >= 60 {
+            return min(secs, 7200)
+        }
+        return 3600
     }
 
     /// Best-effort SIP SUBSCRIBE (Event: reg) after REGISTER 200 OK so P-CSCF keeps the registration & pushes SMS/NOTIFY.
