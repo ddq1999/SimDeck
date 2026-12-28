@@ -31,6 +31,8 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     @Published private(set) var isRunning = false
+    @Published private(set) var isStarting = false
+    var isToggleOn: Bool { isRunning || isStarting }
     @Published var port: UInt16 = 8765 {
         didSet { UserDefaults.standard.set(Int(port), forKey: Keys.port) }
     }
@@ -49,6 +51,8 @@ final class LocalGatewayServer: ObservableObject {
 
     private let keychain = KeychainStore(service: "com.example.simdeck.localgateway")
     private var listener: NWListener?
+    private var restartTask: Task<Void, Never>?
+    private var serverGeneration: UInt64 = 0
     private let netQueue = DispatchQueue(label: "com.example.simdeck.localgateway.net", qos: .userInitiated)
     private var autoStopTask: Task<Void, Never>?
     private weak var usbReader: USBSmartCardReaderManager?
@@ -114,30 +118,40 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard !isRunning && !isStarting else { return }
+        restartTask?.cancel()
+        restartTask = nil
         refreshLocalAddresses()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             statusText = "无效端口 \(port)"
             return
         }
+        serverGeneration &+= 1
+        let gen = serverGeneration
+        isStarting = true
+        statusText = "正在启动服务…"
+
         do {
             let tls = LocalTLSManager.shared
             let params = try tls.makeNWParameters(lanIPs: localAddresses)
             let l = try NWListener(using: params, on: nwPort)
             let protoTag = tls.mode.shortBadge
-            l.stateUpdateHandler = { [weak self] state in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                Task { @MainActor [weak self, weak l] in
+                    guard let self, let l, self.serverGeneration == gen, self.listener === l else { return }
                     switch state {
                     case .ready:
+                        self.isStarting = false
                         self.isRunning = true
                         self.statusText = "运行中（\(protoTag) · \(self.allowWriteActions ? "读写模式" : "仅只读模式")）"
                     case .failed(let err):
+                        self.isStarting = false
                         self.isRunning = false
                         self.statusText = "监听失败：\(err.localizedDescription)"
                         self.listener?.cancel()
                         self.listener = nil
                     case .cancelled:
+                        self.isStarting = false
                         self.isRunning = false
                         self.statusText = "已关闭（零开放端口）"
                     default:
@@ -148,26 +162,42 @@ final class LocalGatewayServer: ObservableObject {
             l.newConnectionHandler = { [weak self] conn in
                 self?.accept(connection: conn)
             }
-            l.start(queue: netQueue)
             self.listener = l
+            l.start(queue: netQueue)
             scheduleAutoStopIfNeeded()
         } catch {
+            isStarting = false
+            isRunning = false
+            listener = nil
             statusText = "启动失败：\(error.localizedDescription)"
         }
     }
 
     func restartIfRunning() {
-        guard isRunning else { return }
+        guard isRunning || isStarting else { return }
         stop()
-        start()
+        let gen = serverGeneration
+        isStarting = true
+        statusText = "正在平滑重启以应用新证书…"
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self, self.serverGeneration == gen else { return }
+            self.isStarting = false
+            self.start()
+        }
     }
 
     func stop() {
+        serverGeneration &+= 1
+        restartTask?.cancel()
+        restartTask = nil
         autoStopTask?.cancel()
         autoStopTask = nil
         autoStopAt = nil
-        listener?.cancel()
+        let old = listener
         listener = nil
+        old?.cancel()
+        isStarting = false
         isRunning = false
         statusText = "已关闭（零开放端口）"
     }

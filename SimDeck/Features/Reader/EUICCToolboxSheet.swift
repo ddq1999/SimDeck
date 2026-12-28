@@ -29,6 +29,7 @@ struct EUICCToolboxSheet: View {
     @State private var storedSMS: [USBSmartCardReaderManager.StoredSIMSMSItem] = []
     @State private var smsLoading = false
     @State private var smsStatus: String?
+    @State private var hasImportedCardSMS = false
 
     // Tab 3: APDU Console
     @State private var apduInput = "00 A4 04 00 10 A0 00 00 05 59 10 10 FF FF FF FF 89 00 00 01 00"
@@ -65,9 +66,11 @@ struct EUICCToolboxSheet: View {
             }
             .navigationTitle("eUICC 工程工具箱")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(info2Loading || smsLoading || apduRunning)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .disabled(info2Loading || smsLoading || apduRunning)
                 }
             }
         }
@@ -87,7 +90,7 @@ struct EUICCToolboxSheet: View {
                         if info2Loading { ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(info2Loading || usbReader.connectedSlotName == nil)
+                .disabled(info2Loading || usbReader.isBusy || usbReader.connectedSlotName == nil)
 
                 if let info2Error {
                     Text(info2Error).font(.caption).foregroundStyle(.red)
@@ -159,14 +162,18 @@ struct EUICCToolboxSheet: View {
                         if smsLoading { ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(smsLoading || usbReader.connectedSlotName == nil)
+                .disabled(smsLoading || usbReader.isBusy || usbReader.connectedSlotName == nil)
 
                 if !storedSMS.isEmpty {
                     Button {
                         importAllCardSMS()
                     } label: {
-                        Label("一键导入全部 \(storedSMS.count) 条到信息页", systemImage: "square.and.arrow.down.on.square")
+                        Label(
+                            hasImportedCardSMS ? "已导入全部 \(storedSMS.count) 条到信息页" : "一键导入全部 \(storedSMS.count) 条到信息页",
+                            systemImage: hasImportedCardSMS ? "checkmark.circle.fill" : "square.and.arrow.down.on.square"
+                        )
                     }
+                    .disabled(hasImportedCardSMS)
                 }
 
                 if let smsStatus {
@@ -234,7 +241,7 @@ struct EUICCToolboxSheet: View {
                         if apduRunning { ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(apduRunning || usbReader.connectedSlotName == nil || apduInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(apduRunning || usbReader.isBusy || usbReader.connectedSlotName == nil || apduInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if let apduError {
                     Text(apduError).font(.caption).foregroundStyle(.red)
@@ -291,6 +298,7 @@ struct EUICCToolboxSheet: View {
     private func loadCardSMS() async {
         smsLoading = true
         smsStatus = nil
+        hasImportedCardSMS = false
         defer { smsLoading = false }
         do {
             let list = try await usbReader.readCardStoredSMS()
@@ -302,6 +310,7 @@ struct EUICCToolboxSheet: View {
     }
 
     private func importAllCardSMS() {
+        guard !hasImportedCardSMS else { return }
         let plmn = usbReader.usimIdentity?.plmn ?? ""
         let msgs = storedSMS.map { item in
             SMSMessage(
@@ -314,6 +323,7 @@ struct EUICCToolboxSheet: View {
             )
         }
         let res = voWiFiManager.smsStore.mergeAll(msgs)
+        hasImportedCardSMS = true
         smsStatus = "✅ 已导入 \(res.addedKept) 条卡内短信到「信息」页"
     }
 

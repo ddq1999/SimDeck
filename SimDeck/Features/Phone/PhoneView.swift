@@ -17,6 +17,7 @@ struct PhoneView: View {
     @State private var showRecordings: Bool = false
     @State private var showTranslatorSettings: Bool = false
     @State private var showLiveSystemTranslation: Bool = false
+    @State private var showClearHistoryConfirm: Bool = false
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
@@ -90,6 +91,16 @@ struct PhoneView: View {
             }
             .sheet(isPresented: $showTranslatorSettings) {
                 CallTranslatorSettingsSheet()
+            }
+            .confirmationDialog(
+                "确定清空全部通话记录吗？",
+                isPresented: $showClearHistoryConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清空全部通话记录", role: .destructive) {
+                    voWiFiManager.clearCallHistory()
+                }
+                Button("取消", role: .cancel) {}
             }
             .modifier(OptionalSystemTranslationModifier(isPresented: $showLiveSystemTranslation, text: callTranslator.liveTranscript))
             .onReceive(timer) { tick in
@@ -546,7 +557,7 @@ struct PhoneView: View {
                 }
                 if !voWiFiManager.callHistory.isEmpty {
                     Button("清空") {
-                        voWiFiManager.clearCallHistory()
+                        showClearHistoryConfirm = true
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)

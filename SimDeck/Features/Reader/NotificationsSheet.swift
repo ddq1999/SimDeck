@@ -26,9 +26,11 @@ struct NotificationsSheet: View {
             }
             .navigationTitle("通知记录")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(usbReader.activeNotificationID != nil)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                        .disabled(usbReader.activeNotificationID != nil)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -40,7 +42,7 @@ struct NotificationsSheet: View {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .disabled(usbReader.isRefreshingNotifications || usbReader.connectedSlotName == nil)
+                    .disabled(usbReader.isRefreshingNotifications || usbReader.activeNotificationID != nil || usbReader.isBusy || usbReader.connectedSlotName == nil)
                 }
             }
             .task {
@@ -92,23 +94,26 @@ struct NotificationsSheet: View {
             if isWorking {
                 ProgressView()
             } else {
+                let anyBusy = usbReader.activeNotificationID != nil || usbReader.isRefreshingNotifications || usbReader.isBusy
                 HStack(spacing: 14) {
                     if item.isOnCard {
                         Button {
                             Task { await usbReader.sendNotification(item) }
                         } label: {
                             Image(systemName: "paperplane")
-                                .foregroundStyle(.blue)
+                                .foregroundStyle(anyBusy ? .secondary : .blue)
                         }
                         .buttonStyle(.plain)
+                        .disabled(anyBusy)
                     }
                     Button(role: .destructive) {
                         Task { await usbReader.removeNotification(item) }
                     } label: {
                         Image(systemName: "trash")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(anyBusy ? .secondary : .red)
                     }
                     .buttonStyle(.plain)
+                    .disabled(anyBusy)
                 }
             }
         }

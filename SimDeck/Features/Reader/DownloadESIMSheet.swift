@@ -17,6 +17,7 @@ struct DownloadESIMSheet: View {
     @State private var showingSaveToVault = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var photoScanMessage: String?
+    @State private var didInitialize = false
 
     private var parsedLPA: LPAActivationCode? {
         LPAActivationCode.parse(lpaInput)
@@ -115,6 +116,10 @@ struct DownloadESIMSheet: View {
                                 ProgressView()
                                     .padding(.trailing, 6)
                                 Text("正在下载并写入 eSIM…")
+                            } else if usbReader.isBusy {
+                                ProgressView()
+                                    .padding(.trailing, 6)
+                                Text("读卡器正忙，请稍候…")
                             } else {
                                 Text("开始下载并写入当前卡")
                                     .fontWeight(.semibold)
@@ -122,7 +127,7 @@ struct DownloadESIMSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(parsedLPA == nil || usbReader.isDownloading || usbReader.slots.isEmpty)
+                    .disabled(parsedLPA == nil || usbReader.isDownloading || usbReader.isBusy || usbReader.slots.isEmpty)
 
                     if usbReader.slots.isEmpty {
                         Text("请先插入 USB 读卡器并确认检测到卡槽。")
@@ -170,6 +175,7 @@ struct DownloadESIMSheet: View {
                 }
             }
             .navigationTitle("下载 eSIM")
+            .interactiveDismissDisabled(usbReader.isDownloading)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(usbReader.downloadSuccess ? "完成" : "关闭") {
@@ -179,7 +185,11 @@ struct DownloadESIMSheet: View {
                 }
             }
             .onAppear {
-                usbReader.resetDownloadState()
+                guard !didInitialize else { return }
+                didInitialize = true
+                if !usbReader.isDownloading {
+                    usbReader.resetDownloadState()
+                }
                 if !initialLPA.isEmpty && lpaInput.isEmpty {
                     lpaInput = initialLPA
                 }

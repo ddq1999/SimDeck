@@ -32,11 +32,14 @@ struct GatewayView: View {
                                 .font(.subheadline.weight(.semibold))
                             Text(localServer.statusText)
                                 .font(.caption)
-                                .foregroundStyle(localServer.isRunning ? .green : .secondary)
+                                .foregroundStyle(localServer.isRunning ? .green : (localServer.statusText.contains("失败") ? .red : .secondary))
                         }
                         Spacer()
+                        if localServer.isStarting {
+                            ProgressView().controlSize(.small)
+                        }
                         Toggle("", isOn: Binding(
-                            get: { localServer.isRunning },
+                            get: { localServer.isToggleOn },
                             set: { on in
                                 if on { localServer.start() } else { localServer.stop() }
                             }
@@ -50,7 +53,7 @@ struct GatewayView: View {
                             Text(opt.label).tag(opt)
                         }
                     }
-                    .disabled(localServer.isRunning)
+                    .disabled(localServer.isToggleOn)
 
                     Toggle("允许写操作（发短信 / 切卡 / 开关 VoWiFi）", isOn: $localServer.allowWriteActions)
 

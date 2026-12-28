@@ -19,6 +19,7 @@ struct MessagesView: View {
     @State private var draftText = ""
     @State private var quickReplyConv: SMSConversation?
     @State private var quickReplyText = ""
+    @State private var showingClearAllConfirm = false
 
     private var isVoWiFiReady: Bool {
         voWiFiManager.imsRegistration != nil
@@ -226,7 +227,7 @@ struct MessagesView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     if !smsStore.messages.isEmpty {
                         Button("清空", role: .destructive) {
-                            smsStore.clear()
+                            showingClearAllConfirm = true
                         }
                     }
                 }
@@ -249,6 +250,18 @@ struct MessagesView: View {
                         }
                     }
                 }
+            }
+            .confirmationDialog(
+                "确定清空全部短信记录吗？",
+                isPresented: $showingClearAllConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清空全部短信（\(smsStore.messages.count) 条）", role: .destructive) {
+                    smsStore.clear()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("清空后本地短信记录无法恢复，建议先在「卡片 → 备份与恢复」中备份。")
             }
             .sheet(isPresented: $showingForwardSheet) {
                 SMSForwardSettingsSheet()
@@ -353,7 +366,8 @@ struct MessagesView: View {
                                 }
                                 .padding(.vertical, 2)
                             }
-                            Text("纯英文使用 GSM-7（最多 160 字符）；含中文自动使用 UCS-2（最多 70 字）。")
+                            let partInfo = Self.smsSegmentSummary(for: draftText)
+                            Text("支持 UDH 超长短信自动分片拼接 · \(partInfo)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -387,6 +401,19 @@ struct MessagesView: View {
         draftText = ""
         container.pendingSMSRecipient = nil
         showingCompose = true
+    }
+
+    private static func smsSegmentSummary(for text: String) -> String {
+        let count = text.count
+        guard count > 0 else { return "0 字" }
+        let isASCII = text.unicodeScalars.allSatisfy { $0.value < 128 }
+        if isASCII {
+            let segs = count <= 160 ? 1 : ((count + 152) / 153)
+            return "\(count) 字符 · GSM-7 · \(segs) 段"
+        } else {
+            let segs = count <= 70 ? 1 : ((count + 66) / 67)
+            return "\(count) 字 · UCS-2 · \(segs) 段"
+        }
     }
 }
 
@@ -465,6 +492,11 @@ private struct SMSThreadView: View {
                     .padding()
                     .frame(maxWidth: 780)
                     .frame(maxWidth: .infinity)
+                }
+                .onAppear {
+                    if let last = threadMessages.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
                 }
                 .onChange(of: threadMessages.count) { _, _ in
                     if let last = threadMessages.last {

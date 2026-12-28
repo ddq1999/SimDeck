@@ -59,10 +59,13 @@ struct LocalGatewayTLSSheet: View {
                         Button {
                             server.refreshLocalAddresses()
                             do {
+                                let wasSelfSigned = (tlsManager.mode == .selfSigned)
                                 try tlsManager.generateSelfSignedCertificate(lanIPs: server.localAddresses)
                                 exportedCERURL = tlsManager.exportSelfSignedCERFile()
                                 tlsManager.mode = .selfSigned
-                                server.restartIfRunning()
+                                if wasSelfSigned {
+                                    server.restartIfRunning()
+                                }
                                 statusIsError = false
                                 statusBanner = "✅ 已生成自签 ECDSA P-256 证书并切换为自签 HTTPS"
                             } catch {
@@ -188,7 +191,7 @@ struct LocalGatewayTLSSheet: View {
 
                     if !acmeClient.logs.isEmpty {
                         VStack(alignment: .leading, spacing: 3) {
-                            ForEach(acmeClient.logs, id: \.self) { line in
+                            ForEach(Array(acmeClient.logs.enumerated()), id: \.offset) { _, line in
                                 Text(line)
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.secondary)
@@ -212,9 +215,11 @@ struct LocalGatewayTLSSheet: View {
             }
             .navigationTitle("HTTPS / TLS 证书设置")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(acmeClient.isWorking)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .disabled(acmeClient.isWorking)
                 }
             }
             .onAppear {
@@ -273,9 +278,12 @@ struct LocalGatewayTLSSheet: View {
                             Button("导入并启用") {
                                 guard let data = pendingP12Data else { return }
                                 do {
+                                    let wasP12 = (tlsManager.mode == .importedP12)
                                     let summary = try tlsManager.importP12(data: data, password: p12Password)
                                     tlsManager.mode = .importedP12
-                                    server.restartIfRunning()
+                                    if wasP12 {
+                                        server.restartIfRunning()
+                                    }
                                     statusIsError = false
                                     statusBanner = "✅ \(summary)"
                                     showP12PasswordSheet = false
