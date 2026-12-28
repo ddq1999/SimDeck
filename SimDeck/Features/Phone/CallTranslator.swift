@@ -111,10 +111,22 @@ final class CallTranslator: ObservableObject {
         apiKey = keychain.get(for: Keys.apiKey) ?? ""
     }
 
+    private final class ResumeOnceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        func tryConsume() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !resumed else { return false }
+            resumed = true
+            return true
+        }
+    }
+
     // MARK: - Live Remote Caption & Translation
 
     func startLive() {
-        guard !isLiveActive else { return }
+        guard !isLiveActive, !liveAuthRequested else { return }
         liveAuthRequested = true
         liveTranscript = ""
         liveTranslation = ""
@@ -135,11 +147,16 @@ final class CallTranslator: ObservableObject {
     }
 
     private func beginLiveSession() {
+        guard liveAuthRequested else { return }
         let locale = Locale(identifier: sourceLocaleID)
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            liveAuthRequested = false
             statusText = "当前语言语音识别暂不可用"
             return
         }
+
+        recognitionTask?.cancel()
+        recognitionTask = nil
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -151,6 +168,7 @@ final class CallTranslator: ObservableObject {
         CallTranslatorAudioTap.shared.set(request)
 
         isLiveActive = true
+        liveAuthRequested = false
         statusText = hasAPIConfig ? "实时转写 + 自动翻译中" : "实时转写中（可点系统翻译）"
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -164,7 +182,12 @@ final class CallTranslator: ObservableObject {
                     }
                 }
                 if let error {
-                    self.statusText = "识别提示：\(error.localizedDescription)"
+                    self.statusText = "识别已停止：\(error.localizedDescription)"
+                    CallTranslatorAudioTap.shared.finish()
+                    self.recognitionRequest = nil
+                    self.recognitionTask = nil
+                    self.isLiveActive = false
+                    self.liveAuthRequested = false
                 }
             }
         }
@@ -220,25 +243,14 @@ final class CallTranslator: ObservableObject {
         request.shouldReportPartialResults = false
 
         return try await withCheckedThrowingContinuation { continuation in
-            let resumeLock = NSLock()
-            var resumed = false
-            @Sendable func finish(_ result: Result<String, Error>) {
-                resumeLock.lock()
-                guard !resumed else {
-                    resumeLock.unlock()
-                    return
-                }
-                resumed = true
-                resumeLock.unlock()
-                continuation.resume(with: result)
-            }
+            let once = ResumeOnceBox()
             recognizer.recognitionTask(with: request) { result, error in
                 if let error {
-                    finish(.failure(error))
+                    if once.tryConsume() { continuation.resume(throwing: error) }
                     return
                 }
                 if let result, result.isFinal {
-                    finish(.success(result.bestTranscription.formattedString))
+                    if once.tryConsume() { continuation.resume(returning: result.bestTranscription.formattedString) }
                 }
             }
         }

@@ -305,6 +305,15 @@ final class ES9Client {
         return tlsCodes.contains(err.code)
     }
 
+    private final class NWTLSReadState: @unchecked Sendable {
+        let lock = NSLock()
+        var done = false
+        var buf = Data()
+        var expectedTotal: Int?
+        var isChunked = false
+        var statusCode: Int = 0
+    }
+
     /// Fallback HTTPS/1.1 POST over Network.framework with explicit TLS verify block for GSMA RSP2 Root CI certificates.
     private static func postViaNWTLS(
         host: String,
@@ -333,19 +342,18 @@ final class ES9Client {
 
         let q = DispatchQueue(label: "com.example.simdeck.es9.nwtls")
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let lock = NSLock()
-            var done = false
+            let state = NWTLSReadState()
             @Sendable func finish(_ r: Result<Void, Error>) {
-                lock.lock(); defer { lock.unlock() }
-                guard !done else { return }
-                done = true
+                state.lock.lock(); defer { state.lock.unlock() }
+                guard !state.done else { return }
+                state.done = true
                 cont.resume(with: r)
             }
             q.asyncAfter(deadline: .now() + 15) {
                 finish(.failure(ES9Error.invalidResponse("NW TLS 连接超时")))
             }
-            conn.stateUpdateHandler = { state in
-                switch state {
+            conn.stateUpdateHandler = { connState in
+                switch connState {
                 case .ready: finish(.success(()))
                 case .failed(let e): finish(.failure(e))
                 case .cancelled: finish(.failure(ES9Error.invalidResponse("NW TLS 连接已取消")))
@@ -363,7 +371,7 @@ final class ES9Client {
             "User-Agent: gsma-rsp-lpad",
             "X-Admin-Protocol: gsma/rsp/v2.2.0",
             "Content-Length: \(body.count)",
-            "Connection: keep-alive",
+            "Connection: close",
             "",
             ""
         ].joined(separator: "\r\n")
@@ -378,68 +386,92 @@ final class ES9Client {
         }
 
         let rawResp: Data = try await withCheckedThrowingContinuation { cont in
-            let lock = NSLock()
-            var done = false
-            var buf = Data()
-            var expectedTotal: Int?
+            let state = NWTLSReadState()
             let sep = Data("\r\n\r\n".utf8)
+            let chunkEnd = Data("0\r\n\r\n".utf8)
             @Sendable func finish(_ r: Result<Data, Error>) {
-                lock.lock(); defer { lock.unlock() }
-                guard !done else { return }
-                done = true
+                state.lock.lock(); defer { state.lock.unlock() }
+                guard !state.done else { return }
+                state.done = true
                 cont.resume(with: r)
             }
             q.asyncAfter(deadline: .now() + 30) {
-                if !buf.isEmpty { finish(.success(buf)) }
-                else { finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时"))) }
+                state.lock.lock()
+                let snapshot = state.buf
+                let expected = state.expectedTotal
+                state.lock.unlock()
+                if let expected, snapshot.count < expected {
+                    finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时截断 (\(snapshot.count)/\(expected)B)")))
+                } else if !snapshot.isEmpty {
+                    finish(.success(snapshot))
+                } else {
+                    finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时")))
+                }
             }
             @Sendable func readMore() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+                    state.lock.lock()
                     if let data, !data.isEmpty {
-                        buf.append(data)
-                        if expectedTotal == nil, let r = buf.range(of: sep),
-                           let hdr = String(data: buf.subdata(in: 0..<r.lowerBound), encoding: .utf8) {
-                            for line in hdr.components(separatedBy: "\r\n") {
-                                if line.lowercased().hasPrefix("content-length:"),
-                                   let val = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) {
-                                    expectedTotal = r.upperBound + val
-                                    break
+                        state.buf.append(data)
+                        if state.statusCode == 0, let r = state.buf.range(of: sep),
+                           let hdr = String(data: state.buf.subdata(in: 0..<r.lowerBound), encoding: .utf8) {
+                            let lines = hdr.components(separatedBy: "\r\n")
+                            if let first = lines.first {
+                                let parts = first.split(separator: " ")
+                                if parts.count >= 2 { state.statusCode = Int(parts[1]) ?? 0 }
+                            }
+                            if state.statusCode == 204 || state.statusCode == 304 {
+                                state.expectedTotal = r.upperBound
+                            } else {
+                                for line in lines.dropFirst() {
+                                    let lower = line.lowercased()
+                                    if lower.hasPrefix("content-length:"),
+                                       let val = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)),
+                                       val >= 0 {
+                                        state.expectedTotal = r.upperBound + val
+                                    } else if lower.hasPrefix("transfer-encoding:"), lower.contains("chunked") {
+                                        state.isChunked = true
+                                    }
                                 }
                             }
-                            log?("ES9(NW) hdrLen=\(r.upperBound) expectedTotal=\(expectedTotal.map(String.init) ?? "chunked/eof")")
+                            log?("ES9(NW) status=\(state.statusCode) hdrLen=\(r.upperBound) expectedTotal=\(state.expectedTotal.map(String.init) ?? (state.isChunked ? "chunked" : "eof"))")
                         }
                     }
-                    if let expectedTotal, buf.count >= expectedTotal {
-                        finish(.success(buf))
+                    let curBuf = state.buf
+                    let expectedTotal = state.expectedTotal
+                    let isChunked = state.isChunked
+                    state.lock.unlock()
+
+                    if let expectedTotal, curBuf.count >= expectedTotal {
+                        finish(.success(curBuf))
                         return
                     }
-                    // For chunked responses, check for terminal 0-length chunk
-                    if expectedTotal == nil, buf.count > 16,
-                       let endMarker = "0\r\n\r\n".data(using: .utf8),
-                       buf.suffix(7).range(of: endMarker) != nil {
-                        finish(.success(buf))
-                        return
+                    if isChunked, let sepRange = curBuf.range(of: sep) {
+                        let bodyPart = curBuf.subdata(in: sepRange.upperBound..<curBuf.count)
+                        if bodyPart.count >= 5 && bodyPart.suffix(5) == chunkEnd {
+                            finish(.success(curBuf))
+                            return
+                        }
                     }
                     if let err {
-                        log?("ES9(NW) rxErr=\(err.localizedDescription) got=\(buf.count)B expected=\(expectedTotal.map(String.init) ?? "nil")")
-                        if let expectedTotal, buf.count < expectedTotal {
-                            finish(.failure(ES9Error.invalidResponse("响应被截断 (\(buf.count)/\(expectedTotal)B)")))
-                        } else if !buf.isEmpty {
-                            finish(.success(buf))
+                        log?("ES9(NW) rxErr=\(err.localizedDescription) got=\(curBuf.count)B expected=\(expectedTotal.map(String.init) ?? "nil")")
+                        if let expectedTotal, curBuf.count < expectedTotal {
+                            finish(.failure(ES9Error.invalidResponse("响应被截断 (\(curBuf.count)/\(expectedTotal)B)")))
+                        } else if !curBuf.isEmpty {
+                            finish(.success(curBuf))
                         } else {
                             finish(.failure(err))
                         }
                         return
                     }
                     if isComplete {
-                        if let expectedTotal, buf.count < expectedTotal {
-                            // Keep waiting briefly in case only a TLS record/frame boundary signaled complete
-                            log?("ES9(NW) partial isComplete got=\(buf.count)B/\(expectedTotal)B, continue reading…")
-                            readMore()
+                        if let expectedTotal, curBuf.count < expectedTotal {
+                            log?("ES9(NW) early EOF got=\(curBuf.count)B/\(expectedTotal)B")
+                            finish(.failure(ES9Error.invalidResponse("响应提前结束被截断 (\(curBuf.count)/\(expectedTotal)B)")))
                             return
                         }
-                        log?("ES9(NW) eof isComplete got=\(buf.count)B")
-                        if !buf.isEmpty { finish(.success(buf)) }
+                        log?("ES9(NW) eof isComplete got=\(curBuf.count)B")
+                        if !curBuf.isEmpty { finish(.success(curBuf)) }
                         else { finish(.failure(ES9Error.invalidResponse("NW TLS 空响应"))) }
                         return
                     }
@@ -460,11 +492,18 @@ final class ES9Client {
             respBody = Data()
         }
         let headerStr = String(data: headerData, encoding: .utf8) ?? ""
-        let firstLine = headerStr.components(separatedBy: "\r\n").first ?? ""
+        let headerLines = headerStr.components(separatedBy: "\r\n")
+        let firstLine = headerLines.first ?? ""
         let parts = firstLine.split(separator: " ")
         let status = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+        let isChunkedResp = headerLines.dropFirst().contains { line in
+            let lower = line.lowercased()
+            return lower.hasPrefix("transfer-encoding:") && lower.contains("chunked")
+        }
         let finalBody: Data
-        if headerStr.lowercased().contains("transfer-encoding: chunked") {
+        if status == 204 || status == 304 {
+            finalBody = Data()
+        } else if isChunkedResp {
             finalBody = decodeChunkedBody(respBody)
         } else {
             finalBody = respBody
@@ -477,33 +516,66 @@ final class ES9Client {
         var result = Data()
         var idx = data.startIndex
         let crlf = Data("\r\n".utf8)
+        var parsedAnyChunk = false
         while idx < data.endIndex {
             guard let lineEnd = data.range(of: crlf, in: idx..<data.endIndex) else { break }
             let sizeStr = String(data: data.subdata(in: idx..<lineEnd.lowerBound), encoding: .ascii)?
                 .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(sizeStr, radix: 16) else { break }
-            if chunkSize == 0 { break }
+            guard let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else { break }
+            parsedAnyChunk = true
+            if chunkSize == 0 { return result }
             let start = lineEnd.upperBound
-            guard start + chunkSize <= data.endIndex else { break }
+            guard chunkSize <= data.endIndex - start else { break }
             result.append(data.subdata(in: start..<(start + chunkSize)))
             idx = start + chunkSize
             if idx + 2 <= data.endIndex && data.subdata(in: idx..<(idx + 2)) == crlf {
                 idx += 2
             }
         }
-        return result.isEmpty ? data : result
+        return parsedAnyChunk ? result : data
     }
 
+    @discardableResult
     func cancelSession(
         smdpHost: String,
         transactionId: String,
         cancelSessionResponse: Data
-    ) async {
+    ) async -> Bool {
+        let cleanHost = Self.cleanHost(smdpHost)
+        let path = "/gsma/rsp2/es9plus/cancelSession"
+        let urlString = "https://\(cleanHost)\(path)"
+        guard let url = URL(string: urlString) else { return false }
+
         let body: [String: Any] = [
             "transactionId": transactionId,
             "cancelSessionResponse": cancelSessionResponse.base64EncodedString()
         ]
-        _ = try? await post(smdpHost: smdpHost, path: "/gsma/rsp2/es9plus/cancelSession", body: body)
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes]) else {
+            return false
+        }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("gsma-rsp-lpad", forHTTPHeaderField: "User-Agent")
+        request.setValue("gsma/rsp/v2.2.0", forHTTPHeaderField: "X-Admin-Protocol")
+        request.httpBody = bodyData
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            delegate.logHandler?("ES9 cancelSession HTTP \(code) len=\(data.count)")
+            return (200...299).contains(code)
+        } catch let err as NSError where Self.isTLSFallbackCandidate(err) {
+            if let (nwCode, nwData) = try? await Self.postViaNWTLS(host: cleanHost, path: path, body: bodyData, log: delegate.logHandler) {
+                delegate.logHandler?("ES9(NW) cancelSession HTTP \(nwCode) len=\(nwData.count)")
+                return (200...299).contains(nwCode)
+            }
+            return false
+        } catch {
+            delegate.logHandler?("ES9 cancelSession ERR: \(error.localizedDescription)")
+            return false
+        }
     }
 
     private func post(smdpHost: String, path: String, body: [String: Any]) async throws -> [String: Any] {
@@ -559,7 +631,8 @@ final class ES9Client {
         if let header = json["header"] as? [String: Any],
            let fes = header["functionExecutionStatus"] as? [String: Any],
            let status = fes["status"] as? String,
-           status != "Executed-Success" {
+           status != "Executed-Success",
+           status != "Executed-WithWarning" {
             let sd = fes["statusCodeData"] as? [String: Any]
             let reason = (sd?["reasonCode"] as? String) ?? status
             let msg = (sd?["message"] as? String) ?? (sd?["subjectCode"] as? String) ?? "未知错误"

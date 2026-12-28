@@ -181,14 +181,14 @@ enum SimDeckBackupManager {
         let combinedB64: String
     }
 
-    static func isEncryptedBackup(_ data: Data) -> Bool {
+    nonisolated static func isEncryptedBackup(_ data: Data) -> Bool {
         guard let envelope = try? JSONDecoder().decode(EncryptedBackupEnvelope.self, from: data) else {
             return false
         }
         return envelope.encrypted && envelope.format == "simdeck.enc.v1"
     }
 
-    static func encryptBackupData(_ plaintext: Data, password: String) throws -> Data {
+    nonisolated static func encryptBackupData(_ plaintext: Data, password: String) throws -> Data {
         let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPwd.isEmpty else { throw BackupError.emptyPassword }
 
@@ -217,7 +217,7 @@ enum SimDeckBackupManager {
         return try encoder.encode(envelope)
     }
 
-    static func decryptBackupData(_ data: Data, password: String) throws -> Data {
+    nonisolated static func decryptBackupData(_ data: Data, password: String) throws -> Data {
         let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPwd.isEmpty else { throw BackupError.emptyPassword }
 
@@ -241,7 +241,7 @@ enum SimDeckBackupManager {
         }
     }
 
-    private static func deriveKey(password: String, salt: Data, iterations: Int) throws -> SymmetricKey {
+    nonisolated private static func deriveKey(password: String, salt: Data, iterations: Int) throws -> SymmetricKey {
         let passwordData = Data(password.utf8)
         var derived = [UInt8](repeating: 0, count: 32)
         let status: Int32 = passwordData.withUnsafeBytes { pwdPtr in
@@ -281,16 +281,27 @@ enum SimDeckBackupManager {
             throw BackupError.unsupportedSchema(snapshot.schemaVersion)
         }
 
-        // Perform SwiftData mutations in an isolated context and explicitly save before mutating auxiliary stores
-        let importContext = ModelContext(modelContext.container)
-        importContext.autosaveEnabled = false
+        // Use main modelContext directly when clean so @Query updates immediately (with rollback on error);
+        // fall back to an isolated context if mainContext has pending unsaved edits.
+        let useIsolated = modelContext.hasChanges
+        let importContext: ModelContext
+        if useIsolated {
+            let isolated = ModelContext(modelContext.container)
+            isolated.autosaveEnabled = false
+            importContext = isolated
+        } else {
+            importContext = modelContext
+        }
         let fetchedExisting = try importContext.fetch(FetchDescriptor<SimCardRecord>())
 
         var addedCards = 0
         var updatedCards = 0
         var addedBills = 0
         var idMap: [UUID: UUID] = [:]
-        var cardsByID: [UUID: SimCardRecord] = Dictionary(uniqueKeysWithValues: fetchedExisting.map { ($0.id, $0) })
+        var cardsByID: [UUID: SimCardRecord] = Dictionary(
+            fetchedExisting.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var cardsByICCID: [String: SimCardRecord] = [:]
         for card in fetchedExisting {
             let clean = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -368,7 +379,12 @@ enum SimDeckBackupManager {
         }
 
         // Persist SwiftData atomically BEFORE touching UserDefaults/Keychain or scheduling notifications
-        try importContext.save()
+        do {
+            try importContext.save()
+        } catch {
+            importContext.rollback()
+            throw error
+        }
 
         let stringIDMap: [String: String] = Dictionary(uniqueKeysWithValues: idMap.map { ($0.key.uuidString, $0.value.uuidString) })
         func remapKey(_ raw: String) -> String { stringIDMap[raw] ?? raw }
@@ -456,8 +472,9 @@ struct SimDeckBackupSheet: View {
     @State private var exportPasswordConfirm = ""
     @State private var pendingEncryptedData: Data?
     @State private var importPassword = ""
-    @State private var showImportPasswordSheet = false
     @State private var importPasswordError: String?
+    @State private var isExporting = false
+    @State private var isImporting = false
     @State private var statusMessage: String?
     @State private var isError = false
 
@@ -498,6 +515,21 @@ struct SimDeckBackupSheet: View {
 
                 Section {
                     Button {
+                        guard !isExporting, !isImporting else { return }
+                        let p1 = exportPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let p2 = exportPasswordConfirm.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if encryptExport {
+                            guard p1.count >= 4 else {
+                                isError = true
+                                statusMessage = "加密密码至少需要 4 个字符"
+                                return
+                            }
+                            guard p1 == p2 else {
+                                isError = true
+                                statusMessage = "两次输入的密码不一致，请重新核对"
+                                return
+                            }
+                        }
                         do {
                             let plainData = try SimDeckBackupManager.makeBackupData(
                                 cards: cards,
@@ -507,46 +539,95 @@ struct SimDeckBackupSheet: View {
                                 includeCalls: includeCalls,
                                 includeLPAVault: includeLPAVault
                             )
-                            let finalData: Data
                             if encryptExport {
-                                let p1 = exportPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let p2 = exportPasswordConfirm.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard p1.count >= 4 else {
-                                    isError = true
-                                    statusMessage = "加密密码至少需要 4 个字符"
-                                    return
+                                isExporting = true
+                                statusMessage = "正在使用 AES-256-GCM 加密备份…"
+                                isError = false
+                                Task {
+                                    defer { isExporting = false }
+                                    do {
+                                        let encData = try await Task.detached(priority: .userInitiated) {
+                                            try SimDeckBackupManager.encryptBackupData(plainData, password: p1)
+                                        }.value
+                                        exportDoc = SimDeckBackupDocument(data: encData)
+                                        statusMessage = nil
+                                        showExporter = true
+                                    } catch {
+                                        isError = true
+                                        statusMessage = "导出加密失败：\(error.localizedDescription)"
+                                    }
                                 }
-                                guard p1 == p2 else {
-                                    isError = true
-                                    statusMessage = "两次输入的密码不一致，请重新核对"
-                                    return
-                                }
-                                finalData = try SimDeckBackupManager.encryptBackupData(plainData, password: p1)
                             } else {
-                                finalData = plainData
+                                exportDoc = SimDeckBackupDocument(data: plainData)
+                                showExporter = true
                             }
-                            exportDoc = SimDeckBackupDocument(data: finalData)
-                            showExporter = true
                         } catch {
                             isError = true
                             statusMessage = "导出失败：\(error.localizedDescription)"
                         }
                     } label: {
-                        Label(
-                            encryptExport ? "导出加密备份 (AES-256-GCM)" : "导出备份 (JSON)",
-                            systemImage: encryptExport ? "lock.doc" : "square.and.arrow.up"
-                        )
+                        HStack {
+                            Label(
+                                encryptExport ? "导出加密备份 (AES-256-GCM)" : "导出备份 (JSON)",
+                                systemImage: encryptExport ? "lock.doc" : "square.and.arrow.up"
+                            )
+                            Spacer()
+                            if isExporting { ProgressView() }
+                        }
                     }
+                    .disabled(isExporting || isImporting)
 
                     Button {
+                        guard !isImporting, !isExporting else { return }
                         showImporter = true
                     } label: {
-                        Label("从备份文件恢复（自动识别明文/加密）", systemImage: "square.and.arrow.down")
+                        HStack {
+                            Label("从备份文件恢复（自动识别明文/加密）", systemImage: "square.and.arrow.down")
+                            Spacer()
+                            if isImporting { ProgressView() }
+                        }
                     }
+                    .disabled(isImporting || isExporting)
                 } footer: {
                     Text(encryptExport
                          ? "已开启 AES-256-GCM 端到端加密（PBKDF2-SHA256 12万次派生），文件本身不包含明文信息。请务必牢记密码，遗忘将无法恢复。"
                          : "当前为明文 JSON 导出（含卡片信息、账单、保号历史、分组、排序、绑定账号、短信模板、备注、图标 URL、卡面主题、IMEI）。如需包含短信、通话或激活码库，强烈建议开启上方密码加密。恢复时智能合并，兼容旧版明文备份。")
+                }
+
+                if pendingEncryptedData != nil {
+                    Section {
+                        SecureField("输入备份密码", text: $importPassword)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if let importPasswordError {
+                            Text(importPasswordError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
+                        HStack {
+                            Button("取消", role: .cancel) {
+                                pendingEncryptedData = nil
+                                importPassword = ""
+                                importPasswordError = nil
+                            }
+                            Spacer()
+                            Button {
+                                decryptAndImportPending()
+                            } label: {
+                                if isImporting {
+                                    ProgressView()
+                                } else {
+                                    Text("解密并恢复")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isImporting || importPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } header: {
+                        Text("检测到加密备份 — 请输入密码")
+                    } footer: {
+                        Text("该文件为 AES-256-GCM 加密备份，请输入导出时设置的密码后点击「解密并恢复」。")
+                    }
                 }
 
                 if let statusMessage {
@@ -590,23 +671,30 @@ struct SimDeckBackupSheet: View {
             ) { result in
                 switch result {
                 case .success(let urls):
-                    guard let url = urls.first else { return }
+                    guard let url = urls.first, !isImporting else { return }
+                    isImporting = true
                     Task {
-                        let scoped = url.startAccessingSecurityScopedResource()
-                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                         do {
-                            let data = try Data(contentsOf: url)
+                            let data: Data = try await Task.detached(priority: .userInitiated) {
+                                let scoped = url.startAccessingSecurityScopedResource()
+                                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                return try Data(contentsOf: url)
+                            }.value
                             if SimDeckBackupManager.isEncryptedBackup(data) {
                                 pendingEncryptedData = data
                                 importPassword = ""
                                 importPasswordError = nil
-                                showImportPasswordSheet = true
+                                isError = false
+                                statusMessage = "🔒 已读取加密备份文件，请在上方输入密码后点击「解密并恢复」"
+                                isImporting = false
                                 return
                             }
                             try await performImport(plainData: data)
+                            isImporting = false
                         } catch {
                             isError = true
                             statusMessage = "恢复失败：\(error.localizedDescription)"
+                            isImporting = false
                         }
                     }
                 case .failure(let err):
@@ -614,57 +702,26 @@ struct SimDeckBackupSheet: View {
                     statusMessage = "读取文件失败：\(err.localizedDescription)"
                 }
             }
-            .sheet(isPresented: $showImportPasswordSheet) {
-                NavigationStack {
-                    Form {
-                        Section {
-                            SecureField("输入备份密码", text: $importPassword)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        } header: {
-                            Text("解密加密备份")
-                        } footer: {
-                            Text("检测到该文件为 AES-256-GCM 加密备份，请输入导出时设置的密码。")
-                        }
-                        if let importPasswordError {
-                            Section {
-                                Text(importPasswordError)
-                                    .font(.footnote)
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                    }
-                    .navigationTitle("输入解密密码")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") {
-                                showImportPasswordSheet = false
-                                pendingEncryptedData = nil
-                                importPassword = ""
-                            }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("解密并恢复") {
-                                guard let encData = pendingEncryptedData else { return }
-                                Task {
-                                    do {
-                                        let plain = try SimDeckBackupManager.decryptBackupData(encData, password: importPassword)
-                                        try await performImport(plainData: plain)
-                                        showImportPasswordSheet = false
-                                        pendingEncryptedData = nil
-                                        importPassword = ""
-                                        importPasswordError = nil
-                                    } catch {
-                                        importPasswordError = error.localizedDescription
-                                    }
-                                }
-                            }
-                            .disabled(importPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                }
-                .presentationDetents([.medium])
+        }
+    }
+
+    private func decryptAndImportPending() {
+        guard !isImporting, let encData = pendingEncryptedData else { return }
+        let pwd = importPassword
+        isImporting = true
+        importPasswordError = nil
+        Task {
+            defer { isImporting = false }
+            do {
+                let plain = try await Task.detached(priority: .userInitiated) {
+                    try SimDeckBackupManager.decryptBackupData(encData, password: pwd)
+                }.value
+                try await performImport(plainData: plain)
+                pendingEncryptedData = nil
+                importPassword = ""
+                importPasswordError = nil
+            } catch {
+                importPasswordError = error.localizedDescription
             }
         }
     }

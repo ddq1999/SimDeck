@@ -58,7 +58,8 @@ final class IKEv2Session {
     private let espLock = NSLock()
     private var espPumpStarted = false
     private var espBuffer: [Data] = []
-    private var espWaiter: ((Data) -> Void)?
+    private var espWaiter: (id: UInt64, handler: (Data) -> Void)?
+    private var espWaiterSeq: UInt64 = 0
     private var incomingESPHandler: (@Sendable (Data) -> Void)?
     private var onConnectionClosed: (@Sendable (String) -> Void)?
 
@@ -622,7 +623,7 @@ final class IKEv2Session {
                 if let waiter = self.espWaiter {
                     self.espWaiter = nil
                     self.espLock.unlock()
-                    waiter(data)
+                    waiter.handler(data)
                 } else if let handler = self.incomingESPHandler {
                     self.espLock.unlock()
                     handler(data)
@@ -662,14 +663,18 @@ final class IKEv2Session {
                 finish(.success(pkt))
                 return
             }
-            self.espWaiter = { pkt in
+            self.espWaiterSeq &+= 1
+            let myWaiterID = self.espWaiterSeq
+            self.espWaiter = (id: myWaiterID, handler: { pkt in
                 finish(.success(pkt))
-            }
+            })
             self.espLock.unlock()
 
             queue.asyncAfter(deadline: .now() + timeout) {
                 self.espLock.lock()
-                self.espWaiter = nil
+                if self.espWaiter?.id == myWaiterID {
+                    self.espWaiter = nil
+                }
                 self.espLock.unlock()
                 finish(.failure(IKEv2SessionError.timeout("\(label) (无回包)")))
             }
@@ -680,51 +685,8 @@ final class IKEv2Session {
     }
 
     func exchangeESP(tunnel: UserspaceESPTunnel, ipPacket: Data, nextHeader: UInt8 = 4, label: String, timeout: Double = 6.0) async throws -> Data {
-        guard let conn = self.connection else {
-            throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
-        }
-        let espOut = try tunnel.encapsulate(ipPacket: ipPacket, nextHeader: nextHeader)
-        log("   [ESP TX] \(label) raw=\(ipPacket.count)B esp=\(espOut.count)B SPI=\(hex(tunnel.responderSPI))")
-        let espIn = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-            let lock = NSLock()
-            var done = false
-            @Sendable func finish(_ res: Result<Data, Error>) {
-                lock.lock(); defer { lock.unlock() }
-                guard !done else { return }
-                done = true
-                cont.resume(with: res)
-            }
-            queue.asyncAfter(deadline: .now() + timeout) {
-                finish(.failure(IKEv2SessionError.timeout("\(label) (ESP TX \(espOut.count)B 无回包)")))
-            }
-            @Sendable func readNext() {
-                conn.receiveMessage { data, _, _, recvErr in
-                    if let recvErr { finish(.failure(recvErr)); return }
-                    guard let data else {
-                        finish(.failure(IKEv2SessionError.invalidResponse("收到空 ESP 响应")))
-                        return
-                    }
-                    // Skip IKE keepalive / non-ESP packets (4-byte zero marker or 1-byte 0xFF)
-                    if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
-                        self.log("   [ESP RX skip] len=\(data.count)B")
-                        readNext()
-                        return
-                    }
-                    // Skip per-packet [ESP RX] logging for small RTP media frames (~100-200B, 50 pkt/s)
-                    if data.count > 220 {
-                        self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
-                    }
-                    finish(.success(data))
-                }
-            }
-            conn.send(content: espOut, completion: .contentProcessed { sendErr in
-                if let sendErr { finish(.failure(sendErr)); return }
-                readNext()
-            })
-        }
-        let decapped = try tunnel.decapsulate(espPacket: espIn)
-        log("   [ESP OK] decap=\(decapped.payload.count)B nextHdr=\(decapped.nextHeader)")
-        return decapped.payload
+        try await sendESPPackets(tunnel: tunnel, ipPackets: [ipPacket], nextHeader: nextHeader, label: label)
+        return try await receiveESPPacket(tunnel: tunnel, label: label, timeout: timeout)
     }
 
     private func handleInboundIKEControl(conn: NWConnection, ikePacket: Data) {
@@ -974,11 +936,10 @@ final class IKEv2Session {
     // MARK: - Packet builders
 
     private func buildSAInitRequest(publicKeyXY: Data, dhGroup: UInt16 = 19, cookie: Data? = nil) -> Data {
-        // Proposal #1: Broad CBC + HMAC suites (AES-256/128-CBC + 3DES + PRF-SHA256/384/SHA1 + INTEG + DH 19/20/14/5/2)
+        // Proposal #1: Broad CBC + HMAC suites (AES-256/128-CBC + PRF-SHA256/384/SHA1 + INTEG + DH 19/20/14/5/2)
         let transforms1: [[UInt8]] = [
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // ENCR AES-CBC-256
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x00, 0x80], // ENCR AES-CBC-128
-            [0x03, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x03],                         // ENCR 3DES
             [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05],                         // PRF HMAC-SHA2-256
             [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x06],                         // PRF HMAC-SHA2-384
             [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x02],                         // PRF HMAC-SHA1

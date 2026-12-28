@@ -77,6 +77,12 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func isRecordingActive() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return recordingFlag
+    }
+
     func fileURL(for item: CallRecordingItem) -> URL {
         dirURL.appendingPathComponent(item.fileName)
     }
@@ -116,11 +122,7 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             self.localQueue.removeAll(keepingCapacity: true)
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let stillActive = self.recordingFlag
-                self.stateLock.unlock()
-                guard stillActive else { return }
+                guard let self, self.isRecordingActive() else { return }
                 self.isRecording = true
                 self.recordingDuration = 0
                 self.durationTimer?.invalidate()
@@ -557,6 +559,10 @@ private struct CallRecordingDetailSheet: View {
             audioPlayer?.pause()
             isPlaying = false
             progressTimer?.invalidate()
+            return
+        }
+        if BackgroundKeepAlive.shared.isVoiceCallActive {
+            statusMessage = "当前正在 VoWiFi 通话中，请挂断后再播放录音。"
             return
         }
         do {

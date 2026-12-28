@@ -405,8 +405,13 @@ final class LocalTLSManager: ObservableObject {
 
     // MARK: - Option C: Cloudflare ACME Leaf Key & Issued Full-Chain Storage
 
+    private var pendingACMEKeyTag: String?
+
     func prepareNewACMELeafKeyAndCSR(domain: String) throws -> Data {
-        let privKey = try generatePermanentECKey(tag: Keys.acmeKeyTag)
+        // Generate renewal key under a fresh tag so an aborted ACME run never destroys the currently active TLS key
+        let stagingTag = "\(Keys.acmeKeyTag).\(UUID().uuidString)"
+        let privKey = try generatePermanentECKey(tag: stagingTag)
+        pendingACMEKeyTag = stagingTag
         return try DERBuilder.buildPKCS10CSR(privateKey: privKey, domain: domain)
     }
 
@@ -416,6 +421,19 @@ final class LocalTLSManager: ObservableObject {
             throw LocalTLSError.certBuildFailed("ACME 返回的证书链为空")
         }
         try storeCertificateInKeychain(der: leafDER, label: Keys.acmeCertLabel)
+        let activeTagKey = "simdeck.tls.acme.active_key_tag.v1"
+        let previousTag = UserDefaults.standard.string(forKey: activeTagKey) ?? Keys.acmeKeyTag
+        if let newTag = pendingACMEKeyTag {
+            UserDefaults.standard.set(newTag, forKey: activeTagKey)
+            pendingACMEKeyTag = nil
+            if previousTag != newTag {
+                let delOldKey: [String: Any] = [
+                    kSecClass as String: kSecClassKey,
+                    kSecAttrApplicationTag as String: Data(previousTag.utf8)
+                ]
+                SecItemDelete(delOldKey as CFDictionary)
+            }
+        }
         keychain.set(pem, for: Keys.acmeChainPEM)
         acmeDomain = domain
         acmeFingerprint = DERBuilder.sha256Fingerprint(leafDER)

@@ -349,5 +349,23 @@ final class SimDeckCoreLogicTests: XCTestCase {
         )
         _ = try? t1.encapsulate(ipPacket: Data("x".utf8), nextHeader: 4)
         XCTAssertEqual(t1.currentOutboundSeq(), 4)
+
+        // Verify CountryCardTheme.resolveISO prioritizes explicit countryCode over +1/+7 phone prefixes
+        XCTAssertEqual(CountryCardTheme.resolveISO(countryCode: "CA", phone: "+14165550199", iccid: ""), "CA")
+        XCTAssertEqual(CountryCardTheme.resolveISO(countryCode: "KZ", phone: "+77015550199", iccid: ""), "KZ")
+        XCTAssertEqual(CountryCardTheme.resolveISO(countryCode: "美国", phone: "", iccid: ""), "US")
+
+        // Verify SMSPDU.decodeDeliver trims trailing EF_SMS 0xFF padding on UCS-2 payload
+        let ucs2TPDU = Data([
+            0x04,                   // SMS-DELIVER
+            0x02, 0x91, 0x21,       // OA: +12
+            0x00, 0x08,             // PID=0, DCS=UCS-2 (0x08)
+            0x62, 0x21, 0x82, 0x01, 0x00, 0x00, 0x00, // SCTS
+            0x04,                   // UDL = 4 bytes ("Hi" in UTF-16BE)
+            0x00, 0x48, 0x00, 0x69, // "Hi"
+            0xFF, 0xFF, 0xFF, 0xFF  // EF_SMS trailing padding
+        ])
+        let decodedUCS2 = SMSPDU.decodeDeliver(tpdu: ucs2TPDU)
+        XCTAssertEqual(decodedUCS2?.text, "Hi")
     }
 }

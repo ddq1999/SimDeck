@@ -12,15 +12,21 @@ final class ContactLookupStore: ObservableObject {
     private var exactMap: [String: String] = [:]
     private var tailMap: [String: String] = [:]
 
+    private static func statusAllowsLookup(_ status: CNAuthorizationStatus) -> Bool {
+        if status == .authorized { return true }
+        if #available(iOS 18.0, *), status == .limited { return true }
+        return false
+    }
+
     private init() {
         authorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
-        if authorizationStatus == .authorized {
+        if Self.statusAllowsLookup(authorizationStatus) {
             Task { await loadContacts() }
         }
     }
 
     var isAuthorized: Bool {
-        authorizationStatus == .authorized
+        Self.statusAllowsLookup(authorizationStatus)
     }
 
     func requestAccessAndLoad() async {
@@ -55,7 +61,7 @@ final class ContactLookupStore: ObservableObject {
     func loadContacts() async {
         let status = CNContactStore.authorizationStatus(for: .contacts)
         authorizationStatus = status
-        guard status == .authorized else { return }
+        guard Self.statusAllowsLookup(status) else { return }
 
         let maps = await Task.detached(priority: .utility) { () -> ([String: String], [String: String]) in
             var exact: [String: String] = [:]

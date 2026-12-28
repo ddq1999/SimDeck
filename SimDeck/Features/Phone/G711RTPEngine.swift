@@ -153,34 +153,38 @@ final class G711RTPEngine: @unchecked Sendable {
         let volume: UInt8 = 10 // -10 dBm0
 
         lock.lock()
-        guard isRunning, let cb = onOutboundRTP else {
+        guard isRunning else {
             lock.unlock()
             return
         }
         let eventTS = timestamp
-        var packets: [Data] = []
+        lock.unlock()
+
         // 6 ongoing packets (120ms) + 3 redundant end-of-event packets (RFC 4733 §2.5.1.1)
+        var frames: [(payload: Data, marker: Bool, delayAfter: Bool)] = []
         for i in 1...6 {
             let dur = step &* UInt16(i)
             let payload = Data([event, volume & 0x3F, UInt8(dur >> 8), UInt8(dur & 0xFF)])
-            packets.append(buildRTPPacketRaw(payload: payload, pt: payloadType, marker: i == 1, ts: eventTS))
+            frames.append((payload: payload, marker: i == 1, delayAfter: true))
         }
         let finalDur = step &* 7
-        for _ in 0..<3 {
+        for i in 0..<3 {
             let payload = Data([event, 0x80 | (volume & 0x3F), UInt8(finalDur >> 8), UInt8(finalDur & 0xFF)])
-            packets.append(buildRTPPacketRaw(payload: payload, pt: payloadType, marker: false, ts: eventTS))
+            frames.append((payload: payload, marker: false, delayAfter: i == 0))
         }
-        lock.unlock()
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            for (idx, pkt) in packets.enumerated() {
+            for frame in frames {
                 guard let self else { return }
                 self.lock.lock()
-                let stillRunning = self.isRunning
+                guard self.isRunning, let cb = self.onOutboundRTP else {
+                    self.lock.unlock()
+                    return
+                }
+                let pkt = self.buildRTPPacketRaw(payload: frame.payload, pt: payloadType, marker: frame.marker, ts: eventTS)
                 self.lock.unlock()
-                guard stillRunning else { return }
                 cb(pkt)
-                if idx < 6 {
+                if frame.delayAfter {
                     Thread.sleep(forTimeInterval: 0.02)
                 }
             }

@@ -15,10 +15,16 @@ final class BonjourServiceBrowser: ObservableObject {
     @Published private(set) var lastError: String?
 
     private var browsers: [NWBrowser] = []
+    private var resultsByType: [String: [DiscoveredGateway]] = [:]
+    private var scanGeneration: UInt64 = 0
     private let queue = DispatchQueue(label: "com.example.simdeck.bonjour")
 
     func start(types: [String] = ["_simdeck._tcp", "_http._tcp"]) {
         stop()
+        scanGeneration &+= 1
+        let gen = scanGeneration
+        resultsByType.removeAll()
+        services = []
         isSearching = true
         lastError = nil
 
@@ -30,9 +36,10 @@ final class BonjourServiceBrowser: ObservableObject {
 
             browser.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.scanGeneration == gen else { return }
                     if case .failed(let error) = state {
                         self.lastError = error.localizedDescription
+                        self.isSearching = false
                     }
                 }
             }
@@ -46,9 +53,11 @@ final class BonjourServiceBrowser: ObservableObject {
                     return DiscoveredGateway(id: id, name: name, type: svcType, domain: domain)
                 }
                 Task { @MainActor in
-                    guard let self else { return }
-                    let other = self.services.filter { $0.type != type }
-                    self.services = (other + mapped).sorted { $0.name < $1.name }
+                    guard let self, self.scanGeneration == gen else { return }
+                    self.resultsByType[type] = mapped
+                    var seen = Set<String>()
+                    let merged = self.resultsByType.values.flatMap { $0 }.filter { seen.insert($0.id).inserted }
+                    self.services = merged.sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
                 }
             }
 
@@ -58,10 +67,14 @@ final class BonjourServiceBrowser: ObservableObject {
     }
 
     func stop() {
+        scanGeneration &+= 1
         for browser in browsers {
+            browser.stateUpdateHandler = nil
+            browser.browseResultsChangedHandler = nil
             browser.cancel()
         }
         browsers.removeAll()
+        resultsByType.removeAll()
         isSearching = false
     }
 }

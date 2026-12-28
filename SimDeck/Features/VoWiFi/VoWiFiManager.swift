@@ -106,6 +106,12 @@ final class VoWiFiManager: ObservableObject {
         if enabled {
             cancelAutoReconnect()
             handshakeTask?.cancel()
+            keepaliveTask?.cancel()
+            keepaliveTask = nil
+            reRegisterTask?.cancel()
+            reRegisterTask = nil
+            activeIMSClient?.stopIncomingListener()
+            activeIMSClient = nil
             activeSession?.setConnectionClosedHandler(nil)
             activeSession?.close()
             activeSession = nil
@@ -695,7 +701,10 @@ final class VoWiFiManager: ObservableObject {
     private func handleCallStateUpdate(_ newState: VoWiFiCallState) {
         callEndedResetTask?.cancel()
         switch newState {
+        case .calling, .ringing:
+            BackgroundKeepAlive.shared.setVoiceCallActive(true)
         case .incoming(let number):
+            BackgroundKeepAlive.shared.setVoiceCallActive(true)
             pendingCallNumber = number
             pendingCallDirection = .incoming
             pendingCallStartDate = nil
@@ -703,10 +712,21 @@ final class VoWiFiManager: ObservableObject {
             isCallSpeaker = false
             startIncomingRingAndNotification(caller: number)
         case .connected(_, let start):
+            BackgroundKeepAlive.shared.setVoiceCallActive(true)
             stopIncomingRing()
             pendingCallStartDate = start
         case .ended:
             stopIncomingRing()
+            if CallRecorder.shared.isRecording {
+                CallRecorder.shared.stopRecording(
+                    finalTranscript: CallTranslator.shared.liveTranscript,
+                    finalTranslation: CallTranslator.shared.liveTranslation
+                )
+            }
+            if CallTranslator.shared.isLiveActive {
+                CallTranslator.shared.stopLive()
+            }
+            BackgroundKeepAlive.shared.setVoiceCallActive(false)
             if !pendingCallNumber.isEmpty {
                 let dur = pendingCallStartDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
                 let dir: VoWiFiCallRecord.Direction = (pendingCallDirection == .incoming && dur == 0) ? .missed : pendingCallDirection
@@ -725,8 +745,8 @@ final class VoWiFiManager: ObservableObject {
                 BackgroundKeepAlive.shared.start()
             }
             scheduleCallIdleReset()
-        default:
-            break
+        case .idle:
+            BackgroundKeepAlive.shared.setVoiceCallActive(false)
         }
         callState = newState
     }
@@ -833,6 +853,16 @@ final class VoWiFiManager: ObservableObject {
         let droppedPLMN = currentPLMN
 
         stopIncomingRing()
+        if CallRecorder.shared.isRecording {
+            CallRecorder.shared.stopRecording(
+                finalTranscript: CallTranslator.shared.liveTranscript,
+                finalTranslation: CallTranslator.shared.liveTranslation
+            )
+        }
+        if CallTranslator.shared.isLiveActive {
+            CallTranslator.shared.stopLive()
+        }
+        BackgroundKeepAlive.shared.setVoiceCallActive(false)
         callEndedResetTask?.cancel()
         callState = .idle
         pendingCallNumber = ""
@@ -942,6 +972,16 @@ final class VoWiFiManager: ObservableObject {
         lastIdentity = nil
         lastUSIMAuth = nil
         stopIncomingRing()
+        if CallRecorder.shared.isRecording {
+            CallRecorder.shared.stopRecording(
+                finalTranscript: CallTranslator.shared.liveTranscript,
+                finalTranslation: CallTranslator.shared.liveTranslation
+            )
+        }
+        if CallTranslator.shared.isLiveActive {
+            CallTranslator.shared.stopLive()
+        }
+        BackgroundKeepAlive.shared.setVoiceCallActive(false)
         callEndedResetTask?.cancel()
         callState = .idle
         pendingCallNumber = ""

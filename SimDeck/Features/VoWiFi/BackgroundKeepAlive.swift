@@ -9,9 +9,29 @@ final class BackgroundKeepAlive: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var isRunning = false
+    private var voiceCallActive = false
     private let lock = NSLock()
     private var interruptionObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
+
+    var isVoiceCallActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return voiceCallActive
+    }
+
+    /// Suppresses silent playback keepalive while a VoWiFi voice call owns `.playAndRecord` audio.
+    func setVoiceCallActive(_ active: Bool) {
+        lock.lock()
+        voiceCallActive = active
+        if active && isRunning {
+            player?.stop()
+            engine?.stop()
+            player = nil
+            engine = nil
+            isRunning = false
+        }
+        lock.unlock()
+    }
 
     private init() {
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -40,7 +60,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
 
     func start() {
         lock.lock(); defer { lock.unlock() }
-        guard !isRunning else { return }
+        guard !isRunning, !voiceCallActive else { return }
         startLocked()
     }
 
@@ -86,7 +106,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
 
     private func resumeIfNeeded() {
         lock.lock(); defer { lock.unlock() }
-        guard isRunning else { return }
+        guard isRunning, !voiceCallActive else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
@@ -107,7 +127,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
 
     private func rebuildIfNeeded() {
         lock.lock(); defer { lock.unlock() }
-        guard isRunning else { return }
+        guard isRunning, !voiceCallActive else { return }
         player?.stop()
         engine?.stop()
         player = nil

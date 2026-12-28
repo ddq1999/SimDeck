@@ -128,7 +128,10 @@ final class USBSmartCardReaderManager: ObservableObject {
         lastError = nil
         didAutoReadSlot = nil
         startMonitoring()
-        if let slot = slots.first {
+        let targetSlot = connectedSlotName.flatMap { name in
+            slots.first(where: { $0.name == name })
+        } ?? slots.first
+        if let slot = targetSlot {
             Task { await readCard(slotName: slot.name) }
         }
     }
@@ -149,14 +152,24 @@ final class USBSmartCardReaderManager: ObservableObject {
         if slots.isEmpty {
             connectedSlotName = nil
             euiccInfo = EUICCInfo()
+            usimIdentity = nil
             profiles = []
             atrHex = nil
             fallbackICCID = nil
             didAutoReadSlot = nil
             statusMessage = "未检测到 USB 读卡器，请确认已通过拓展坞/转接头连接。"
         } else {
+            if let current = connectedSlotName, !names.contains(current) {
+                connectedSlotName = nil
+                euiccInfo = EUICCInfo()
+                usimIdentity = nil
+                profiles = []
+                atrHex = nil
+                fallbackICCID = nil
+                didAutoReadSlot = nil
+            }
             statusMessage = "检测到 \(slots.count) 个 USB 读卡器卡槽"
-            if connectedSlotName == nil, !isBusy, let first = slots.first, didAutoReadSlot != first.name {
+            if connectedSlotName == nil, !isBusy, !isDownloading, let first = slots.first, didAutoReadSlot != first.name {
                 didAutoReadSlot = first.name
                 Task { await readCard(slotName: first.name) }
             }
@@ -181,12 +194,12 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func switchToSlot(_ slotName: String) async {
-        guard !isBusy, slotName != connectedSlotName else { return }
+        guard !isBusy, !isDownloading, slotName != connectedSlotName else { return }
         await readCard(slotName: slotName)
     }
 
     func readCard(slotName: String) async {
-        guard !isBusy else { return }
+        guard !isBusy, !isDownloading else { return }
         isBusy = true
         lastError = nil
         statusMessage = "正在读取 eUICC 信息与 Profile 列表…"
@@ -293,7 +306,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func setProfileEnabled(_ profile: EUICCProfile, enabled: Bool) async {
-        guard let slotName = connectedSlotName, !isBusy else { return }
+        guard let slotName = connectedSlotName, !isBusy, !isDownloading else { return }
         isBusy = true
         lastError = nil
         statusMessage = enabled ? "正在启用 \(profile.displayTitle)…" : "正在禁用 \(profile.displayTitle)…"
@@ -400,7 +413,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func deleteProfile(_ profile: EUICCProfile) async {
-        guard let slotName = connectedSlotName, !isBusy else { return }
+        guard let slotName = connectedSlotName, !isBusy, !isDownloading else { return }
         if profile.isEnabled {
             lastError = "无法删除正在启用的 eSIM（\(profile.displayTitle)），请先关闭该号码及 Wi-Fi 通话后再删除"
             return
@@ -449,7 +462,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func setNickname(_ nickname: String, for profile: EUICCProfile) async {
-        guard let slotName = connectedSlotName, !isBusy else { return }
+        guard let slotName = connectedSlotName, !isBusy, !isDownloading else { return }
         isBusy = true
         lastError = nil
         statusMessage = "正在修改昵称…"
@@ -502,6 +515,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         }
         guard !isBusy, !isDownloading else { return }
 
+        isBusy = true
         isDownloading = true
         downloadError = nil
         downloadSuccess = false
@@ -730,6 +744,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             sessionActive = false
             self.downloadSuccess = true
             self.isDownloading = false
+            self.isBusy = false
             await readCard(slotName: slotName)
             await refreshNotifications()
             let pending = pendingNotificationCount
@@ -741,22 +756,31 @@ final class USBSmartCardReaderManager: ObservableObject {
             // Best-effort SGP.22 ES10b CancelSession (BF41) + ES9+ cancelSession so strict SM-DP+ unlocks the QR code
             if sessionActive, let card = activeCard, let txId = activeTxId, let txBytes = activeTxBytes, !txBytes.isEmpty, !bppInstalled {
                 appendLog("↺ 正在向 SM-DP+ 释放未完成的下载会话 (CancelSession)…")
+                // SGP.22 §5.7.17: CancelSessionRequest ::= [65] { transactionId [0] OCTET STRING, reason [1] CancelSessionReason }
                 let cancelReq = BERTLV.encode(
                     tag: 0xBF41,
                     children: [
                         BERTLV.encode(tag: 0x80, value: txBytes),
-                        BERTLV.encode(tag: 0x02, value: Data([cancelReason]))
+                        BERTLV.encode(tag: 0x81, value: Data([cancelReason]))
                     ]
                 )
                 var cancelLogs: [String] = []
                 if let cancelResp = try? await Self.sendES10(card: card, payload: cancelReq, label: "CancelSession", logs: &cancelLogs),
-                   !cancelResp.isEmpty {
-                    await es9Client.cancelSession(smdpHost: lpa.smdpAddress, transactionId: txId, cancelSessionResponse: cancelResp)
-                    appendLog("   ✅ 已通知 SM-DP+ 取消会话，避免二维码锁死")
+                   let bf41 = BERTLV.parse(cancelResp).first(where: { $0.tag == 0xBF41 }),
+                   bf41.first(tag: 0xA0) != nil {
+                    let ok = await es9Client.cancelSession(smdpHost: lpa.smdpAddress, transactionId: txId, cancelSessionResponse: cancelResp)
+                    if ok {
+                        appendLog("   ✅ 已通知 SM-DP+ 取消会话，避免二维码锁死")
+                    } else {
+                        appendLog("   ⚠️ SM-DP+ cancelSession 通知未确认成功")
+                    }
+                } else {
+                    appendLog("   ⚠️ 卡片未返回有效的 CancelSessionResponseOk (BF41->A0)")
                 }
             }
             self.downloadError = error.localizedDescription
             self.isDownloading = false
+            self.isBusy = false
         }
     }
 
@@ -953,16 +977,23 @@ final class USBSmartCardReaderManager: ObservableObject {
 
             if tag == 0xDB {
                 var idx = 1
-                guard idx < resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断") }
+                guard idx < resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (RES len)") }
                 let resLen = Int(resp.data[idx]); idx += 1
+                guard idx + resLen <= resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (RES)") }
                 let res = resp.data.subdata(in: idx..<(idx + resLen)); idx += resLen
+                guard idx < resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (CK len)") }
                 let ckLen = Int(resp.data[idx]); idx += 1
+                guard idx + ckLen <= resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (CK)") }
                 let ck = resp.data.subdata(in: idx..<(idx + ckLen)); idx += ckLen
+                guard idx < resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (IK len)") }
                 let ikLen = Int(resp.data[idx]); idx += 1
+                guard idx + ikLen <= resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (IK)") }
                 let ik = resp.data.subdata(in: idx..<(idx + ikLen))
                 return .success(res: res, ck: ck, ik: ik)
             } else if tag == 0xDC {
+                guard resp.data.count >= 2 else { throw EUICCError.es10Error("USIM AUTH 响应截断 (AUTS len)") }
                 let autsLen = Int(resp.data[1])
+                guard 2 + autsLen <= resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断 (AUTS)") }
                 let auts = resp.data.subdata(in: 2..<(2 + autsLen))
                 return .syncFailure(auts: auts)
             } else {
@@ -1656,8 +1687,10 @@ final class USBSmartCardReaderManager: ObservableObject {
                 if r.sw == 0x6A83 { break } // Record not found -> end of EF_SMS
                 guard r.sw == 0x9000, r.data.count >= 4 else { continue }
                 let status = r.data[0]
-                // Bit 0 == 0 means free/deleted record (0x00)
-                guard (status & 0x01) == 0x01 else { continue }
+                // 3GPP TS 31.102 §4.2.25 EF_SMS status byte:
+                // 0x01 = MT read, 0x03 = MT unread; 0x05/0x07 = MO (SMS-SUBMIT), 0x00 = free/deleted
+                let statusLow = status & 0x07
+                guard statusLow == 0x01 || statusLow == 0x03 else { continue }
                 let smscLen = Int(r.data[1])
                 let tpduStart = 2 + smscLen
                 guard tpduStart < r.data.count else { continue }

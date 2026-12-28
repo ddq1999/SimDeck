@@ -303,11 +303,19 @@ enum CountryCardTheme {
     }
 
     static func resolveISO(countryCode: String, phone: String, iccid: String) -> String? {
+        let rawCC = countryCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawCC.isEmpty {
+            let upper = rawCC.uppercased()
+            if upper == "UK" { return "GB" }
+            if upper.count == 2, upper.allSatisfy({ $0.isASCII && $0.isLetter }) {
+                return upper
+            }
+            if let lookedUp = CountryLookup.iso(forCountryInput: rawCC) {
+                return lookedUp
+            }
+        }
         if let iso = CountryLookup.iso(forPhoneNumber: phone) { return iso }
         if let iso = CountryLookup.iso(forICCID: iccid) { return iso }
-        let cc = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if cc == "UK" { return "GB" }
-        if cc.count == 2 { return cc }
         return nil
     }
 

@@ -31,26 +31,54 @@ final class ReminderScheduler {
         }
         guard granted else { return }
 
-        guard let rawFireDay = Calendar.current.date(
+        let now = Date()
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: now)
+        let expiryStart = cal.startOfDay(for: expiry)
+        // Skip only cards that have already expired before today
+        guard expiryStart >= todayStart else { return }
+
+        guard let rawFireDay = cal.date(
             byAdding: .day,
             value: -max(0, card.reminderLeadDays),
-            to: expiry
+            to: expiryStart
         ) else {
             return
         }
 
-        var components = Calendar.current.dateComponents([.year, .month, .day], from: rawFireDay)
+        var components = cal.dateComponents([.year, .month, .day], from: rawFireDay)
         components.hour = 9
         components.minute = 0
         components.second = 0
 
-        guard let scheduledDate = Calendar.current.date(from: components), scheduledDate > Date() else {
-            return
+        var scheduledDate = cal.date(from: components) ?? now
+        if scheduledDate <= now {
+            // Card expires within leadDays (or past 09:00 on reminder day): fall back to next 09:00 or +60s on expiry day
+            var todayNine = cal.dateComponents([.year, .month, .day], from: now)
+            todayNine.hour = 9
+            todayNine.minute = 0
+            todayNine.second = 0
+            if let todayNineDate = cal.date(from: todayNine), todayNineDate > now {
+                scheduledDate = todayNineDate
+                components = todayNine
+            } else if let tomorrowNine = cal.date(byAdding: .day, value: 1, to: cal.date(from: todayNine) ?? now),
+                      cal.startOfDay(for: tomorrowNine) <= expiryStart {
+                scheduledDate = tomorrowNine
+                components = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: tomorrowNine)
+            } else {
+                scheduledDate = now.addingTimeInterval(60)
+                components = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: scheduledDate)
+            }
         }
+
+        let fireDayStart = cal.startOfDay(for: scheduledDate)
+        let actualDaysLeft = max(0, cal.dateComponents([.day], from: fireDayStart, to: expiryStart).day ?? 0)
+        let cardLabel = card.carrier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? card.nickname : card.carrier
+        let timingPhrase = actualDaysLeft == 0 ? "今日到期" : "将于 \(actualDaysLeft) 天后到期"
 
         let content = UNMutableNotificationContent()
         content.title = "SIM 保号提醒：\(card.nickname)"
-        content.body = "\(card.carrier) 将于 \(card.reminderLeadDays) 天后到期，请及时检查余额或保号。"
+        content.body = "\(cardLabel) \(timingPhrase)，请及时检查余额或保号。"
         content.sound = .default
 
         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)

@@ -87,6 +87,13 @@ private struct GmIPsecParams {
         guard espPacket.count >= 8 + 2 + icvLen else {
             throw IKEv2CryptoError.invalidPadding
         }
+        let authPart = espPacket.prefix(espPacket.count - icvLen)
+        let receivedICV = espPacket.suffix(icvLen)
+        let macKey = algSHA1 ? (ikKey + Data(repeating: 0, count: max(0, 20 - ikKey.count))) : ikKey
+        let expectedICV = IKEv2Keys.computeICV(alg: algSHA1 ? 2 : 12, key: macKey, data: authPart)
+        guard UserspaceESPTunnel.constantTimeEqual(receivedICV, expectedICV) else {
+            throw IKEv2CryptoError.icvMismatch
+        }
         let body = espPacket.subdata(in: 8..<(espPacket.count - icvLen))
         if ealgNull {
             guard body.count >= 2 else { throw IKEv2CryptoError.invalidPadding }
@@ -214,7 +221,7 @@ final class IMSClient: @unchecked Sendable {
         }
 
         static func savePreferred(_ profile: SDPProbeProfile, forPLMN plmn: String) {
-            guard !plmn.isEmpty else { return }
+            guard !plmn.isEmpty, profile != .savpProbe else { return }
             UserDefaults.standard.set(profile.rawValue, forKey: "simdeck.sdp_profile.\(plmn)")
         }
     }
@@ -330,12 +337,16 @@ final class IMSClient: @unchecked Sendable {
         log("← SIP 响应 #1: \(parsed1.statusCode) \(parsed1.reason)")
 
         if parsed1.statusCode == 200 {
+            let assoc = parsed1.headers["p-associated-uri"]
+            let sroute = parsed1.headers["service-route"]
+            let exp = Self.parseRegistrationExpires(headers: parsed1.headers)
+            saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: nil, gm: nil)
             return IMSRegistrationResult(
                 statusCode: 200,
                 reason: parsed1.reason,
-                associatedURI: parsed1.headers["p-associated-uri"],
+                associatedURI: assoc,
                 pcscfIP: pcscfIP,
-                expiresSeconds: Self.parseRegistrationExpires(headers: parsed1.headers)
+                expiresSeconds: exp
             )
         }
 
@@ -610,8 +621,10 @@ final class IMSClient: @unchecked Sendable {
         contactPort: UInt16,
         authHeader: String,
         securityClient: String?,
-        securityVerify: String?
+        securityVerify: String?,
+        cseqValue: Int? = nil
     ) -> String {
+        let resolvedCSeq = cseqValue ?? currentCSeq()
         let hostToken = useIPv6 ? "[\(localIP)]" : localIP
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let contactSuffix: String
@@ -627,7 +640,7 @@ final class IMSClient: @unchecked Sendable {
             "From: <\(impu)>;tag=\(fromTag)",
             "To: <\(impu)>",
             "Call-ID: \(callID)",
-            "CSeq: \(cseq) REGISTER",
+            "CSeq: \(resolvedCSeq) REGISTER",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(contactPort)>\(contactSuffix)",
             "Expires: 3600",
             "Supported: \(securityVerify != nil ? "path, gruu, sec-agree" : "sec-agree")",
@@ -821,7 +834,8 @@ final class IMSClient: @unchecked Sendable {
             contactPort: viaPort,
             authHeader: reAuth,
             securityClient: activeSecurityVerify != nil ? securityClientHeader() : nil,
-            securityVerify: activeSecurityVerify
+            securityVerify: activeSecurityVerify,
+            cseqValue: seq
         )
         do {
             try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER")
@@ -846,13 +860,16 @@ final class IMSClient: @unchecked Sendable {
         }
 
         let params = parseDigestParams(wwwAuth)
+        var rawNonce = (params["nonce"] ?? "").replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
+        while rawNonce.count % 4 != 0 { rawNonce.append("=") }
         guard let realm = params["realm"], !realm.isEmpty,
-              let nonceB64 = params["nonce"],
-              let nonceBytes = Data(base64Encoded: nonceB64),
+              !rawNonce.isEmpty,
+              let nonceBytes = Data(base64Encoded: rawNonce, options: .ignoreUnknownCharacters),
               nonceBytes.count >= 32 else {
             log("⚠️ re-REGISTER 401 缺少有效 nonce/realm")
             return
         }
+        let nonceB64 = params["nonce"] ?? rawNonce
         let qop = params["qop"]
         let opaque = params["opaque"]
         let rand = nonceBytes.subdata(in: 0..<16)
@@ -878,7 +895,8 @@ final class IMSClient: @unchecked Sendable {
                     contactPort: viaPort,
                     authHeader: resyncAuth,
                     securityClient: activeSecurityVerify != nil ? securityClientHeader() : nil,
-                    securityVerify: activeSecurityVerify
+                    securityVerify: activeSecurityVerify,
+                    cseqValue: seq
                 )
                 try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER (AUTS)")
                 log("↻ re-REGISTER SQN 不同步，已发送 AUTS 同步 (CSeq=\(seq))")
@@ -926,7 +944,8 @@ final class IMSClient: @unchecked Sendable {
                     contactPort: viaPort,
                     authHeader: "Digest " + authParts.joined(separator: ", "),
                     securityClient: activeSecurityVerify != nil ? securityClientHeader() : nil,
-                    securityVerify: activeSecurityVerify
+                    securityVerify: activeSecurityVerify,
+                    cseqValue: seq
                 )
                 try await sendSIPDatagram(Data(req.utf8), label: "SIP re-REGISTER [401 auth]")
                 log("✅ 已响应 re-REGISTER 401 质询并重发鉴权注册 (CSeq=\(seq))")
@@ -2059,7 +2078,13 @@ final class IMSClient: @unchecked Sendable {
             activeCallRemoteTarget = String(contact[contact.index(after: l)..<r])
         }
         if let rr = headers["record-route"], !rr.isEmpty {
-            activeCallRecordRoute = rr
+            // RFC 3261 §12.1.2: UAC builds Route set by reversing Record-Route entries from response
+            let reversed = rr.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .reversed()
+                .joined(separator: ", ")
+            activeCallRecordRoute = reversed.isEmpty ? rr : reversed
         }
 
         if let sdpText = String(data: bodyData, encoding: .utf8), !sdpText.isEmpty, let parsedSDP = parseSDP(sdpText) {
@@ -2193,6 +2218,8 @@ final class IMSClient: @unchecked Sendable {
         activeCallRemoteIP = parsedSDP?.ip ?? ""
         activeCallRemoteRTPPort = parsedSDP?.port ?? 0
         activeCallCodec = parsedSDP?.codec ?? .defaultPCMU
+        activeCallDTMFPT = parsedSDP?.dtmfPT ?? 101
+        activeCallDTMFRate = parsedSDP?.dtmfRate ?? 8000
         activeCallLocalRTPPort = localRTP
         activeCallNumber = caller
         activeCallConnected = false

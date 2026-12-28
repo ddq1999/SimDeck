@@ -162,8 +162,8 @@ enum SMSPDU {
         let text: String
         let coding = (dcs >> 2) & 0x03
         if coding == 2 {
-            // UCS-2 (UTF-16BE)
-            var payload = udBytes
+            // UCS-2 (UTF-16BE): respect TP-UDL byte length to strip trailing 0xFF EF_SMS padding
+            var payload = Array(udBytes.prefix(min(udBytes.count, udl)))
             if hasUDH, !payload.isEmpty {
                 let udhl = Int(payload[0])
                 let skip = min(payload.count, 1 + udhl)
@@ -178,8 +178,8 @@ enum SMSPDU {
             }
             text = String(utf16CodeUnits: units, count: units.count)
         } else if coding == 1 {
-            // 8-bit data
-            var payload = udBytes
+            // 8-bit data: respect TP-UDL byte length
+            var payload = Array(udBytes.prefix(min(udBytes.count, udl)))
             if hasUDH, !payload.isEmpty {
                 let udhl = Int(payload[0])
                 let skip = min(payload.count, 1 + udhl)
