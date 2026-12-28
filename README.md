@@ -39,10 +39,46 @@
 - **Telegram 可视化操控面板**：启用远控后自动注册 Bot 左下角 `☰` 菜单与底部快捷键盘，支持 `/menu`、`/status`、`/list`（一键切卡）、`/vowifi on|off`、`/sms`（交互向导及转发短信一键「↩️ 回复」）、`/recent`、`/log`、`/patrol`（远程多卡巡检），以及 VoWiFi 断线通知、USB 读卡器拔插告警和每日定时心跳简报。
 - **短信自动化规则引擎**：在转发设置页点 **「短信自动化规则引擎」**，可按发件人、正文关键词/正则、所属卡线路配置规则，实现**屏蔽广告短信、定向分流给指定 Bot、自适应推送飞书/钉钉/企业微信 Webhook、自动标已读或带 60 秒防死循环冷却的自动回复**，内置规则测试沙盒。
 
-### 5. 网关（Bonjour 发现 + 本机局域网安全 Web/API 软网关）
+### 5. 网关（Bonjour 发现 + 本机局域网安全 HTTPS Web/API 软网关）
 - **局域网发现与测速**：搜索局域网 `_simdeck._tcp` / `_http._tcp` 网关并管理端点。
-- **本机局域网 Web / API 服务（安全模式）**：位于「网关」页顶部，**默认彻底关闭（零开放端口）**。开启后可在同一私网或 Tailscale 隧道内用电脑浏览器打开 `http://<iPad局域网IP>:8765` 访问 Web 控制台或调用 REST API（`GET /api/status`、`/api/profiles`、`/api/sms`、`POST /api/sms/send`、`/api/profiles/switch`、`/api/vowifi/start|stop`）。
+- **本机局域网 Web / API 服务（安全模式）**：位于「网关」页顶部，**默认彻底关闭（零开放端口）**。开启后可在同一私网或 Tailscale 隧道内用电脑浏览器访问 Web 控制台或调用 REST API（`GET /api/status`、`/api/profiles`、`/api/sms`、`POST /api/sms/send`、`/api/profiles/switch`、`/api/vowifi/start|stop`）。
   - 内置 5 道安全防线：默认关闭 + 自动定时关闭倒计时、256-bit 随机 Bearer Token（Keychain 存放 + 一键轮换 + 常量时间校验）、同 IP 连续错 5 次锁定 10 分钟、默认仅只读（写操作需单独授权）、仅放行私网/Tailscale IP。
+
+#### 局域网 Web 启用 HTTPS（TLS 1.2 / 1.3）详细配置教程
+
+在「网关」页 → **「HTTPS / TLS 证书设置」** 中，提供 **3 种 HTTPS 模式**，可根据自己需求任选其一：
+
+##### 方式一 A：内置自签 HTTPS（零配置、开箱加密）
+1. 在「HTTPS / TLS 证书设置」中点击 **「一键生成自签证书」**，SimDeck 会在本机生成 ECDSA P-256 密钥与包含当前局域网 IP 的 X.509 证书并自动启用。
+2. 回到「网关」页打开服务开关，在电脑浏览器打开显示的 `https://<iPad局域网IP>:8765`。
+3. 首次访问浏览器会提示自签证书警告：可核对浏览器证书的 **SHA-256 指纹** 是否与 SimDeck 显示一致后点 **「高级 → 继续访问」**；若想以后彻底消除警告，点 **「导出 .cer」** 传到电脑双击加入系统受信任根证书即可。
+
+##### 方式一 B：导入自定义 `.p12 / .pfx` 证书
+1. 若你已在电脑 / NAS / 路由器用 `acme.sh` 或 Certbot 签好证书，将其打包为 PKCS#12：
+   ```bash
+   openssl pkcs12 -export -out simdeck.p12 -inkey privkey.pem -in fullchain.pem
+   ```
+2. 在「HTTPS / TLS 证书设置」中点击 **「导入 .p12 / .pfx 证书」**，选中文件并输入打包时设置的密码即可自动验证并启用。
+
+##### 方式二：Cloudflare 域名全自动申请 Let's Encrypt 绿锁证书（最推荐，零警告、不开公网端口）
+适合拥有托管在 **Cloudflare** 的个人域名用户，全程纯局域网直连、无需公网 IP 或路由器端口映射：
+
+1. **固定 iPad 局域网 IPv4 地址**（任选其一）：
+   - **方法 A（推荐）**：在路由器后台将 iPad 的 MAC 地址绑定为固定局域网 IP（如 `192.168.1.188`）；同时在 iPad `设置 → 无线局域网 → 点自家 Wi-Fi 的 (i)` 中，将 **「私有无线局域网地址」** 改为 **「固定」或「关闭」**。
+   - **方法 B（省事）**：在同一个 Wi-Fi 的 `(i)` 页面点 **「配置 IP → 手动」**，照抄当前子网掩码和路由器，将 IP 改为一个固定尾号（如 `192.168.1.188`）。
+2. **创建最小权限 Cloudflare API Token**：
+   - 登录 Cloudflare 控制台 → 右上角头像 → **My Profile → API Tokens → Create Token** → 选择 **「Edit zone DNS」** 模板。
+   - 权限保持 `Zone → DNS → Edit`（以及自动附带的 `Zone → Zone → Read`），**Zone Resources** 仅勾选你准备使用的单个域名，生成后复制 Token。
+3. **在 SimDeck 内一键同步 A 记录并申请证书**：
+   - 打开「网关」→ **「HTTPS / TLS 证书设置」** → 下滑到 **「方式二：Cloudflare DNS-01 自动申请绿锁证书」**。
+   - 填入你的二级域名（例如 `sim.你的域名.com`）和刚才创建的 Cloudflare API Token。
+   - 点击 **「顺便同步 A 记录 → 本机 IP（仅 DNS 灰云）」**（自动在 Cloudflare 写入 `sim.你的域名.com → 192.168.1.188` 且关闭橙云代理）。
+   - 首次联调可先勾选 **「使用 Let's Encrypt 测试环境 (Staging)」** 跑通全流程；验证无误后**关闭 Staging 开关**，再点 **「一键申请 Cloudflare 绿锁证书」**（约需 25–40 秒，自动写临时 `_acme-challenge` TXT、完成校验并自动清理 TXT，最后将正式完整证书链安装到本机 Keychain）。
+4. **访问绿锁 Web 控制台**：
+   - 回到「网关」页开启局域网服务，复制显示的 `https://sim.你的域名.com:8765` 与 Bearer Token，在电脑浏览器打开即可获得 **原生浏览器绿锁 + TLS 1.3 全程加密 + 纯内网直连**！
+   - Let's Encrypt 证书有效期 90 天，到期前回到同一页面点一次「续期 / 重新签发」即可刷新。
+
+> ⚠️ **注意**：请勿使用 Cloudflare 后台的「Origin CA 源站证书」（该证书仅在开启橙色代理经过 Cloudflare CDN 时有效，纯局域网直连时浏览器不会信任）。
 
 ### 6. 隐私与安全设计
 - **Face ID / Touch ID 应用锁 & 后台切屏模糊**，以及「一键截图打码模式」（隐藏手机号、ICCID、绑定账号与短信正文）。

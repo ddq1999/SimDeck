@@ -1,4 +1,6 @@
 import XCTest
+import CryptoKit
+import Security
 @testable import SimDeck
 
 @MainActor
@@ -202,5 +204,33 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertGreaterThan(pcap.count, 24)
         XCTAssertEqual(pcap.prefix(4), Data([0xD4, 0xC3, 0xB2, 0xA1]))
         tracer.clear()
+    }
+
+    func testDERBuilderAndACMECryptoHelpers() throws {
+        // Test RFC 7638 JWK thumbprint & DNS-01 TXT value determinism
+        let key = P256.Signing.PrivateKey()
+        let tp = CloudflareACMEClient.jwkThumbprint(for: key)
+        XCTAssertEqual(tp.count, 43) // base64url of 32-byte SHA256
+        let txt = CloudflareACMEClient.dns01TXTValue(token: "abc123token", jwkThumbprint: tp)
+        XCTAssertEqual(txt.count, 43)
+
+        // Test ephemeral EC key -> X.509 self-signed cert & PKCS#10 CSR build cleanly
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256
+        ]
+        var err: Unmanaged<CFError>?
+        let priv = try XCTUnwrap(SecKeyCreateRandomKey(attrs as CFDictionary, &err))
+        let certDER = try DERBuilder.buildSelfSignedCertificate(
+            privateKey: priv,
+            commonName: "SimDeck Test",
+            dnsNames: ["localhost"],
+            ipAddresses: ["192.168.1.88"]
+        )
+        XCTAssertNotNil(SecCertificateCreateWithData(nil, certDER as CFData))
+
+        let csrDER = try DERBuilder.buildPKCS10CSR(privateKey: priv, domain: "sim.example.com")
+        XCTAssertEqual(csrDER.first, 0x30)
+        XCTAssertGreaterThan(csrDER.count, 100)
     }
 }

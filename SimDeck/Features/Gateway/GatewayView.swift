@@ -6,9 +6,11 @@ struct GatewayView: View {
     @EnvironmentObject private var container: AppContainer
     @ObservedObject var bonjourBrowser: BonjourServiceBrowser
     @ObservedObject private var localServer = LocalGatewayServer.shared
+    @ObservedObject private var localTLS = LocalTLSManager.shared
     @Query(sort: \GatewayEndpoint.name) private var endpoints: [GatewayEndpoint]
 
     @State private var showingAddGateway = false
+    @State private var showingTLSSheet = false
     @State private var addPresetName = ""
     @State private var addPresetURL = "http://192.168.1.1:8080"
     @State private var probeResults: [UUID: GatewayHealthResult] = [:]
@@ -51,6 +53,20 @@ struct GatewayView: View {
                     .disabled(localServer.isRunning)
 
                     Toggle("允许写操作（发短信 / 切卡 / 开关 VoWiFi）", isOn: $localServer.allowWriteActions)
+
+                    Button {
+                        showingTLSSheet = true
+                    } label: {
+                        HStack {
+                            Label("HTTPS / TLS 证书设置", systemImage: localTLS.mode == .off ? "lock.open" : "lock.fill")
+                                .foregroundStyle(localTLS.mode == .off ? .orange : .green)
+                            Spacer()
+                            SimDeckStatusPill(
+                                title: localTLS.mode.shortBadge,
+                                color: localTLS.mode == .off ? .orange : .green
+                            )
+                        }
+                    }
 
                     if localServer.isRunning {
                         VStack(alignment: .leading, spacing: 6) {
@@ -242,6 +258,9 @@ struct GatewayView: View {
             }
             .sheet(isPresented: $showingAddGateway) {
                 AddGatewaySheet(initialName: addPresetName, initialURL: addPresetURL)
+            }
+            .sheet(isPresented: $showingTLSSheet) {
+                LocalGatewayTLSSheet()
             }
             .onDisappear {
                 bonjourBrowser.stop()

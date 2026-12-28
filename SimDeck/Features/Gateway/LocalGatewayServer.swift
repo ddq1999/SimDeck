@@ -104,8 +104,13 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     var primaryURLString: String {
+        let tls = LocalTLSManager.shared
+        let scheme = tls.mode == .off ? "http" : "https"
+        if tls.mode == .cloudflareACME, !tls.acmeDomain.isEmpty {
+            return "\(scheme)://\(tls.acmeDomain):\(port)"
+        }
         let ip = localAddresses.first ?? "127.0.0.1"
-        return "http://\(ip):\(port)"
+        return "\(scheme)://\(ip):\(port)"
     }
 
     func start() {
@@ -116,16 +121,17 @@ final class LocalGatewayServer: ObservableObject {
             return
         }
         do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
+            let tls = LocalTLSManager.shared
+            let params = try tls.makeNWParameters(lanIPs: localAddresses)
             let l = try NWListener(using: params, on: nwPort)
+            let protoTag = tls.mode.shortBadge
             l.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     switch state {
                     case .ready:
                         self.isRunning = true
-                        self.statusText = "运行中（\(self.allowWriteActions ? "读写模式" : "仅只读模式")）"
+                        self.statusText = "运行中（\(protoTag) · \(self.allowWriteActions ? "读写模式" : "仅只读模式")）"
                     case .failed(let err):
                         self.isRunning = false
                         self.statusText = "监听失败：\(err.localizedDescription)"
@@ -148,6 +154,12 @@ final class LocalGatewayServer: ObservableObject {
         } catch {
             statusText = "启动失败：\(error.localizedDescription)"
         }
+    }
+
+    func restartIfRunning() {
+        guard isRunning else { return }
+        stop()
+        start()
     }
 
     func stop() {
