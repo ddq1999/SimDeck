@@ -321,5 +321,6 @@ final class SimDeckCoreLogicTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(CarrierVoWiFiPreset.builtIn.count, 30)
         XCTAssertTrue(USBSmartCardReaderManager.threeDigitMNCMCCs.contains("310"))
+        XCTAssertEqual(TelegramBotController.escapeHTML("a < b & c > d"), "a &lt; b &amp; c &gt; d")
     }
 }
