@@ -217,7 +217,7 @@ enum SMSPDU {
     private static func encodeAddress(_ raw: String, includeLengthInDigits: Bool) -> Data {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let isIntl = trimmed.hasPrefix("+")
-        let digits = trimmed.filter(\.isNumber)
+        let digits = String(trimmed.filter(\.isNumber).prefix(20))
         let toa: UInt8 = isIntl ? 0x91 : 0x81
         var out = Data()
         if includeLengthInDigits {

@@ -16,6 +16,7 @@ struct CardsListView: View {
     @State private var showingReorderSheet = false
     @State private var showingCarrierGuide = false
     @State private var showingStandbyDock = false
+    @State private var showingAppIconSheet = false
     @State private var editingMetaCard: SimCardRecord?
     @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
@@ -343,6 +344,12 @@ struct CardsListView: View {
                                 Label("纯黑挂机模式", systemImage: "moon.stars")
                             }
 
+                            Button {
+                                showingAppIconSheet = true
+                            } label: {
+                                Label("更换 App 图标", systemImage: "app.badge")
+                            }
+
                             Divider()
 
                             Button {
@@ -401,6 +408,9 @@ struct CardsListView: View {
             }
             .fullScreenCover(isPresented: $showingStandbyDock) {
                 StandbyDockView(usbReader: container.usbReader, voWiFiManager: container.voWiFiManager)
+            }
+            .sheet(isPresented: $showingAppIconSheet) {
+                AppIconPickerSheet()
             }
             .sheet(isPresented: $showingBackupSheet) {
                 SimDeckBackupSheet(cards: cards)
