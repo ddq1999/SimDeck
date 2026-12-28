@@ -7,40 +7,52 @@ struct SimDeckApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var container = AppContainer()
     @ObservedObject private var privacyManager = PrivacyManager.shared
+    @StateObject private var lockWindowController = PrivacyOverlayWindowController()
+
+    private var shouldShowLockOverlay: Bool {
+        privacyManager.isAppLockEnabled && (!privacyManager.isUnlocked || scenePhase != .active)
+    }
 
     var body: some Scene {
         WindowGroup {
             Group {
                 if let modelContainer = container.modelContainer {
-                    ZStack {
-                        RootTabView()
-                            .environmentObject(container)
-                            .modelContainer(modelContainer)
-
-                        if privacyManager.isAppLockEnabled && (!privacyManager.isUnlocked || scenePhase != .active) {
-                            PrivacyLockOverlay(
-                                privacyManager: privacyManager,
-                                isBackgroundObscured: scenePhase != .active && privacyManager.isUnlocked
+                    RootTabView()
+                        .environmentObject(container)
+                        .modelContainer(modelContainer)
+                        .alert(
+                            "无法切换应用锁",
+                            isPresented: Binding(
+                                get: { privacyManager.toggleLockAlertError != nil },
+                                set: { if !$0 { privacyManager.toggleLockAlertError = nil } }
                             )
-                            .transition(.opacity)
-                            .zIndex(999)
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.2), value: privacyManager.isUnlocked)
-                    .onChange(of: scenePhase) { _, newPhase in
-                        if newPhase == .background {
-                            privacyManager.lockIfNeeded()
-                        } else if newPhase == .active, privacyManager.isAppLockEnabled, !privacyManager.isUnlocked {
-                            Task {
-                                await privacyManager.authenticate()
+                        ) {
+                            Button("好", role: .cancel) {
+                                privacyManager.toggleLockAlertError = nil
                             }
+                        } message: {
+                            Text(privacyManager.toggleLockAlertError ?? "")
                         }
-                    }
-                    .task {
-                        if privacyManager.isAppLockEnabled && !privacyManager.isUnlocked {
-                            await privacyManager.authenticate()
+                        .onChange(of: scenePhase) { _, newPhase in
+                            if newPhase == .background {
+                                privacyManager.lockIfNeeded()
+                            } else if newPhase == .active {
+                                Task {
+                                    await privacyManager.authenticateIfNeededForCurrentLockCycle()
+                                }
+                            }
+                            syncLockWindow()
                         }
-                    }
+                        .onChange(of: privacyManager.isUnlocked) { _, _ in
+                            syncLockWindow()
+                        }
+                        .onChange(of: privacyManager.isAppLockEnabled) { _, _ in
+                            syncLockWindow()
+                        }
+                        .task {
+                            syncLockWindow()
+                            await privacyManager.authenticateIfNeededForCurrentLockCycle()
+                        }
                 } else {
                     PersistenceErrorView(
                         message: container.persistenceError ?? "本地数据库初始化失败",
@@ -49,6 +61,63 @@ struct SimDeckApp: App {
                 }
             }
         }
+    }
+
+    private func syncLockWindow() {
+        lockWindowController.update(
+            visible: shouldShowLockOverlay,
+            privacyManager: privacyManager,
+            isBackgroundObscured: scenePhase != .active && privacyManager.isUnlocked
+        )
+    }
+}
+
+/// Hosts `PrivacyLockOverlay` in a dedicated top-level `UIWindow` above all SwiftUI sheets,
+/// alerts, and fullScreenCovers so sensitive modals cannot bypass App Lock or leak in App Switcher.
+@MainActor
+private final class PrivacyOverlayWindowController: ObservableObject {
+    private var window: UIWindow?
+    private var hostController: UIHostingController<PrivacyLockOverlay>?
+
+    func update(visible: Bool, privacyManager: PrivacyManager, isBackgroundObscured: Bool) {
+        if !visible {
+            window?.isHidden = true
+            window = nil
+            hostController = nil
+            return
+        }
+
+        let overlayView = PrivacyLockOverlay(
+            privacyManager: privacyManager,
+            isBackgroundObscured: isBackgroundObscured
+        )
+
+        if let host = hostController, let win = window {
+            host.rootView = overlayView
+            if win.isHidden {
+                win.isHidden = false
+                win.makeKeyAndVisible()
+            }
+            return
+        }
+
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            return
+        }
+
+        let host = UIHostingController(rootView: overlayView)
+        host.view.backgroundColor = .clear
+        let win = UIWindow(windowScene: scene)
+        win.windowLevel = .alert + 1
+        win.backgroundColor = .clear
+        win.rootViewController = host
+        win.isHidden = false
+        win.makeKeyAndVisible()
+        self.hostController = host
+        self.window = win
     }
 }
 

@@ -585,7 +585,12 @@ final class LocalGatewayServer: ObservableObject {
     </div>
     <script>
     const $=id=>document.getElementById(id);
+    const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     $('tok').value=sessionStorage.getItem('sd_tok')||'';
+    $('profiles').addEventListener('click',e=>{
+      const btn=e.target.closest('button[data-iccid]');
+      if(btn) sw(btn.dataset.iccid);
+    });
     async function api(p,opt={}){
       const t=$('tok').value.trim();
       const r=await fetch(p,{...opt,headers:{'Authorization':'Bearer '+t,'Content-Type':'application/json',...(opt.headers||{})}});
@@ -598,12 +603,12 @@ final class LocalGatewayServer: ObservableObject {
       $('err').textContent='';
       try{
         const s=await api('/api/status');
-        $('status').innerHTML=`读卡器：<b>${s.reader_connected?s.slot_name:'未连接'}</b> · 当前卡：<b>${s.active_profile||'—'}</b> · VoWiFi：<b>${s.vowifi_online?'在线':'离线'}</b> (${s.phone_number||'—'}) · 电量：${s.battery_percent}% · 模式：${s.allow_write?'读写':'仅只读'}`;
+        $('status').innerHTML=`读卡器：<b>${esc(s.reader_connected?s.slot_name:'未连接')}</b> · 当前卡：<b>${esc(s.active_profile||'—')}</b> · VoWiFi：<b>${s.vowifi_online?'在线':'离线'}</b> (${esc(s.phone_number||'—')}) · 电量：${esc(s.battery_percent)}% · 模式：${s.allow_write?'读写':'仅只读'}`;
         $('sendBox').style.display=s.allow_write?'block':'none';
         const p=await api('/api/profiles');
-        $('profiles').innerHTML=(p.profiles||[]).map(x=>`<div class="item"><b>${x.title}</b> ${x.enabled?'✅':''} <span class="muted">${x.iccid}</span>${s.allow_write&&!x.enabled?` <button class="sec" onclick="sw('${x.iccid}')">启用</button>`:''}</div>`).join('')||'无';
+        $('profiles').innerHTML=(p.profiles||[]).map(x=>`<div class="item"><b>${esc(x.title)}</b> ${x.enabled?'✅':''} <span class="muted">${esc(x.iccid)}</span>${s.allow_write&&!x.enabled?` <button class="sec" data-iccid="${esc(x.iccid)}">启用</button>`:''}</div>`).join('')||'无';
         const m=await api('/api/sms');
-        $('sms').innerHTML=(m.messages||[]).map(x=>`<div class="item"><div><b>${x.peer}</b> <span class="muted">${x.direction} · ${x.timestamp}</span></div><div>${x.body.replace(/</g,'&lt;')}</div></div>`).join('')||'暂无短信';
+        $('sms').innerHTML=(m.messages||[]).map(x=>`<div class="item"><div><b>${esc(x.peer)}</b> <span class="muted">${esc(x.direction)} · ${esc(x.timestamp)}</span></div><div>${esc(x.body)}</div></div>`).join('')||'暂无短信';
       }catch(e){$('err').textContent='错误：'+e.message;}
     }
     async function sendSMS(){

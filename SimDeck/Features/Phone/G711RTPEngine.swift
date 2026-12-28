@@ -208,9 +208,12 @@ final class G711RTPEngine: @unchecked Sendable {
         var gapSkipsThisPacket = 0
         var staleDropThisPacket = 0
         var currentJitterDepth = 0
+        var decodedChunks: [[Int16]] = []
+        var playbackSampleRate: Double = 0
+        var pcmBuffersToSchedule: [AVAudioPCMBuffer] = []
+
         lock.lock()
         let running = isRunning
-        let p = player
         let fmt = playbackFormat
         let activeCodec = codec
         let nbDec = amrNBDec
@@ -258,8 +261,56 @@ final class G711RTPEngine: @unchecked Sendable {
                 }
             }
             currentJitterDepth = jitterPackets.count
+
+            // Decode C AMR-NB/WB frames and schedule PCM strictly under `lock` so `stop()` cannot free
+            // native decoders (D_IF_exit / Decoder_Interface_exit) or tear down `player` concurrently.
+            if let fmt, let p = player, !toPlay.isEmpty {
+                playbackSampleRate = fmt.sampleRate
+                for item in toPlay {
+                    if item.pt == 0 || item.pt == 8 {
+                        var samples = [Int16](repeating: 0, count: item.payload.count)
+                        for i in 0..<item.payload.count {
+                            samples[i] = (item.pt == 8) ? Self.alawToLinear(item.payload[i]) : Self.ulawToLinear(item.payload[i])
+                        }
+                        decodedChunks.append(samples)
+                    } else if item.pt == activeCodec.payloadType && (activeCodec.kind == .amrNB || activeCodec.kind == .amrWB) {
+                        let isWB = (activeCodec.kind == .amrWB)
+                        let frames = Self.unpackRFC4867(payload: item.payload, isWideband: isWB, octetAligned: activeCodec.octetAligned)
+                        for frame in frames where !frame.isEmpty {
+                            var outPCM = [Int16](repeating: 0, count: isWB ? 320 : 160)
+                            if isWB, let wbDec {
+                                frame.withUnsafeBufferPointer { inPtr in
+                                    outPCM.withUnsafeMutableBufferPointer { outPtr in
+                                        D_IF_decode(wbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+                                    }
+                                }
+                                decodedChunks.append(outPCM)
+                            } else if !isWB, let nbDec {
+                                frame.withUnsafeBufferPointer { inPtr in
+                                    outPCM.withUnsafeMutableBufferPointer { outPtr in
+                                        Decoder_Interface_Decode(nbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+                                    }
+                                }
+                                decodedChunks.append(outPCM)
+                            }
+                        }
+                    }
+                }
+
+                for samples in decodedChunks where !samples.isEmpty {
+                    guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)),
+                          let ch = pcm.floatChannelData?[0] else { continue }
+                    pcm.frameLength = AVAudioFrameCount(samples.count)
+                    for i in 0..<samples.count {
+                        ch[i] = Float(samples[i]) / 32768.0
+                    }
+                    p.scheduleBuffer(pcm, completionHandler: nil)
+                    pcmBuffersToSchedule.append(pcm)
+                }
+            }
         }
         lock.unlock()
+
         if running {
             VoWiFiPacketTracer.shared.recordRTPStats(
                 isOutbound: false,
@@ -271,50 +322,13 @@ final class G711RTPEngine: @unchecked Sendable {
                 VoWiFiPacketTracer.shared.recordRTPHeader(isOutbound: false, rtpPacket: rtpPacket)
             }
         }
-        guard running, let p, let fmt, !toPlay.isEmpty else { return }
-
-        var decodedChunks: [[Int16]] = []
-        for item in toPlay {
-            if item.pt == 0 || item.pt == 8 {
-                var samples = [Int16](repeating: 0, count: item.payload.count)
-                for i in 0..<item.payload.count {
-                    samples[i] = (item.pt == 8) ? Self.alawToLinear(item.payload[i]) : Self.ulawToLinear(item.payload[i])
-                }
-                decodedChunks.append(samples)
-            } else if item.pt == activeCodec.payloadType && (activeCodec.kind == .amrNB || activeCodec.kind == .amrWB) {
-                let isWB = (activeCodec.kind == .amrWB)
-                let frames = Self.unpackRFC4867(payload: item.payload, isWideband: isWB, octetAligned: activeCodec.octetAligned)
-                for frame in frames where !frame.isEmpty {
-                    var outPCM = [Int16](repeating: 0, count: isWB ? 320 : 160)
-                    if isWB, let wbDec {
-                        frame.withUnsafeBufferPointer { inPtr in
-                            outPCM.withUnsafeMutableBufferPointer { outPtr in
-                                D_IF_decode(wbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
-                            }
-                        }
-                        decodedChunks.append(outPCM)
-                    } else if !isWB, let nbDec {
-                        frame.withUnsafeBufferPointer { inPtr in
-                            outPCM.withUnsafeMutableBufferPointer { outPtr in
-                                Decoder_Interface_Decode(nbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
-                            }
-                        }
-                        decodedChunks.append(outPCM)
-                    }
-                }
-            }
-        }
+        guard running, playbackSampleRate > 0 else { return }
 
         for samples in decodedChunks where !samples.isEmpty {
-            CallRecorder.shared.appendRemotePCM(samples, sampleRate: Int(fmt.sampleRate))
-            guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)),
-                  let ch = pcm.floatChannelData?[0] else { continue }
-            pcm.frameLength = AVAudioFrameCount(samples.count)
-            for i in 0..<samples.count {
-                ch[i] = Float(samples[i]) / 32768.0
-            }
+            CallRecorder.shared.appendRemotePCM(samples, sampleRate: Int(playbackSampleRate))
+        }
+        for pcm in pcmBuffersToSchedule {
             CallTranslatorAudioTap.shared.append(pcm)
-            p.scheduleBuffer(pcm, completionHandler: nil)
         }
     }
 

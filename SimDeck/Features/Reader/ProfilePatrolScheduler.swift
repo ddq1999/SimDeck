@@ -198,6 +198,9 @@ final class ProfilePatrolScheduler: ObservableObject {
         guard reader.connectedSlotName != nil else {
             return "USB 读卡器未连接，无法巡检"
         }
+        guard !reader.isBusy && !reader.isDownloading else {
+            return "读卡器正忙或正在写卡，请稍后再启动巡检"
+        }
         let allProfiles = reader.profiles
         guard !allProfiles.isEmpty else {
             return "当前卡内未读取到任何 eSIM Profile"
@@ -237,10 +240,16 @@ final class ProfilePatrolScheduler: ObservableObject {
         var results: [PatrolCardResult] = []
         var cancelled = false
 
+        // Keep background audio keep-alive active across card switches so iOS does not suspend patrol mid-run
+        BackgroundKeepAlive.shared.start()
+
         defer {
             isPatrolling = false
             currentStepText = ""
             patrolTask = nil
+            if manager.imsRegistration == nil && !manager.isRunning && !TelegramBotController.shared.isRemoteControlEnabled {
+                BackgroundKeepAlive.shared.stop()
+            }
         }
 
         for (idx, profile) in targets.enumerated() {
@@ -259,13 +268,27 @@ final class ProfilePatrolScheduler: ObservableObject {
             }
             if Task.isCancelled { cancelled = true; break }
 
-            // Switch profile if not already enabled
+            // Switch profile if not already enabled, and strictly verify switch succeeded
             let currentlyEnabled = reader.profiles.first(where: \.isEnabled)?.iccid == profile.iccid
             if !currentlyEnabled {
                 await reader.setProfileEnabled(profile, enabled: true)
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
             if Task.isCancelled { cancelled = true; break }
+
+            let activeAfterSwitch = reader.profiles.first(where: \.isEnabled)?.iccid
+            guard activeAfterSwitch == profile.iccid else {
+                results.append(PatrolCardResult(
+                    iccid: profile.iccid,
+                    title: title,
+                    registered: false,
+                    phoneNumber: "",
+                    newSMSCount: 0,
+                    keepAliveSMSSent: false,
+                    note: reader.lastError ?? "切卡未生效，已跳过防错卡操作"
+                ))
+                continue
+            }
 
             guard let identity = reader.usimIdentity else {
                 results.append(PatrolCardResult(
@@ -301,10 +324,14 @@ final class ProfilePatrolScheduler: ObservableObject {
                     let due = rule.lastSentAt.map { Date().timeIntervalSince($0) >= minInterval } ?? true
                     if due {
                         currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 发送自动保号短信…"
-                        await manager.sendSMS(to: cleanDest, text: cleanBody)
-                        rule.lastSentAt = Date()
-                        setKeepAliveRule(rule, for: profile.iccid)
-                        kaSent = true
+                        let submitted = await manager.sendSMS(to: cleanDest, text: cleanBody)
+                        if submitted {
+                            rule.lastSentAt = Date()
+                            setKeepAliveRule(rule, for: profile.iccid)
+                            kaSent = true
+                        } else {
+                            note = "自动保号短信发送失败"
+                        }
                     }
                 }
 
@@ -321,7 +348,7 @@ final class ProfilePatrolScheduler: ObservableObject {
                 let smsAfter = manager.smsStore.messages.count
                 let receivedDelta = max(0, smsAfter - smsBefore - (kaSent ? 1 : 0))
                 if cancelled {
-                    note = "已中止"
+                    note = note.isEmpty ? "已中止" : "\(note)；已中止"
                 }
                 results.append(PatrolCardResult(
                     iccid: profile.iccid,
@@ -345,25 +372,29 @@ final class ProfilePatrolScheduler: ObservableObject {
             }
         }
 
-        // Restore original primary profile and VoWiFi state
+        // Restore original primary profile and VoWiFi state in an uncancelled task so user cancellation still restores cleanly
         if restorePrimaryCard, let primary = originalPrimary {
             currentStepText = "正在恢复主力卡 \(ProfileMetadataStore.shared.displayTitle(for: primary))…"
-            if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
-                manager.stop()
-                try? await Task.sleep(nanoseconds: 600_000_000)
-            }
-            if reader.profiles.first(where: \.isEnabled)?.iccid != primary.iccid {
-                await reader.setProfileEnabled(primary, enabled: true)
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-            }
-            if wasVoWiFiOnline, let primaryID = reader.usimIdentity {
-                await manager.startHandshake(
-                    identity: primaryID,
-                    usimAuth: { rand, autn in
-                        try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
-                    }
-                )
-            }
+            await Task { @MainActor in
+                if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
+                    manager.stop()
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+                if reader.profiles.first(where: \.isEnabled)?.iccid != primary.iccid {
+                    await reader.setProfileEnabled(primary, enabled: true)
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+                if wasVoWiFiOnline,
+                   reader.profiles.first(where: \.isEnabled)?.iccid == primary.iccid,
+                   let primaryID = reader.usimIdentity {
+                    await manager.startHandshake(
+                        identity: primaryID,
+                        usimAuth: { rand, autn in
+                            try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
+                        }
+                    )
+                }
+            }.value
         }
 
         let report = PatrolRunReport(
@@ -402,15 +433,20 @@ final class ProfilePatrolScheduler: ObservableObject {
         let cal = Calendar.current
         let h = cal.component(.hour, from: now)
         let m = cal.component(.minute, from: now)
-        guard h == scheduleHour && m == scheduleMinute else { return }
+        let nowMinutes = h * 60 + m
+        let targetMinutes = scheduleHour * 60 + scheduleMinute
+        // Allow a 15-minute grace window so iOS timer coalescing does not skip the scheduled minute
+        guard nowMinutes >= targetMinutes && nowMinutes <= targetMinutes + 15 else { return }
 
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd"
         let today = fmt.string(from: now)
         if UserDefaults.standard.string(forKey: Keys.lastRunDate) == today { return }
-        UserDefaults.standard.set(today, forKey: Keys.lastRunDate)
 
         _ = startPatrol(trigger: "每日定时")
+        if isPatrolling {
+            UserDefaults.standard.set(today, forKey: Keys.lastRunDate)
+        }
     }
 
     private func saveSelection() {

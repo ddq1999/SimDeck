@@ -322,5 +322,32 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(CarrierVoWiFiPreset.builtIn.count, 30)
         XCTAssertTrue(USBSmartCardReaderManager.threeDigitMNCMCCs.contains("310"))
         XCTAssertEqual(TelegramBotController.escapeHTML("a < b & c > d"), "a &lt; b &amp; c &gt; d")
+
+        // Verify 65-byte (0x41) RP-DATA TPDU is not misparsed as IEI 0x41
+        let tpdu65 = Data([0x04]) + Data(repeating: 0xAA, count: 64)
+        let rpData65 = Data([0x01, 0x07, 0x00, 0x00, 0x41]) + tpdu65
+        let parsed65 = SMSPDU.parseRP(rpData65)
+        XCTAssertEqual(parsed65?.tpdu.count, 65)
+        XCTAssertEqual(parsed65?.tpdu, tpdu65)
+
+        // Verify ESP initialOutboundSeq preserves monotonic sequence across DNS -> IMS handoff
+        let k = Data(repeating: 0x33, count: 16)
+        let t1 = UserspaceESPTunnel(
+            initiatorSPI: Data([1, 2, 3, 4]),
+            responderSPI: Data([5, 6, 7, 8]),
+            encKeyOut: k,
+            intKeyOut: Data(),
+            encKeyIn: k,
+            intKeyIn: Data(),
+            isAEAD: true,
+            saltOut: Data([1, 2, 3, 4]),
+            saltIn: Data([1, 2, 3, 4]),
+            innerIPv4: "10.0.0.1",
+            pcscfAddresses: [],
+            dnsAddresses: [],
+            initialOutboundSeq: 3
+        )
+        _ = try? t1.encapsulate(ipPacket: Data("x".utf8), nextHeader: 4)
+        XCTAssertEqual(t1.currentOutboundSeq(), 4)
     }
 }

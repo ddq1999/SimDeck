@@ -27,6 +27,12 @@ final class UserspaceESPTunnel {
     private var outboundSeq: UInt32 = 0
     private var icvBytes: Int { isAEAD ? 16 : (integAlg == 2 ? 12 : (integAlg == 13 ? 24 : 16)) }
 
+    func currentOutboundSeq() -> UInt32 {
+        seqLock.lock()
+        defer { seqLock.unlock() }
+        return outboundSeq
+    }
+
     init(
         initiatorSPI: Data,
         responderSPI: Data,
@@ -45,7 +51,8 @@ final class UserspaceESPTunnel {
         dnsAddresses: [String],
         dnsIPv6Addresses: [String] = [],
         ikeSuiteSummary: String = "",
-        espSuiteSummary: String = ""
+        espSuiteSummary: String = "",
+        initialOutboundSeq: UInt32 = 0
     ) {
         self.initiatorSPI = initiatorSPI
         self.responderSPI = responderSPI
@@ -65,6 +72,7 @@ final class UserspaceESPTunnel {
         self.dnsIPv6Addresses = dnsIPv6Addresses
         self.ikeSuiteSummary = ikeSuiteSummary
         self.espSuiteSummary = espSuiteSummary
+        self.outboundSeq = initialOutboundSeq
     }
 
     func encapsulate(ipPacket: Data, nextHeader: UInt8 = 4) throws -> Data {

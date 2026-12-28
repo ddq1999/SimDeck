@@ -78,7 +78,9 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published var pendingNotificationPrompt: String?
 
     var pendingNotificationCount: Int {
-        notifications.filter { $0.status == .pending }.count
+        let currentEID = euiccInfo.eid
+        guard !currentEID.isEmpty else { return 0 }
+        return notifications.filter { $0.eid == currentEID && $0.isOnCard && $0.status == .pending }.count
     }
 
     private let es9Client = ES9Client()
@@ -1432,6 +1434,10 @@ final class USBSmartCardReaderManager: ObservableObject {
             lastError = "未连接读卡器"
             return
         }
+        guard !euiccInfo.eid.isEmpty, record.eid == euiccInfo.eid else {
+            lastError = "该通知属于另一张 eSIM 芯片（EID 不匹配），请先切回对应读卡器/芯片后再发送"
+            return
+        }
         guard !record.address.isEmpty else {
             lastError = "通知缺少 SM-DP+ 地址"
             return
@@ -1471,7 +1477,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                 if let rootAll = allNodes.first(where: { $0.tag == 0xBF2B }),
                    let listAll = rootAll.children.first(where: { $0.tag == 0xA0 }) {
                     for notifNode in listAll.children {
-                        if let seqNode = notifNode.deepFirst(tag: 0x80),
+                        let seqNode = notifNode.deepFirst(tag: 0xBF2F)?.first(tag: 0x80) ?? notifNode.deepFirst(tag: 0x80)
+                        if let seqNode,
                            BERTLV.parseUnsignedInt(seqNode.value) == record.seqNumber {
                             return (BERTLV.encode(tag: notifNode.tag, value: notifNode.value), "BF2B(all)")
                         }
@@ -1514,7 +1521,8 @@ final class USBSmartCardReaderManager: ObservableObject {
         activeNotificationID = record.id
         defer { activeNotificationID = nil }
 
-        if record.isOnCard, let slotName = connectedSlotName {
+        let matchesCurrentChip = !euiccInfo.eid.isEmpty && record.eid == euiccInfo.eid
+        if record.isOnCard && matchesCurrentChip, let slotName = connectedSlotName {
             do {
                 _ = try await withCardSession(slotName: slotName) { card, _ in
                     let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
@@ -1530,6 +1538,8 @@ final class USBSmartCardReaderManager: ObservableObject {
             } catch {
                 debugLogs.append("⚠️ 从卡内删除通知 #\(record.seqNumber) 失败（仍清理本地记录）：\(error.localizedDescription)")
             }
+        } else if record.isOnCard && !matchesCurrentChip {
+            debugLogs.append("ℹ️ 通知 #\(record.seqNumber) 属于其他芯片，仅清理本机历史记录（未操作当前插入卡片）")
         }
         notifications.removeAll { $0.id == record.id }
         saveNotificationsToStorage()

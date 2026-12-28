@@ -55,9 +55,13 @@ enum SMSPDU {
         guard idx < bytes.count else { return nil }
         let destLen = Int(bytes[idx]); idx += 1 + destLen
         guard idx < bytes.count else { return nil }
-        if bytes[idx] == 0x41 {
+        // 3GPP TS 24.011 §7.3.1: RP-User-Data in RP-DATA is mandatory LV; only skip optional IEI 0x41
+        // if standard LV length (0x41 == 65 bytes) does NOT match remaining length and skipping 0x41 DOES.
+        if bytes[idx] == 0x41 &&
+           (idx + 1 + 0x41 != bytes.count) &&
+           (idx + 2 < bytes.count) &&
+           (idx + 2 + Int(bytes[idx + 1]) == bytes.count) {
             idx += 1
-            guard idx < bytes.count else { return nil }
         }
         let udLen = Int(bytes[idx]); idx += 1
         guard idx + udLen <= bytes.count else { return nil }

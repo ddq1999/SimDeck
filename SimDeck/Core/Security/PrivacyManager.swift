@@ -22,6 +22,8 @@ final class PrivacyManager: ObservableObject {
     @Published var isUnlocked: Bool
     @Published private(set) var isAuthenticating = false
     @Published var lastAuthError: String?
+    @Published var toggleLockAlertError: String?
+    private(set) var shouldAutoAuthenticate: Bool
 
     private enum Keys {
         static let appLockEnabled = "simdeck.privacy.app_lock_enabled"
@@ -33,6 +35,7 @@ final class PrivacyManager: ObservableObject {
         self.isAppLockEnabled = lockOn
         self.isPrivacyMaskEnabled = UserDefaults.standard.bool(forKey: Keys.privacyMaskEnabled)
         self.isUnlocked = !lockOn
+        self.shouldAutoAuthenticate = lockOn
     }
 
     var biometryLabel: String {
@@ -66,12 +69,20 @@ final class PrivacyManager: ObservableObject {
     func lockIfNeeded() {
         if isAppLockEnabled {
             isUnlocked = false
+            shouldAutoAuthenticate = true
         }
+    }
+
+    func authenticateIfNeededForCurrentLockCycle() async {
+        guard isAppLockEnabled, !isUnlocked, shouldAutoAuthenticate, !isAuthenticating else { return }
+        shouldAutoAuthenticate = false
+        _ = await authenticate()
     }
 
     func authenticate(reason: String = "解锁 SimDeck 以查看卡片与短信") async -> Bool {
         guard !isAuthenticating else { return false }
         isAuthenticating = true
+        shouldAutoAuthenticate = false
         lastAuthError = nil
         defer { isAuthenticating = false }
 
@@ -80,9 +91,8 @@ final class PrivacyManager: ObservableObject {
         var error: NSError?
 
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            lastAuthError = error?.localizedDescription ?? "当前设备不支持身份验证"
-            isUnlocked = true
-            return true
+            lastAuthError = error?.localizedDescription ?? "当前设备未设置锁屏密码或生物识别，无法验证身份"
+            return false
         }
 
         do {
@@ -101,11 +111,14 @@ final class PrivacyManager: ObservableObject {
     }
 
     func toggleAppLock() {
+        toggleLockAlertError = nil
         if isAppLockEnabled {
             Task {
                 let ok = await authenticate(reason: "验证身份以关闭应用锁")
                 if ok {
                     isAppLockEnabled = false
+                } else if let err = lastAuthError {
+                    toggleLockAlertError = err
                 }
             }
         } else {
@@ -114,6 +127,9 @@ final class PrivacyManager: ObservableObject {
                 if ok {
                     isAppLockEnabled = true
                     isUnlocked = true
+                    shouldAutoAuthenticate = false
+                } else if let err = lastAuthError {
+                    toggleLockAlertError = err
                 }
             }
         }

@@ -56,6 +56,7 @@ struct NotificationsSheet: View {
     @ViewBuilder
     private func notificationRow(_ item: EUICCNotificationRecord) -> some View {
         let isWorking = usbReader.activeNotificationID == item.id
+        let isCurrentChip = !usbReader.euiccInfo.eid.isEmpty && item.eid == usbReader.euiccInfo.eid
         HStack(spacing: 12) {
             Text(item.flagEmoji)
                 .font(.title2)
@@ -65,6 +66,15 @@ struct NotificationsSheet: View {
                     Text(item.operation.rawValue)
                         .font(.subheadline.weight(.semibold))
                     statusBadge(item.status)
+                    if !isCurrentChip {
+                        Text("其他芯片")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color(.tertiarySystemFill))
+                            .clipShape(Capsule())
+                    }
                 }
                 if !item.iccid.isEmpty {
                     Text(item.iccid)
@@ -96,7 +106,7 @@ struct NotificationsSheet: View {
             } else {
                 let anyBusy = usbReader.activeNotificationID != nil || usbReader.isRefreshingNotifications || usbReader.isBusy
                 HStack(spacing: 14) {
-                    if item.isOnCard {
+                    if item.isOnCard && isCurrentChip {
                         Button {
                             Task { await usbReader.sendNotification(item) }
                         } label: {

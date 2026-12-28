@@ -411,7 +411,8 @@ final class VoWiFiManager: ObservableObject {
                     dnsAddresses: tunnel.dnsAddresses,
                     dnsIPv6Addresses: tunnel.dnsIPv6Addresses,
                     ikeSuiteSummary: tunnel.ikeSuiteSummary,
-                    espSuiteSummary: tunnel.espSuiteSummary
+                    espSuiteSummary: tunnel.espSuiteSummary,
+                    initialOutboundSeq: tunnel.currentOutboundSeq()
                 )
                 self.espTunnel = resolvedTunnel
                 let innerDisplay = resolvedTunnel.innerIPv4.isEmpty ? resolvedTunnel.innerIPv6 : resolvedTunnel.innerIPv4
@@ -556,10 +557,11 @@ final class VoWiFiManager: ObservableObject {
         log("❌ 最终失败：\(finalMsg)")
     }
 
-    func sendSMS(to recipient: String, text: String) async {
+    @discardableResult
+    func sendSMS(to recipient: String, text: String) async -> Bool {
         let cleanPeer = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanPeer.isEmpty, !cleanText.isEmpty else { return }
+        guard !cleanPeer.isEmpty, !cleanText.isEmpty else { return false }
 
         let msg = SMSMessage(
             peer: cleanPeer,
@@ -573,13 +575,15 @@ final class VoWiFiManager: ObservableObject {
 
         guard let ims = activeIMSClient else {
             smsStore.updateStatus(id: msg.id, status: "失败：VoWiFi 未连接")
-            return
+            return false
         }
         do {
             try await ims.sendSMS(to: cleanPeer, text: cleanText)
             smsStore.updateStatus(id: msg.id, status: "已提交")
+            return true
         } catch {
             smsStore.updateStatus(id: msg.id, status: "失败：\(error.localizedDescription)")
+            return false
         }
     }
 
@@ -853,7 +857,7 @@ final class VoWiFiManager: ObservableObject {
         activeStage = nil
         failedStage = .tunnel
         let willAutoReconnect = wasActive && autoReconnectEnabled && lastIdentity != nil && lastUSIMAuth != nil
-        if !willAutoReconnect && !TelegramBotController.shared.isRemoteControlEnabled {
+        if !willAutoReconnect && !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling {
             BackgroundKeepAlive.shared.stop()
         }
         statusSummary = "连接已断开：\(reason)"
@@ -948,7 +952,7 @@ final class VoWiFiManager: ObservableObject {
         keepaliveTask = nil
         reRegisterTask?.cancel()
         reRegisterTask = nil
-        if !TelegramBotController.shared.isRemoteControlEnabled {
+        if !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling {
             BackgroundKeepAlive.shared.stop()
         }
         activeIMSClient?.stopIncomingListener()

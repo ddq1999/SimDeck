@@ -1291,7 +1291,7 @@ final class IKEv2Session {
         port == 4500 ? (Data([0, 0, 0, 0]) + ike) : ike
     }
 
-    private func waitReady(conn: NWConnection) async throws {
+    private func waitReady(conn: NWConnection, timeout: Double = 10.0) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let lock = NSLock()
             var done = false
@@ -1301,11 +1301,21 @@ final class IKEv2Session {
                 done = true
                 cont.resume(with: res)
             }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                finish(.failure(IKEv2SessionError.timeout("连接 ePDG UDP 通道超时")))
+            }
             conn.stateUpdateHandler = { state in
                 switch state {
-                case .ready: finish(.success(()))
-                case .failed(let e): finish(.failure(e))
-                default: break
+                case .ready:
+                    finish(.success(()))
+                case .failed(let e):
+                    finish(.failure(e))
+                case .waiting(let e):
+                    finish(.failure(e))
+                case .cancelled:
+                    finish(.failure(CancellationError()))
+                default:
+                    break
                 }
             }
             conn.start(queue: queue)

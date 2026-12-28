@@ -703,7 +703,12 @@ final class IMSClient: @unchecked Sendable {
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+                // RFC 3261 §7.3.1: preserve repeated headers (Via, Record-Route, P-Associated-URI, Service-Route, etc.)
+                if let existing = headers[k], !existing.isEmpty {
+                    headers[k] = existing + ", " + v
+                } else {
+                    headers[k] = v
+                }
                 lastKey = k
             }
         }
@@ -1749,6 +1754,7 @@ final class IMSClient: @unchecked Sendable {
         let more = (offField & 1) != 0
         let ident = (UInt32(b[4]) << 24) | (UInt32(b[5]) << 16) | (UInt32(b[6]) << 8) | UInt32(b[7])
         let chunk = p6.payload.subdata(in: 8..<p6.payload.count)
+        guard !chunk.isEmpty, offset + chunk.count <= 65_535 else { return nil }
 
         let now = Date()
         rxStateLock.lock()
@@ -1767,11 +1773,16 @@ final class IMSClient: @unchecked Sendable {
         }
         ipv6FragBuffers[ident] = entry
 
-        guard let totalLen = entry.totalLen else { return nil }
+        guard let totalLen = entry.totalLen, totalLen > 0, totalLen <= 65_535 else { return nil }
         var combined = Data(count: totalLen)
         var cursor = 0
         while cursor < totalLen {
-            guard let part = entry.parts[cursor] else { return nil }
+            guard let part = entry.parts[cursor], !part.isEmpty else { return nil }
+            guard cursor + part.count <= totalLen else {
+                // Invalid overlapping/mismatched fragment length; drop buffer cleanly
+                ipv6FragBuffers.removeValue(forKey: ident)
+                return nil
+            }
             combined.replaceSubrange(cursor..<(cursor + part.count), with: part)
             cursor += part.count
         }
@@ -1855,7 +1866,11 @@ final class IMSClient: @unchecked Sendable {
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+                if let existing = headers[k], !existing.isEmpty {
+                    headers[k] = existing + ", " + v
+                } else {
+                    headers[k] = v
+                }
                 lastHeaderKey = k
             }
         }
