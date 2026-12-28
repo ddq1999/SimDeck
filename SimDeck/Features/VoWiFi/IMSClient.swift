@@ -322,7 +322,8 @@ final class IMSClient: @unchecked Sendable {
                 statusCode: 200,
                 reason: parsed1.reason,
                 associatedURI: parsed1.headers["p-associated-uri"],
-                pcscfIP: pcscfIP
+                pcscfIP: pcscfIP,
+                expiresSeconds: Self.parseRegistrationExpires(headers: parsed1.headers)
             )
         }
 
