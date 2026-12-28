@@ -14,6 +14,8 @@ struct CardsListView: View {
     @State private var showingLPAVault = false
     @State private var showingGroupManager = false
     @State private var showingReorderSheet = false
+    @State private var showingCarrierGuide = false
+    @State private var showingStandbyDock = false
     @State private var editingMetaCard: SimCardRecord?
     @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
@@ -316,6 +318,18 @@ struct CardsListView: View {
                                 Label("自定义排序卡片", systemImage: "arrow.up.arrow.down.square")
                             }
 
+                            Button {
+                                showingCarrierGuide = true
+                            } label: {
+                                Label("海外保号卡速查", systemImage: "globe.badge.chevron.backward")
+                            }
+
+                            Button {
+                                showingStandbyDock = true
+                            } label: {
+                                Label("纯黑挂机模式", systemImage: "moon.stars")
+                            }
+
                             Divider()
 
                             Button {
@@ -368,6 +382,12 @@ struct CardsListView: View {
             }
             .sheet(isPresented: $showingReorderSheet) {
                 CardReorderSheet(allCards: cards)
+            }
+            .sheet(isPresented: $showingCarrierGuide) {
+                CarrierGuideSheet()
+            }
+            .fullScreenCover(isPresented: $showingStandbyDock) {
+                StandbyDockView(usbReader: container.usbReader, voWiFiManager: container.voWiFiManager)
             }
             .sheet(isPresented: $showingBackupSheet) {
                 SimDeckBackupSheet(cards: cards)
