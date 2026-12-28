@@ -35,6 +35,7 @@ final class AppContainer: ObservableObject {
         self.gatewayClient = GatewayClient(keychain: keychain)
         self.bonjourBrowser = BonjourServiceBrowser()
         self.voWiFiEngine = StubVoWiFiEngine()
+        TelegramBotController.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
     }
 
     func openDialer(number: String) {

@@ -6,6 +6,7 @@ struct MessagesView: View {
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var forwarder = SMSForwarder.shared
+    @ObservedObject private var botController = TelegramBotController.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
 
     @State private var searchText = ""
@@ -216,8 +217,8 @@ struct MessagesView: View {
                         Button {
                             showingForwardSheet = true
                         } label: {
-                            Image(systemName: forwarder.activeChannelCount > 0 ? "arrow.turn.up.forward.iphone" : "paperplane")
-                                .foregroundStyle(forwarder.activeChannelCount > 0 ? Color.green : Color.accentColor)
+                            Image(systemName: (forwarder.activeChannelCount > 0 || botController.isPolling) ? "arrow.turn.up.forward.iphone" : "paperplane")
+                                .foregroundStyle((forwarder.activeChannelCount > 0 || botController.isPolling) ? Color.green : Color.accentColor)
                         }
                         .accessibilityLabel("短信自动转发")
 

@@ -649,7 +649,9 @@ final class VoWiFiManager: ObservableObject {
         isRunning = false
         activeStage = nil
         failedStage = .tunnel
-        BackgroundKeepAlive.shared.stop()
+        if !TelegramBotController.shared.isRemoteControlEnabled {
+            BackgroundKeepAlive.shared.stop()
+        }
         statusSummary = "连接已断开：\(reason)"
         logs.append("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
     }
@@ -664,7 +666,9 @@ final class VoWiFiManager: ObservableObject {
         isCallSpeaker = false
         keepaliveTask?.cancel()
         keepaliveTask = nil
-        BackgroundKeepAlive.shared.stop()
+        if !TelegramBotController.shared.isRemoteControlEnabled {
+            BackgroundKeepAlive.shared.stop()
+        }
         activeIMSClient?.stopIncomingListener()
         activeIMSClient = nil
         handshakeTask?.cancel()

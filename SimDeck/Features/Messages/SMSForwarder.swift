@@ -277,6 +277,7 @@ final class SMSForwarder: ObservableObject {
 struct SMSForwardSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var forwarder = SMSForwarder.shared
+    @ObservedObject private var botController = TelegramBotController.shared
     @State private var isTesting = false
     @State private var testResult: String?
 
@@ -300,15 +301,55 @@ struct SMSForwardSettingsSheet: View {
                 }
 
                 Section("Telegram Bot") {
-                    Toggle("启用 Telegram Bot", isOn: $forwarder.telegramEnabled)
-                    if forwarder.telegramEnabled {
-                        SecureField("Bot Token", text: $forwarder.telegramBotToken)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("Chat ID", text: $forwarder.telegramChatID)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                    Toggle("启用 Telegram Bot 转发", isOn: $forwarder.telegramEnabled)
+                    SecureField("Bot Token", text: $forwarder.telegramBotToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Chat ID（白名单）", text: $forwarder.telegramChatID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section {
+                    Toggle("允许 TG 远程切卡与拉起 VoWiFi", isOn: $botController.isRemoteControlEnabled)
+                    if botController.isRemoteControlEnabled {
+                        Toggle("允许 TG 远程发短信（/sms）", isOn: $botController.isRemoteSMSEnabled)
+                        HStack {
+                            Text("监听状态")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(botController.isPolling ? Color.green : Color.orange)
+                                    .frame(width: 7, height: 7)
+                                Text(botController.statusText)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if !botController.logs.isEmpty {
+                            ForEach(botController.logs.prefix(6)) { entry in
+                                HStack(spacing: 6) {
+                                    Text(entry.command)
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                    Spacer()
+                                    Text(entry.result)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Button("清空指令记录", role: .destructive) {
+                                botController.clearLogs()
+                            }
+                            .font(.caption)
+                        }
                     }
+                } header: {
+                    Text("Telegram 远程控制")
+                } footer: {
+                    Text("复用上方 Bot Token 与 Chat ID（严格校验白名单，其他人指令直接忽略）。发送 /menu 即可打开按钮菜单：查状态、切卡、拉/断 VoWiFi；开启远程发信后支持 /sms <号码> <内容>。注意同一 Token 请勿在多台设备同时轮询。")
                 }
 
                 Section("自定义 Webhook") {
@@ -376,11 +417,21 @@ struct SMSForwardSettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle("短信自动转发")
+            .navigationTitle("转发与 TG 控制")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                }
+            }
+            .onChange(of: forwarder.telegramBotToken) { _, _ in
+                if botController.isRemoteControlEnabled {
+                    botController.startPollingIfConfigured()
+                }
+            }
+            .onChange(of: forwarder.telegramChatID) { _, _ in
+                if botController.isRemoteControlEnabled {
+                    botController.startPollingIfConfigured()
                 }
             }
         }
