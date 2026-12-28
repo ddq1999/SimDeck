@@ -41,6 +41,12 @@ struct SimDeckBackupSnapshot: Codable {
     var customIMEI: String?
     var smsMessages: [SMSMessage]?
     var callHistory: [VoWiFiCallRecord]?
+    var cardGroupsList: [String]?
+    var cardGroupMap: [String: String]?
+    var cardOrderIDs: [String]?
+    var linkedAccounts: [String: [LinkedAccountItem]]?
+    var smsTemplates: [SMSTemplateItem]?
+    var lpaVaultItems: [LPAVaultItem]?
 }
 
 struct SimDeckBackupDocument: FileDocument {
@@ -69,7 +75,8 @@ enum SimDeckBackupManager {
         smsStore: SMSStore? = nil,
         includeSMS: Bool = false,
         voWiFiManager: VoWiFiManager? = nil,
-        includeCalls: Bool = false
+        includeCalls: Bool = false,
+        includeLPAVault: Bool = false
     ) throws -> Data {
         let cardDTOs: [SimDeckBackupSnapshot.CardDTO] = cards.map { card in
             let bills = card.bills.map {
@@ -116,7 +123,13 @@ enum SimDeckBackupManager {
             maskedCardIDs: CardVisualStore.shared.exportMaskedCardIDs(),
             customIMEI: UserDefaults.standard.string(forKey: customIMEIKey),
             smsMessages: includeSMS ? smsStore?.exportAll() : nil,
-            callHistory: includeCalls ? voWiFiManager?.callHistory : nil
+            callHistory: includeCalls ? voWiFiManager?.callHistory : nil,
+            cardGroupsList: CardOrganizationStore.shared.exportGroupsList(),
+            cardGroupMap: CardOrganizationStore.shared.exportCardGroupMap(),
+            cardOrderIDs: CardOrganizationStore.shared.exportOrderedIDs(),
+            linkedAccounts: LinkedAccountsStore.shared.exportAll(),
+            smsTemplates: SMSTemplateStore.shared.exportAll(),
+            lpaVaultItems: includeLPAVault ? LPAVaultStore.shared.exportAll() : nil
         )
 
         let encoder = JSONEncoder()
@@ -221,6 +234,20 @@ enum SimDeckBackupManager {
         if let imei = snapshot.customIMEI, !imei.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             UserDefaults.standard.set(imei, forKey: customIMEIKey)
         }
+        CardOrganizationStore.shared.mergeAll(
+            groups: snapshot.cardGroupsList,
+            cardGroupMap: snapshot.cardGroupMap,
+            orderedIDs: snapshot.cardOrderIDs
+        )
+        if let accounts = snapshot.linkedAccounts {
+            LinkedAccountsStore.shared.mergeAll(accounts)
+        }
+        if let templates = snapshot.smsTemplates {
+            SMSTemplateStore.shared.mergeAll(templates)
+        }
+        if let vaultItems = snapshot.lpaVaultItems {
+            LPAVaultStore.shared.mergeAll(vaultItems)
+        }
 
         var addedSMS = 0
         if let incomingSMS = snapshot.smsMessages, let smsStore {
@@ -256,6 +283,7 @@ struct SimDeckBackupSheet: View {
     @State private var showImporter = false
     @State private var includeSMS = true
     @State private var includeCalls = true
+    @State private var includeLPAVault = false
     @State private var statusMessage: String?
     @State private var isError = false
 
@@ -270,6 +298,9 @@ struct SimDeckBackupSheet: View {
                     LabeledContent("卡片数量", value: "\(cards.count)")
                     LabeledContent("账单记录", value: "\(totalBills)")
                     LabeledContent("保号历史", value: "\(KeepAliveHistoryStore.shared.totalRecordCount())")
+                    LabeledContent("分组 / 绑定账号", value: "\(CardOrganizationStore.shared.allAvailableGroups.count) 组 / \(LinkedAccountsStore.shared.exportAll().values.reduce(0) { $0 + $1.count }) 条")
+                    LabeledContent("短信模板", value: "\(SMSTemplateStore.shared.templates.count)")
+                    LabeledContent("未启用 LPA 激活码", value: "\(LPAVaultStore.shared.items.count)")
                     LabeledContent("短信记录", value: "\(container.voWiFiManager.smsStore.messages.count)")
                     LabeledContent("通话记录", value: "\(container.voWiFiManager.callHistory.count)")
                     LabeledContent("本地备注 / 元数据", value: "\(ProfileMetadataStore.shared.items.count)")
@@ -279,6 +310,7 @@ struct SimDeckBackupSheet: View {
                 Section("备份选项") {
                     Toggle("包含短信记录", isOn: $includeSMS)
                     Toggle("包含通话记录", isOn: $includeCalls)
+                    Toggle("包含未启用 eSIM 激活码库（敏感明文）", isOn: $includeLPAVault)
                 }
 
                 Section {
@@ -289,7 +321,8 @@ struct SimDeckBackupSheet: View {
                                 smsStore: container.voWiFiManager.smsStore,
                                 includeSMS: includeSMS,
                                 voWiFiManager: container.voWiFiManager,
-                                includeCalls: includeCalls
+                                includeCalls: includeCalls,
+                                includeLPAVault: includeLPAVault
                             )
                             exportDoc = SimDeckBackupDocument(data: data)
                             showExporter = true

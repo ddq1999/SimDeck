@@ -162,7 +162,7 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func stopRecording() {
+    func stopRecording(finalTranscript: String = "", finalTranslation: String = "") {
         stateLock.lock()
         guard recordingFlag else {
             stateLock.unlock()
@@ -170,6 +170,9 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         }
         recordingFlag = false
         stateLock.unlock()
+
+        let savedTranscript = finalTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedTranslation = finalTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task { @MainActor [weak self] in
             self?.durationTimer?.invalidate()
@@ -194,7 +197,9 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
                 createdAt: self.activeStart,
                 durationSeconds: duration,
                 fileName: url.lastPathComponent,
-                sampleRate: self.activeSampleRate
+                sampleRate: self.activeSampleRate,
+                transcript: savedTranscript,
+                translation: savedTranslation
             )
 
             self.activeHandle = nil

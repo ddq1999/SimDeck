@@ -125,6 +125,31 @@ final class CardOrganizationStore: ObservableObject {
         UserDefaults.standard.set(orderedCardIDs, forKey: Keys.orderedIDs)
     }
 
+    func exportGroupsList() -> [String] { groups }
+    func exportCardGroupMap() -> [String: String] { cardGroups }
+    func exportOrderedIDs() -> [String] { orderedCardIDs }
+
+    func mergeAll(groups incomingGroups: [String]?, cardGroupMap: [String: String]?, orderedIDs: [String]?) {
+        if let incomingGroups {
+            for g in incomingGroups where !g.isEmpty && !groups.contains(g) {
+                groups.append(g)
+            }
+            saveGroups()
+        }
+        if let cardGroupMap {
+            for (k, v) in cardGroupMap where !v.isEmpty && cardGroups[k] == nil {
+                cardGroups[k] = v
+                if !groups.contains(v) { groups.append(v) }
+            }
+            saveGroups()
+            saveCardGroups()
+        }
+        if let orderedIDs, orderedCardIDs.isEmpty && !orderedIDs.isEmpty {
+            orderedCardIDs = orderedIDs
+            UserDefaults.standard.set(orderedCardIDs, forKey: Keys.orderedIDs)
+        }
+    }
+
     private func saveGroups() {
         UserDefaults.standard.set(groups, forKey: Keys.groups)
     }

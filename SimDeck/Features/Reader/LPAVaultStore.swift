@@ -95,6 +95,23 @@ final class LPAVaultStore: ObservableObject {
         save()
     }
 
+    func exportAll() -> [LPAVaultItem] {
+        items
+    }
+
+    func mergeAll(_ incoming: [LPAVaultItem]) {
+        let existingIDs = Set(items.map(\.id))
+        var changed = false
+        for item in incoming where !existingIDs.contains(item.id) {
+            items.append(item)
+            changed = true
+        }
+        if changed {
+            items.sort { $0.createdAt > $1.createdAt }
+            save()
+        }
+    }
+
     private func load() {
         guard let raw = keychain.get(for: account),
               let data = raw.data(using: .utf8),

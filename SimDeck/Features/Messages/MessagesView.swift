@@ -9,10 +9,12 @@ struct MessagesView: View {
     @ObservedObject private var botController = TelegramBotController.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
+    @ObservedObject private var templateStore = SMSTemplateStore.shared
 
     @State private var searchText = ""
     @State private var showingCompose = false
     @State private var showingForwardSheet = false
+    @State private var showingTemplates = false
     @State private var recipient = ""
     @State private var draftText = ""
     @State private var quickReplyConv: SMSConversation?
@@ -250,6 +252,9 @@ struct MessagesView: View {
             .sheet(isPresented: $showingForwardSheet) {
                 SMSForwardSettingsSheet()
             }
+            .sheet(isPresented: $showingTemplates) {
+                SMSTemplateManagerSheet()
+            }
             .sheet(item: $quickReplyConv) { conv in
                 let lineBadge = metadataStore.lineBadge(
                     forPhoneNumber: conv.recipient,
@@ -265,6 +270,23 @@ struct MessagesView: View {
                             }
                             TextEditor(text: $quickReplyText)
                                 .frame(minHeight: 110)
+                            if !templateStore.templates.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(templateStore.templates) { tpl in
+                                            Button(tpl.title) {
+                                                quickReplyText = tpl.body
+                                            }
+                                            .font(.caption.weight(.medium))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.accentColor.opacity(0.10))
+                                            .clipShape(Capsule())
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
                         }
                     }
                     .navigationTitle("快捷回复")
@@ -298,6 +320,38 @@ struct MessagesView: View {
                         Section("内容") {
                             TextEditor(text: $draftText)
                                 .frame(minHeight: 120)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(templateStore.templates) { tpl in
+                                        Button(tpl.title) {
+                                            draftText = tpl.body
+                                            if recipient.trimmingCharacters(in: .whitespaces).isEmpty && !tpl.suggestedRecipient.isEmpty {
+                                                recipient = tpl.suggestedRecipient
+                                            }
+                                        }
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.accentColor.opacity(0.10))
+                                        .clipShape(Capsule())
+                                    }
+                                    Button {
+                                        showingCompose = false
+                                        Task { @MainActor in
+                                            try? await Task.sleep(nanoseconds: 250_000_000)
+                                            showingTemplates = true
+                                        }
+                                    } label: {
+                                        Label("管理", systemImage: "slider.horizontal.3")
+                                            .font(.caption.weight(.medium))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(.tertiarySystemFill))
+                                            .clipShape(Capsule())
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
                             Text("纯英文使用 GSM-7（最多 160 字符）；含中文自动使用 UCS-2（最多 70 字）。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

@@ -72,6 +72,24 @@ final class LinkedAccountsStore: ObservableObject {
         save()
     }
 
+    func exportAll() -> [String: [LinkedAccountItem]] {
+        storage
+    }
+
+    func mergeAll(_ incoming: [String: [LinkedAccountItem]]) {
+        var changed = false
+        for (cardKey, items) in incoming {
+            var current = storage[cardKey] ?? []
+            let existingIDs = Set(current.map(\.id))
+            for item in items where !existingIDs.contains(item.id) {
+                current.append(item)
+                changed = true
+            }
+            storage[cardKey] = current
+        }
+        if changed { save() }
+    }
+
     private func save() {
         if let data = try? JSONEncoder().encode(storage) {
             UserDefaults.standard.set(data, forKey: key)

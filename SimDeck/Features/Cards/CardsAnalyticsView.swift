@@ -515,7 +515,16 @@ struct CardsAnalyticsView: View {
                         }
 
                         // Recent bill list
-                        sectionHeader("明细记录 (\(filteredBills.count))")
+                        HStack {
+                            sectionHeader("明细记录 (\(filteredBills.count))")
+                            Spacer()
+                            if let csvURL = makeBillsCSVFile() {
+                                ShareLink(item: csvURL) {
+                                    Label("导出 CSV", systemImage: "square.and.arrow.up")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                        }
                         VStack(spacing: 8) {
                             ForEach(filteredBills, id: \.bill.id) { item in
                                 HStack(spacing: 12) {
@@ -547,5 +556,31 @@ struct CardsAnalyticsView: View {
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 2)
+    }
+
+    private func makeBillsCSVFile() -> URL? {
+        guard !filteredBills.isEmpty else { return nil }
+        func esc(_ s: String) -> String {
+            let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\""
+        }
+        let fmt = ISO8601DateFormatter()
+        var lines = ["日期,卡片昵称,运营商,国家,项目,金额,币种,备注"]
+        for item in filteredBills {
+            lines.append([
+                esc(fmt.string(from: item.bill.date)),
+                esc(item.card.nickname),
+                esc(item.card.carrier),
+                esc(item.card.countryCode),
+                esc(item.bill.title),
+                String(format: "%.2f", item.bill.amount),
+                esc(item.bill.currency),
+                esc(item.bill.notes)
+            ].joined(separator: ","))
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("SimDeck_Bills.csv")
+        let csvText = "\u{FEFF}" + lines.joined(separator: "\n")
+        try? csvText.data(using: .utf8)?.write(to: url, options: .atomic)
+        return url
     }
 }

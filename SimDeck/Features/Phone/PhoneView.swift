@@ -101,7 +101,10 @@ struct PhoneView: View {
                 if !active {
                     showInCallDTMF = false
                     dtmfInput = ""
-                    callRecorder.stopRecording()
+                    callRecorder.stopRecording(
+                        finalTranscript: callTranslator.liveTranscript,
+                        finalTranslation: callTranslator.liveTranslation
+                    )
                     callTranslator.stopLive()
                 }
             }
@@ -255,7 +258,10 @@ struct PhoneView: View {
             HStack(spacing: 12) {
                 Button {
                     if callRecorder.isRecording {
-                        callRecorder.stopRecording()
+                        callRecorder.stopRecording(
+                            finalTranscript: callTranslator.liveTranscript,
+                            finalTranslation: callTranslator.liveTranslation
+                        )
                     } else {
                         let peer = voWiFiManager.callState.remoteNumber.isEmpty ? dialedNumber : voWiFiManager.callState.remoteNumber
                         callRecorder.startRecording(phoneNumber: peer)
