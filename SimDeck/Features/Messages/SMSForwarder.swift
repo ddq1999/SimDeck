@@ -1,6 +1,68 @@
 import Foundation
 import SwiftUI
 
+struct TelegramBotConfig: Identifiable, Codable, Equatable {
+    let id: UUID
+    var name: String
+    var botToken: String
+    /// Single Chat ID or multiple Chat IDs separated by commas/spaces.
+    var chatIDsRaw: String
+    var forwardEnabled: Bool
+    var remoteControlEnabled: Bool
+    var remoteSMSEnabled: Bool
+
+    init(
+        id: UUID = UUID(),
+        name: String = "",
+        botToken: String = "",
+        chatIDsRaw: String = "",
+        forwardEnabled: Bool = true,
+        remoteControlEnabled: Bool = false,
+        remoteSMSEnabled: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.botToken = botToken
+        self.chatIDsRaw = chatIDsRaw
+        self.forwardEnabled = forwardEnabled
+        self.remoteControlEnabled = remoteControlEnabled
+        self.remoteSMSEnabled = remoteSMSEnabled
+    }
+
+    var trimmedToken: String {
+        botToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var parsedChatIDs: [String] {
+        let separators = CharacterSet(charactersIn: ",，;\n\t ")
+        var result: [String] = []
+        for part in chatIDsRaw.components(separatedBy: separators) {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !result.contains(trimmed) {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    var displayName: String {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !n.isEmpty { return n }
+        let t = trimmedToken
+        return t.count >= 6 ? "Bot ••••\(t.suffix(6))" : "未命名 Bot"
+    }
+
+    var maskedToken: String {
+        let t = trimmedToken
+        guard t.count > 10 else { return t.isEmpty ? "未填写" : "••••" }
+        return "\(t.prefix(4))••••\(t.suffix(4))"
+    }
+
+    var isValid: Bool {
+        !trimmedToken.isEmpty && !parsedChatIDs.isEmpty
+    }
+}
+
 struct SMSForwardLogEntry: Identifiable, Codable {
     let id: UUID
     let timestamp: Date
@@ -30,14 +92,11 @@ final class SMSForwarder: ObservableObject {
     @Published var barkURL: String {
         didSet { saveSecret(barkURL, account: Keys.barkURL) }
     }
-    @Published var telegramEnabled: Bool {
-        didSet { UserDefaults.standard.set(telegramEnabled, forKey: Keys.telegramEnabled) }
-    }
-    @Published var telegramBotToken: String {
-        didSet { saveSecret(telegramBotToken, account: Keys.telegramBotToken) }
-    }
-    @Published var telegramChatID: String {
-        didSet { saveSecret(telegramChatID, account: Keys.telegramChatID) }
+    @Published var telegramBots: [TelegramBotConfig] {
+        didSet {
+            saveTelegramBots()
+            TelegramBotController.shared.syncWithConfigs()
+        }
     }
     @Published var webhookEnabled: Bool {
         didSet { UserDefaults.standard.set(webhookEnabled, forKey: Keys.webhookEnabled) }
@@ -57,9 +116,12 @@ final class SMSForwarder: ObservableObject {
         static let isEnabled = "simdeck.smsfwd.enabled"
         static let barkEnabled = "simdeck.smsfwd.bark.enabled"
         static let barkURL = "bark.url"
-        static let telegramEnabled = "simdeck.smsfwd.tg.enabled"
-        static let telegramBotToken = "tg.token"
-        static let telegramChatID = "tg.chat_id"
+        static let legacyTelegramEnabled = "simdeck.smsfwd.tg.enabled"
+        static let legacyTelegramBotToken = "tg.token"
+        static let legacyTelegramChatID = "tg.chat_id"
+        static let legacyRemoteEnabled = "simdeck.tgbot.remote_enabled"
+        static let legacyRemoteSMSEnabled = "simdeck.tgbot.remote_sms_enabled"
+        static let telegramConfigs = "tg.configs.v2"
         static let webhookEnabled = "simdeck.smsfwd.webhook.enabled"
         static let webhookURL = "webhook.url"
         static let webhookBearerToken = "webhook.token"
@@ -70,7 +132,7 @@ final class SMSForwarder: ObservableObject {
         guard isEnabled else { return 0 }
         var n = 0
         if barkEnabled && !trimmed(barkURL).isEmpty { n += 1 }
-        if telegramEnabled && !trimmed(telegramBotToken).isEmpty && !trimmed(telegramChatID).isEmpty { n += 1 }
+        n += telegramBots.filter { $0.forwardEnabled && $0.isValid }.count
         if webhookEnabled && !trimmed(webhookURL).isEmpty { n += 1 }
         return n
     }
@@ -78,17 +140,53 @@ final class SMSForwarder: ObservableObject {
     private init() {
         isEnabled = UserDefaults.standard.bool(forKey: Keys.isEnabled)
         barkEnabled = UserDefaults.standard.bool(forKey: Keys.barkEnabled)
-        telegramEnabled = UserDefaults.standard.bool(forKey: Keys.telegramEnabled)
         webhookEnabled = UserDefaults.standard.bool(forKey: Keys.webhookEnabled)
         barkURL = keychain.get(for: Keys.barkURL) ?? ""
-        telegramBotToken = keychain.get(for: Keys.telegramBotToken) ?? ""
-        telegramChatID = keychain.get(for: Keys.telegramChatID) ?? ""
         webhookURL = keychain.get(for: Keys.webhookURL) ?? ""
         webhookBearerToken = keychain.get(for: Keys.webhookBearerToken) ?? ""
+
+        if let raw = keychain.get(for: Keys.telegramConfigs),
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([TelegramBotConfig].self, from: data) {
+            telegramBots = decoded
+        } else {
+            // One-time seamless migration from legacy single Telegram Bot config
+            let legacyToken = keychain.get(for: Keys.legacyTelegramBotToken) ?? ""
+            let legacyChatID = keychain.get(for: Keys.legacyTelegramChatID) ?? ""
+            if !legacyToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+               !legacyChatID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let migrated = TelegramBotConfig(
+                    name: "默认 Telegram Bot",
+                    botToken: legacyToken,
+                    chatIDsRaw: legacyChatID,
+                    forwardEnabled: UserDefaults.standard.bool(forKey: Keys.legacyTelegramEnabled),
+                    remoteControlEnabled: UserDefaults.standard.bool(forKey: Keys.legacyRemoteEnabled),
+                    remoteSMSEnabled: UserDefaults.standard.bool(forKey: Keys.legacyRemoteSMSEnabled)
+                )
+                telegramBots = [migrated]
+                saveTelegramBots()
+            } else {
+                telegramBots = []
+            }
+        }
+
         if let data = UserDefaults.standard.data(forKey: Keys.logs),
            let decoded = try? JSONDecoder().decode([SMSForwardLogEntry].self, from: data) {
             logs = decoded
         }
+    }
+
+    func addTelegramBot(_ config: TelegramBotConfig) {
+        telegramBots.append(config)
+    }
+
+    func updateTelegramBot(_ config: TelegramBotConfig) {
+        guard let idx = telegramBots.firstIndex(where: { $0.id == config.id }) else { return }
+        telegramBots[idx] = config
+    }
+
+    func deleteTelegramBot(id: UUID) {
+        telegramBots.removeAll { $0.id == id }
     }
 
     func forwardIfEnabled(message: SMSMessage) {
@@ -130,11 +228,16 @@ final class SMSForwarder: ObservableObject {
             summaries.append("Bark: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
         }
 
-        if (isEnabled || forceSend), telegramEnabled, !trimmed(telegramBotToken).isEmpty, !trimmed(telegramChatID).isEmpty {
+        if isEnabled || forceSend {
             let text = "\(title)\n\n\(message.body)"
-            let res = await sendTelegram(text: text)
-            appendLog(channel: "Telegram", succeeded: res.ok, summary: res.detail)
-            summaries.append("Telegram: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
+            for bot in telegramBots where bot.forwardEnabled && bot.isValid {
+                for chatID in bot.parsedChatIDs {
+                    let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text)
+                    let label = "TG(\(bot.displayName)→\(chatID.suffix(4)))"
+                    appendLog(channel: label, succeeded: res.ok, summary: res.detail)
+                    summaries.append("\(label): \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
+                }
+            }
         }
 
         if (isEnabled || forceSend), webhookEnabled, !trimmed(webhookURL).isEmpty {
@@ -153,7 +256,6 @@ final class SMSForwarder: ObservableObject {
               scheme == "https" || scheme == "http" else {
             return (false, "Bark 地址无效")
         }
-        // Always use POST JSON to base/push if user gave server/key, or direct push endpoint
         if !components.path.hasSuffix("/push") {
             let key = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !key.isEmpty else {
@@ -189,9 +291,7 @@ final class SMSForwarder: ObservableObject {
         }
     }
 
-    private func sendTelegram(text: String) async -> (ok: Bool, detail: String) {
-        let token = trimmed(telegramBotToken)
-        let chatID = trimmed(telegramChatID)
+    private func sendTelegram(token: String, chatID: String, text: String) async -> (ok: Bool, detail: String) {
         guard let url = URL(string: "https://api.telegram.org/bot\(token)/sendMessage") else {
             return (false, "Bot Token 格式无效")
         }
@@ -260,6 +360,13 @@ final class SMSForwarder: ObservableObject {
         }
     }
 
+    private func saveTelegramBots() {
+        if let encoded = try? JSONEncoder().encode(telegramBots),
+           let str = String(data: encoded, encoding: .utf8) {
+            keychain.set(str, for: Keys.telegramConfigs)
+        }
+    }
+
     private func saveSecret(_ value: String, account: String) {
         let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if v.isEmpty {
@@ -280,6 +387,8 @@ struct SMSForwardSettingsSheet: View {
     @ObservedObject private var botController = TelegramBotController.shared
     @State private var isTesting = false
     @State private var testResult: String?
+    @State private var showingAddBot = false
+    @State private var editingBot: TelegramBotConfig?
 
     var body: some View {
         NavigationStack {
@@ -290,46 +399,63 @@ struct SMSForwardSettingsSheet: View {
                     Text("收到新短信后按原文转发至下方已启用的渠道（不做自动提码）。所有密钥仅保存在本机 Keychain，不会写入普通备份。")
                 }
 
-                Section("Bark") {
-                    Toggle("启用 Bark", isOn: $forwarder.barkEnabled)
-                    if forwarder.barkEnabled {
-                        TextField("https://api.day.app/你的Key", text: $forwarder.barkURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                    }
-                }
-
-                Section("Telegram Bot") {
-                    Toggle("启用 Telegram Bot 转发", isOn: $forwarder.telegramEnabled)
-                    SecureField("Bot Token", text: $forwarder.telegramBotToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Chat ID（白名单）", text: $forwarder.telegramChatID)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-
                 Section {
-                    Toggle("允许 TG 远程切卡与拉起 VoWiFi", isOn: $botController.isRemoteControlEnabled)
-                    if botController.isRemoteControlEnabled {
-                        Toggle("允许 TG 远程发短信（/sms）", isOn: $botController.isRemoteSMSEnabled)
-                        HStack {
-                            Text("监听状态")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(botController.isPolling ? Color.green : Color.orange)
-                                    .frame(width: 7, height: 7)
-                                Text(botController.statusText)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                    ForEach(forwarder.telegramBots) { bot in
+                        Button {
+                            editingBot = bot
+                        } label: {
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(bot.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if bot.forwardEnabled {
+                                            SimDeckStatusPill(title: "转发", color: .blue)
+                                        }
+                                        if bot.remoteControlEnabled {
+                                            SimDeckStatusPill(title: "远控", color: .green)
+                                        }
+                                        if bot.remoteControlEnabled && bot.remoteSMSEnabled {
+                                            SimDeckStatusPill(title: "发信", color: .orange)
+                                        }
+                                    }
+                                    Text("Token: \(bot.maskedToken) · \(bot.parsedChatIDs.count) 个 Chat ID")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                    if bot.remoteControlEnabled {
+                                        let st = botController.status(forToken: bot.trimmedToken)
+                                        Text(st)
+                                            .font(.caption2)
+                                            .foregroundStyle(st.contains("在线") ? .green : .orange)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                forwarder.deleteTelegramBot(id: bot.id)
+                            } label: {
+                                Label("删除", systemImage: "trash")
                             }
                         }
-                        if !botController.logs.isEmpty {
-                            ForEach(botController.logs.prefix(6)) { entry in
+                    }
+
+                    Button {
+                        showingAddBot = true
+                    } label: {
+                        Label("添加 Telegram Bot", systemImage: "plus.circle.fill")
+                    }
+
+                    if !botController.logs.isEmpty {
+                        DisclosureGroup("最近远控指令记录 (\(botController.logs.count))") {
+                            ForEach(botController.logs.prefix(8)) { entry in
                                 HStack(spacing: 6) {
                                     Text(entry.command)
                                         .font(.caption2.monospaced().weight(.semibold))
@@ -345,11 +471,22 @@ struct SMSForwardSettingsSheet: View {
                             }
                             .font(.caption)
                         }
+                        .font(.caption.weight(.medium))
                     }
                 } header: {
-                    Text("Telegram 远程控制")
+                    Text("Telegram Bot（支持多组与多 Chat ID）")
                 } footer: {
-                    Text("复用上方 Bot Token 与 Chat ID（严格校验白名单，其他人指令直接忽略）。发送 /menu 即可打开按钮菜单：查状态、切卡、拉/断 VoWiFi；开启远程发信后支持 /sms <号码> <内容>。注意同一 Token 请勿在多台设备同时轮询。")
+                    Text("同一 Bot 可同时用于短信转发和远程控制；多个 Bot Token 会独立轮询，同一 Token 若添加多组会自动合并白名单防冲突（HTTP 409）。发送 /menu 打开快捷按钮。")
+                }
+
+                Section("Bark") {
+                    Toggle("启用 Bark", isOn: $forwarder.barkEnabled)
+                    if forwarder.barkEnabled {
+                        TextField("https://api.day.app/你的Key", text: $forwarder.barkURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                    }
                 }
 
                 Section("自定义 Webhook") {
@@ -424,14 +561,93 @@ struct SMSForwardSettingsSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .onChange(of: forwarder.telegramBotToken) { _, _ in
-                if botController.isRemoteControlEnabled {
-                    botController.startPollingIfConfigured()
+            .sheet(isPresented: $showingAddBot) {
+                TelegramBotConfigEditorSheet(initial: TelegramBotConfig()) { saved in
+                    forwarder.addTelegramBot(saved)
                 }
             }
-            .onChange(of: forwarder.telegramChatID) { _, _ in
-                if botController.isRemoteControlEnabled {
-                    botController.startPollingIfConfigured()
+            .sheet(item: $editingBot) { bot in
+                TelegramBotConfigEditorSheet(initial: bot) { saved in
+                    forwarder.updateTelegramBot(saved)
+                } onDelete: {
+                    forwarder.deleteTelegramBot(id: bot.id)
+                }
+            }
+        }
+    }
+}
+
+private struct TelegramBotConfigEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: TelegramBotConfig
+    let isEditing: Bool
+    let onSave: (TelegramBotConfig) -> Void
+    var onDelete: (() -> Void)? = nil
+
+    init(
+        initial: TelegramBotConfig,
+        onSave: @escaping (TelegramBotConfig) -> Void,
+        onDelete: (() -> Void)? = nil
+    ) {
+        self._draft = State(initialValue: initial)
+        self.isEditing = onDelete != nil
+        self.onSave = onSave
+        self.onDelete = onDelete
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("基本配置") {
+                    TextField("备注名称（如：主力号 / 备用群）", text: $draft.name)
+                    SecureField("Bot Token", text: $draft.botToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Chat ID（多个用逗号分隔）", text: $draft.chatIDsRaw, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                    if !draft.parsedChatIDs.isEmpty {
+                        Text("已识别 \(draft.parsedChatIDs.count) 个白名单 Chat ID")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section {
+                    Toggle("接收短信自动转发", isOn: $draft.forwardEnabled)
+                    Toggle("允许远程切卡与拉起 VoWiFi", isOn: $draft.remoteControlEnabled)
+                    if draft.remoteControlEnabled {
+                        Toggle("允许远程发短信（/sms）", isOn: $draft.remoteSMSEnabled)
+                    }
+                } header: {
+                    Text("权限开关")
+                } footer: {
+                    Text("此 Bot 的远程指令仅接受上方填写的 Chat ID 白名单；其他人发送任何内容都会被静默忽略。")
+                }
+
+                if let onDelete {
+                    Section {
+                        Button("删除此 Bot 配置", role: .destructive) {
+                            onDelete()
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(isEditing ? "编辑 Telegram Bot" : "添加 Telegram Bot")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(draft)
+                        dismiss()
+                    }
+                    .disabled(!draft.isValid)
                 }
             }
         }
