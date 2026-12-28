@@ -18,7 +18,9 @@ struct CardDetailView: View {
     @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @ObservedObject private var orgStore = CardOrganizationStore.shared
+    @ObservedObject private var linkedStore = LinkedAccountsStore.shared
     @State private var showGroupManager = false
+    @State private var showAddLinkedAccount = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -348,6 +350,52 @@ struct CardDetailView: View {
                 }
             }
 
+            Section {
+                let accounts = linkedStore.items(for: card.id)
+                if accounts.isEmpty {
+                    Text("记录该号码绑定的银行、Telegram、PayPal 等服务，防止误销号。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(accounts) { acc in
+                        HStack(spacing: 10) {
+                            Image(systemName: "link.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(acc.service)
+                                    .font(.subheadline.weight(.medium))
+                                let hint = privacyManager.isPrivacyMaskEnabled && !acc.accountHint.isEmpty
+                                    ? privacyManager.maskIdentifier(acc.accountHint, keepPrefix: 2, keepSuffix: 2)
+                                    : acc.accountHint
+                                if !hint.isEmpty || !acc.notes.isEmpty {
+                                    Text([hint, acc.notes].filter { !$0.isEmpty }.joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                linkedStore.delete(id: acc.id, from: card.id)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                Button {
+                    showAddLinkedAccount = true
+                } label: {
+                    Label("添加绑定账号", systemImage: "plus.circle")
+                        .font(.subheadline)
+                }
+            } header: {
+                let count = linkedStore.items(for: card.id).count
+                Text(count > 0 ? "绑定账号备忘 (\(count))" : "绑定账号备忘")
+            }
+
             Section("备注") {
                 TextField("输入备注信息", text: $card.notes, axis: .vertical)
                     .lineLimit(3...6)
@@ -405,6 +453,9 @@ struct CardDetailView: View {
         }
         .sheet(isPresented: $showGroupManager) {
             CardGroupManagerSheet()
+        }
+        .sheet(isPresented: $showAddLinkedAccount) {
+            AddLinkedAccountSheet(cardID: card.id)
         }
     }
 

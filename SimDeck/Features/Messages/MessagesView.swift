@@ -8,6 +8,7 @@ struct MessagesView: View {
     @ObservedObject private var forwarder = SMSForwarder.shared
     @ObservedObject private var botController = TelegramBotController.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var contacts = ContactLookupStore.shared
 
     @State private var searchText = ""
     @State private var showingCompose = false
@@ -103,7 +104,11 @@ struct MessagesView: View {
                                     }
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskIdentifier(conv.peer, keepPrefix: 2, keepSuffix: 2) : conv.peer)
+                                            let contactName = privacyManager.isPrivacyMaskEnabled ? nil : contacts.displayName(forPhoneNumber: conv.peer)
+                                            let displayPeer = privacyManager.isPrivacyMaskEnabled
+                                                ? privacyManager.maskIdentifier(conv.peer, keepPrefix: 2, keepSuffix: 2)
+                                                : (contactName.map { "\($0) (\(conv.peer))" } ?? conv.peer)
+                                            Text(displayPeer)
                                                 .font(.headline)
                                                 .lineLimit(1)
                                             Spacer()
@@ -192,7 +197,17 @@ struct MessagesView: View {
                         }
                     }
                 } header: {
-                    Text("会话 (\(filteredConversations.count))")
+                    HStack {
+                        Text("会话 (\(filteredConversations.count))")
+                        Spacer()
+                        if contacts.authorizationStatus == .notDetermined {
+                            Button("匹配通讯录姓名") {
+                                Task { await contacts.requestAccessAndLoad() }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .textCase(nil)
+                        }
+                    }
                 }
             }
             .navigationTitle("信息")
@@ -328,6 +343,7 @@ private struct SMSThreadView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var contacts = ContactLookupStore.shared
     @State private var replyText = ""
 
     private var threadMessages: [SMSMessage] {
@@ -431,7 +447,11 @@ private struct SMSThreadView: View {
             .padding(.vertical, 10)
             .background(.ultraThinMaterial)
         }
-        .navigationTitle(peer)
+        .navigationTitle(
+            privacyManager.isPrivacyMaskEnabled
+                ? privacyManager.maskIdentifier(peer, keepPrefix: 2, keepSuffix: 2)
+                : (contacts.displayName(forPhoneNumber: peer) ?? peer)
+        )
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

@@ -325,6 +325,46 @@ struct ReaderView: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
+
+                if let freeBytes = usbReader.euiccInfo.freeNonVolatileBytes {
+                    let freeKB = Double(freeBytes) / 1024.0
+                    let profileCount = usbReader.profiles.count
+                    let estTotalKB: Double = {
+                        let usedEst = Double(profileCount) * 40.0
+                        let needed = freeKB + usedEst
+                        if needed <= 512 { return 512 }
+                        if needed <= 1024 { return 1024 }
+                        if needed <= 1536 { return 1536 }
+                        return 2048
+                    }()
+                    let freeRatio = max(0.03, min(1.0, freeKB / estTotalKB))
+                    let barColor: Color = freeKB < 100 ? .red : (freeKB < 300 ? .orange : .green)
+                    let estSlots = max(0, Int(freeKB / 40.0))
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color(.tertiarySystemFill))
+                                Capsule()
+                                    .fill(barColor.gradient)
+                                    .frame(width: geo.size.width * freeRatio)
+                            }
+                        }
+                        .frame(height: 6)
+
+                        HStack {
+                            Text("已有 \(profileCount) 张 Profile · 估算还可写约 \(estSlots) 张")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("参考容量 ~\(Int(estTotalKB)) KB")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
         .padding(14)

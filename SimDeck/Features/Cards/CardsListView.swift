@@ -421,6 +421,7 @@ struct CardsListView: View {
                     container.reminderScheduler.cancelReminder(for: deletedID)
                     CardVisualStore.shared.removeAllData(for: deletedID)
                     CardOrganizationStore.shared.removeCard(id: deletedID)
+                    LinkedAccountsStore.shared.clear(for: deletedID)
                     CarrierIconStore.shared.clearIcon(forKey: deletedID.uuidString)
                     KeepAliveHistoryStore.shared.clear(for: deletedID)
                     modelContext.delete(card)

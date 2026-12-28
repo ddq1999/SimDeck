@@ -4,6 +4,7 @@ struct PhoneView: View {
     @EnvironmentObject private var container: AppContainer
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @ObservedObject private var contacts = ContactLookupStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var dialedNumber: String = ""
@@ -394,6 +395,12 @@ struct PhoneView: View {
                 Text("最近通话")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                if contacts.authorizationStatus == .notDetermined {
+                    Button("匹配通讯录") {
+                        Task { await contacts.requestAccessAndLoad() }
+                    }
+                    .font(.caption)
+                }
                 if !voWiFiManager.callHistory.isEmpty {
                     Button("清空") {
                         voWiFiManager.clearCallHistory()
@@ -420,7 +427,8 @@ struct PhoneView: View {
                                 .foregroundStyle(rec.direction == .missed ? .red : .secondary)
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(rec.number)
+                                let contactName = contacts.displayName(forPhoneNumber: rec.number)
+                                Text(contactName.map { "\($0) · \(rec.number)" } ?? rec.number)
                                     .font(.subheadline.weight(.medium).monospacedDigit())
                                     .foregroundStyle(rec.direction == .missed ? .red : .primary)
                                 Text(recordSubtitle(rec))

@@ -13,8 +13,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.42.0"
-    CURRENT_PROJECT_VERSION: "113"
+    MARKETING_VERSION: "0.43.0"
+    CURRENT_PROJECT_VERSION: "114"
 
 targets:
   SimDeck:
@@ -53,6 +53,7 @@ targets:
         NSCameraUsageDescription: "SimDeck uses the camera when you scan eSIM activation codes or gateway pairing QR codes."
         NSLocalNetworkUsageDescription: "SimDeck connects to card reader gateways and cellular modules on your local network."
         NSMicrophoneUsageDescription: "SimDeck uses the microphone for Wi-Fi Calling voice calls (SIP INVITE + RTP)."
+        NSContactsUsageDescription: "SimDeck uses read-only access to Contacts to display saved names in call history and SMS threads."
         NSFaceIDUsageDescription: "SimDeck uses Face ID to lock access to your SIM cards, messages, and diagnostic data."
         UIBackgroundModes:
           - audio
