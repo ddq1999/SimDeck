@@ -79,6 +79,23 @@ struct SMSForwardLogEntry: Identifiable, Codable {
     }
 }
 
+struct SMSForwardRetryItem: Identifiable, Codable {
+    enum Channel: String, Codable {
+        case bark
+        case telegram
+        case webhook
+    }
+
+    let id: UUID
+    let channel: Channel
+    let botID: UUID?
+    let chatID: String?
+    let title: String
+    let message: SMSMessage
+    var attempt: Int
+    var nextRetryAt: Date
+}
+
 @MainActor
 final class SMSForwarder: ObservableObject {
     static let shared = SMSForwarder()
@@ -108,9 +125,14 @@ final class SMSForwarder: ObservableObject {
         didSet { saveSecret(webhookBearerToken, account: Keys.webhookBearerToken) }
     }
     @Published private(set) var logs: [SMSForwardLogEntry] = []
+    @Published private(set) var pendingRetries: [SMSForwardRetryItem] = []
 
     private let keychain = KeychainStore(service: "com.example.simdeck.smsforwarder")
-    private let maxLogs = 15
+    private let maxLogs = 20
+    private let maxRetries = 3
+    private let maxPendingQueue = 50
+    private let retryDelays: [TimeInterval] = [5, 30, 120]
+    private var retryLoopTask: Task<Void, Never>?
 
     private enum Keys {
         static let isEnabled = "simdeck.smsfwd.enabled"
@@ -126,6 +148,7 @@ final class SMSForwarder: ObservableObject {
         static let webhookURL = "webhook.url"
         static let webhookBearerToken = "webhook.token"
         static let logs = "simdeck.smsfwd.logs.v1"
+        static let retries = "simdeck.smsfwd.retries.v1"
     }
 
     var activeChannelCount: Int {
@@ -150,7 +173,6 @@ final class SMSForwarder: ObservableObject {
            let decoded = try? JSONDecoder().decode([TelegramBotConfig].self, from: data) {
             telegramBots = decoded
         } else {
-            // One-time seamless migration from legacy single Telegram Bot config
             let legacyToken = keychain.get(for: Keys.legacyTelegramBotToken) ?? ""
             let legacyChatID = keychain.get(for: Keys.legacyTelegramChatID) ?? ""
             if !legacyToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
@@ -174,6 +196,13 @@ final class SMSForwarder: ObservableObject {
            let decoded = try? JSONDecoder().decode([SMSForwardLogEntry].self, from: data) {
             logs = decoded
         }
+        if let data = UserDefaults.standard.data(forKey: Keys.retries),
+           let decoded = try? JSONDecoder().decode([SMSForwardRetryItem].self, from: data) {
+            pendingRetries = decoded
+        }
+        if !pendingRetries.isEmpty {
+            ensureRetryLoopRunning()
+        }
     }
 
     func addTelegramBot(_ config: TelegramBotConfig) {
@@ -187,13 +216,15 @@ final class SMSForwarder: ObservableObject {
 
     func deleteTelegramBot(id: UUID) {
         telegramBots.removeAll { $0.id == id }
+        pendingRetries.removeAll { $0.botID == id }
+        saveRetries()
     }
 
     func forwardIfEnabled(message: SMSMessage) {
         guard isEnabled, message.direction == .incoming else { return }
         guard activeChannelCount > 0 else { return }
         Task {
-            await dispatch(message: message)
+            await dispatch(message: message, allowRetry: true)
         }
     }
 
@@ -204,7 +235,7 @@ final class SMSForwarder: ObservableObject {
             direction: .incoming,
             status: "测试"
         )
-        let results = await dispatch(message: sample, forceSend: true)
+        let results = await dispatch(message: sample, forceSend: true, allowRetry: false)
         if results.isEmpty {
             return "请至少启用并填写一个转发渠道"
         }
@@ -216,8 +247,15 @@ final class SMSForwarder: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Keys.logs)
     }
 
+    func clearPendingRetries() {
+        pendingRetries = []
+        saveRetries()
+        retryLoopTask?.cancel()
+        retryLoopTask = nil
+    }
+
     @discardableResult
-    private func dispatch(message: SMSMessage, forceSend: Bool = false) async -> [String] {
+    private func dispatch(message: SMSMessage, forceSend: Bool = false, allowRetry: Bool = true) async -> [String] {
         var summaries: [String] = []
         let lineTag = message.recipientDisplay.isEmpty ? "" : " [\(message.recipientDisplay)]"
         let title = "SimDeck 短信 · \(message.peer)\(lineTag)"
@@ -226,16 +264,36 @@ final class SMSForwarder: ObservableObject {
             let res = await sendBark(title: title, body: message.body)
             appendLog(channel: "Bark", succeeded: res.ok, summary: res.detail)
             summaries.append("Bark: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
+            if !res.ok && res.retryable && allowRetry {
+                enqueueRetry(channel: .bark, botID: nil, chatID: nil, title: title, message: message)
+            }
         }
 
         if isEnabled || forceSend {
             let text = "\(title)\n\n\(message.body)"
+            let replyMarkupForSMS: [String: Any]?
+            if !forceSend, !message.peer.isEmpty, message.peer != "SimDeck" {
+                let shortID = TelegramBotController.shared.registerReplyTarget(peer: message.peer)
+                let shortPeer = message.peer.count > 16 ? String(message.peer.prefix(15)) + "…" : message.peer
+                replyMarkupForSMS = [
+                    "inline_keyboard": [
+                        [["text": "↩️ 回复 \(shortPeer)", "callback_data": "rpl:\(shortID)"]]
+                    ]
+                ]
+            } else {
+                replyMarkupForSMS = nil
+            }
+
             for bot in telegramBots where bot.forwardEnabled && bot.isValid {
+                let markup = (bot.remoteControlEnabled && bot.remoteSMSEnabled) ? replyMarkupForSMS : nil
                 for chatID in bot.parsedChatIDs {
-                    let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text)
+                    let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
                     let label = "TG(\(bot.displayName)→\(chatID.suffix(4)))"
                     appendLog(channel: label, succeeded: res.ok, summary: res.detail)
                     summaries.append("\(label): \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
+                    if !res.ok && res.retryable && allowRetry {
+                        enqueueRetry(channel: .telegram, botID: bot.id, chatID: chatID, title: title, message: message)
+                    }
                 }
             }
         }
@@ -244,25 +302,117 @@ final class SMSForwarder: ObservableObject {
             let res = await sendWebhook(message: message)
             appendLog(channel: "Webhook", succeeded: res.ok, summary: res.detail)
             summaries.append("Webhook: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
+            if !res.ok && res.retryable && allowRetry {
+                enqueueRetry(channel: .webhook, botID: nil, chatID: nil, title: title, message: message)
+            }
         }
 
         return summaries
     }
 
-    private func sendBark(title: String, body: String) async -> (ok: Bool, detail: String) {
+    private func enqueueRetry(channel: SMSForwardRetryItem.Channel, botID: UUID?, chatID: String?, title: String, message: SMSMessage) {
+        let item = SMSForwardRetryItem(
+            id: UUID(),
+            channel: channel,
+            botID: botID,
+            chatID: chatID,
+            title: title,
+            message: message,
+            attempt: 0,
+            nextRetryAt: Date().addingTimeInterval(retryDelays[0])
+        )
+        pendingRetries.append(item)
+        if pendingRetries.count > maxPendingQueue {
+            pendingRetries.removeFirst(pendingRetries.count - maxPendingQueue)
+        }
+        saveRetries()
+        ensureRetryLoopRunning()
+    }
+
+    private func ensureRetryLoopRunning() {
+        guard retryLoopTask == nil else { return }
+        retryLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                if self.pendingRetries.isEmpty { break }
+                await self.processDueRetries()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+            await MainActor.run {
+                self?.retryLoopTask = nil
+            }
+        }
+    }
+
+    private func processDueRetries() async {
+        let now = Date()
+        let due = pendingRetries.filter { $0.nextRetryAt <= now }
+        guard !due.isEmpty else { return }
+
+        for item in due {
+            guard let idx = pendingRetries.firstIndex(where: { $0.id == item.id }) else { continue }
+            let nextAttempt = item.attempt + 1
+            let res: (ok: Bool, retryable: Bool, detail: String)
+            let channelLabel: String
+
+            switch item.channel {
+            case .bark:
+                channelLabel = "Bark(重试#\(nextAttempt))"
+                res = await sendBark(title: item.title, body: item.message.body)
+            case .telegram:
+                guard let botID = item.botID,
+                      let chatID = item.chatID,
+                      let bot = telegramBots.first(where: { $0.id == botID }),
+                      bot.isValid else {
+                    pendingRetries.remove(at: idx)
+                    saveRetries()
+                    continue
+                }
+                channelLabel = "TG(\(bot.displayName) 重试#\(nextAttempt))"
+                let text = "\(item.title)\n\n\(item.message.body)"
+                let markup: [String: Any]?
+                if bot.remoteControlEnabled && bot.remoteSMSEnabled && !item.message.peer.isEmpty {
+                    let shortID = TelegramBotController.shared.registerReplyTarget(peer: item.message.peer)
+                    let shortPeer = item.message.peer.count > 16 ? String(item.message.peer.prefix(15)) + "…" : item.message.peer
+                    markup = ["inline_keyboard": [[["text": "↩️ 回复 \(shortPeer)", "callback_data": "rpl:\(shortID)"]]]]
+                } else {
+                    markup = nil
+                }
+                res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
+            case .webhook:
+                channelLabel = "Webhook(重试#\(nextAttempt))"
+                res = await sendWebhook(message: item.message)
+            }
+
+            appendLog(channel: channelLabel, succeeded: res.ok, summary: res.detail)
+
+            if res.ok || !res.retryable || nextAttempt >= maxRetries {
+                if let currentIdx = pendingRetries.firstIndex(where: { $0.id == item.id }) {
+                    pendingRetries.remove(at: currentIdx)
+                }
+            } else if let currentIdx = pendingRetries.firstIndex(where: { $0.id == item.id }) {
+                pendingRetries[currentIdx].attempt = nextAttempt
+                let delay = retryDelays[min(nextAttempt, retryDelays.count - 1)]
+                pendingRetries[currentIdx].nextRetryAt = Date().addingTimeInterval(delay)
+            }
+            saveRetries()
+        }
+    }
+
+    private func sendBark(title: String, body: String) async -> (ok: Bool, retryable: Bool, detail: String) {
         let base = trimmed(barkURL).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard var components = URLComponents(string: base),
               let scheme = components.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
-            return (false, "Bark 地址无效")
+            return (false, false, "Bark 地址无效")
         }
         if !components.path.hasSuffix("/push") {
             let key = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !key.isEmpty else {
-                return (false, "请填写含 Key 的完整 Bark 地址")
+                return (false, false, "请填写含 Key 的完整 Bark 地址")
             }
             components.path = "/push"
-            guard let url = components.url else { return (false, "URL 构建失败") }
+            guard let url = components.url else { return (false, false, "URL 构建失败") }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = 12
@@ -276,7 +426,7 @@ final class SMSForwarder: ObservableObject {
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
             return await execute(req)
         } else {
-            guard let url = components.url else { return (false, "URL 构建失败") }
+            guard let url = components.url else { return (false, false, "URL 构建失败") }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = 12
@@ -291,28 +441,31 @@ final class SMSForwarder: ObservableObject {
         }
     }
 
-    private func sendTelegram(token: String, chatID: String, text: String) async -> (ok: Bool, detail: String) {
+    private func sendTelegram(token: String, chatID: String, text: String, replyMarkup: [String: Any]?) async -> (ok: Bool, retryable: Bool, detail: String) {
         guard let url = URL(string: "https://api.telegram.org/bot\(token)/sendMessage") else {
-            return (false, "Bot Token 格式无效")
+            return (false, false, "Bot Token 格式无效")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 12
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "chat_id": chatID,
             "text": text,
             "disable_web_page_preview": true
         ]
+        if let replyMarkup {
+            payload["reply_markup"] = replyMarkup
+        }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         return await execute(req)
     }
 
-    private func sendWebhook(message: SMSMessage) async -> (ok: Bool, detail: String) {
+    private func sendWebhook(message: SMSMessage) async -> (ok: Bool, retryable: Bool, detail: String) {
         guard let url = URL(string: trimmed(webhookURL)),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
-            return (false, "Webhook URL 无效")
+            return (false, false, "Webhook URL 无效")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -335,18 +488,19 @@ final class SMSForwarder: ObservableObject {
         return await execute(req)
     }
 
-    private func execute(_ request: URLRequest) async -> (ok: Bool, detail: String) {
+    private func execute(_ request: URLRequest) async -> (ok: Bool, retryable: Bool, detail: String) {
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {
-                return (false, "无 HTTP 响应")
+                return (false, true, "无 HTTP 响应")
             }
             if (200...299).contains(http.statusCode) {
-                return (true, "HTTP \(http.statusCode)")
+                return (true, false, "HTTP \(http.statusCode)")
             }
-            return (false, "HTTP \(http.statusCode)")
+            let retryable = http.statusCode == 429 || (500...599).contains(http.statusCode)
+            return (false, retryable, "HTTP \(http.statusCode)")
         } catch {
-            return (false, error.localizedDescription)
+            return (false, true, error.localizedDescription)
         }
     }
 
@@ -357,6 +511,12 @@ final class SMSForwarder: ObservableObject {
         }
         if let encoded = try? JSONEncoder().encode(logs) {
             UserDefaults.standard.set(encoded, forKey: Keys.logs)
+        }
+    }
+
+    private func saveRetries() {
+        if let encoded = try? JSONEncoder().encode(pendingRetries) {
+            UserDefaults.standard.set(encoded, forKey: Keys.retries)
         }
     }
 
@@ -395,8 +555,21 @@ struct SMSForwardSettingsSheet: View {
             Form {
                 Section {
                     Toggle("启用短信自动转发", isOn: $forwarder.isEnabled)
+                    if !forwarder.pendingRetries.isEmpty {
+                        HStack {
+                            Label("待重试队列：\(forwarder.pendingRetries.count) 条", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("清空") {
+                                forwarder.clearPendingRetries()
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                        }
+                    }
                 } footer: {
-                    Text("收到新短信后按原文转发至下方已启用的渠道（不做自动提码）。所有密钥仅保存在本机 Keychain，不会写入普通备份。")
+                    Text("收到新短信后按原文转发（不做自动提码）。网络超时或 HTTP 5xx/429 会自动退避重试最多 3 次。密钥仅保存在本机 Keychain。")
                 }
 
                 Section {
@@ -476,7 +649,19 @@ struct SMSForwardSettingsSheet: View {
                 } header: {
                     Text("Telegram Bot（支持多组与多 Chat ID）")
                 } footer: {
-                    Text("同一 Bot 可同时用于短信转发和远程控制；多个 Bot Token 会独立轮询，同一 Token 若添加多组会自动合并白名单防冲突（HTTP 409）。发送 /menu 打开快捷按钮。")
+                    Text("开启「发信」后，转发到 TG 的短信会自动附带「↩️ 回复」按钮，点击即可直接输入正文回复。同一 Token 多组配置会自动合并白名单防 409 冲突。")
+                }
+
+                Section("挂机监控通知（Telegram）") {
+                    Toggle("读卡器插拔/掉线提醒", isOn: $botController.readerAlertEnabled)
+                    Toggle("每日心跳日报", isOn: $botController.dailyHeartbeatEnabled)
+                    if botController.dailyHeartbeatEnabled {
+                        Picker("日报发送时间", selection: $botController.dailyHeartbeatHour) {
+                            ForEach(0..<24, id: \.self) { h in
+                                Text(String(format: "%02d:00", h)).tag(h)
+                            }
+                        }
+                    }
                 }
 
                 Section("Bark") {
@@ -619,7 +804,7 @@ private struct TelegramBotConfigEditorSheet: View {
                     Toggle("接收短信自动转发", isOn: $draft.forwardEnabled)
                     Toggle("允许远程切卡与拉起 VoWiFi", isOn: $draft.remoteControlEnabled)
                     if draft.remoteControlEnabled {
-                        Toggle("允许远程发短信（/sms）", isOn: $draft.remoteSMSEnabled)
+                        Toggle("允许远程发短信（含快捷回复）", isOn: $draft.remoteSMSEnabled)
                     }
                 } header: {
                     Text("权限开关")
