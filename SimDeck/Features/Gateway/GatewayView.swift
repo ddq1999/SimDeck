@@ -32,7 +32,7 @@ struct GatewayView: View {
                                 .font(.subheadline.weight(.semibold))
                             Text(localServer.statusText)
                                 .font(.caption)
-                                .foregroundStyle(localServer.isRunning ? .green : (localServer.statusText.contains("失败") ? .red : .secondary))
+                                .foregroundStyle(localServer.isRunning ? Color.green : (localServer.statusText.contains("失败") ? Color.red : Color.secondary))
                         }
                         Spacer()
                         if localServer.isStarting {

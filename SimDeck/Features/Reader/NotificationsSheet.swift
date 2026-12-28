@@ -101,7 +101,7 @@ struct NotificationsSheet: View {
                             Task { await usbReader.sendNotification(item) }
                         } label: {
                             Image(systemName: "paperplane")
-                                .foregroundStyle(anyBusy ? .secondary : .blue)
+                                .foregroundStyle(anyBusy ? Color.secondary : Color.blue)
                         }
                         .buttonStyle(.plain)
                         .disabled(anyBusy)
@@ -110,7 +110,7 @@ struct NotificationsSheet: View {
                         Task { await usbReader.removeNotification(item) }
                     } label: {
                         Image(systemName: "trash")
-                            .foregroundStyle(anyBusy ? .secondary : .red)
+                            .foregroundStyle(anyBusy ? Color.secondary : Color.red)
                     }
                     .buttonStyle(.plain)
                     .disabled(anyBusy)
