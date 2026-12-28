@@ -31,17 +31,22 @@ final class ReminderScheduler {
         }
         guard granted else { return }
 
-        guard let fireDate = Calendar.current.date(
+        guard let rawFireDay = Calendar.current.date(
             byAdding: .day,
             value: -max(0, card.reminderLeadDays),
             to: expiry
-        ), fireDate > Date() else {
+        ) else {
             return
         }
 
-        var components = Calendar.current.dateComponents([.year, .month, .day], from: fireDate)
+        var components = Calendar.current.dateComponents([.year, .month, .day], from: rawFireDay)
         components.hour = 9
         components.minute = 0
+        components.second = 0
+
+        guard let scheduledDate = Calendar.current.date(from: components), scheduledDate > Date() else {
+            return
+        }
 
         let content = UNMutableNotificationContent()
         content.title = "SIM 保号提醒：\(card.nickname)"
@@ -50,7 +55,11 @@ final class ReminderScheduler {
 
         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-        try? await center.add(request)
+        do {
+            try await center.add(request)
+        } catch {
+            print("[ReminderScheduler] Failed to schedule reminder for \(card.id): \(error.localizedDescription)")
+        }
     }
 
     func cancelReminder(for cardID: UUID) {

@@ -146,6 +146,17 @@ enum SimDeckBackupManager {
         let addedCalls: Int
     }
 
+    enum BackupError: LocalizedError {
+        case unsupportedSchema(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedSchema(let version):
+                return "不支持的备份格式版本（schemaVersion=\(version)），请更新 SimDeck 后重试。"
+            }
+        }
+    }
+
     static func importBackup(
         data: Data,
         modelContext: ModelContext,
@@ -158,16 +169,33 @@ enum SimDeckBackupManager {
         decoder.dateDecodingStrategy = .iso8601
         let snapshot = try decoder.decode(SimDeckBackupSnapshot.self, from: data)
 
+        guard snapshot.schemaVersion >= 1 && snapshot.schemaVersion <= 1 else {
+            throw BackupError.unsupportedSchema(snapshot.schemaVersion)
+        }
+
+        // Perform SwiftData mutations in an isolated context and explicitly save before mutating auxiliary stores
+        let importContext = ModelContext(modelContext.container)
+        importContext.autosaveEnabled = false
+        let fetchedExisting = try importContext.fetch(FetchDescriptor<SimCardRecord>())
+
         var addedCards = 0
         var updatedCards = 0
         var addedBills = 0
-        var cardsByID: [UUID: SimCardRecord] = Dictionary(uniqueKeysWithValues: existingCards.map { ($0.id, $0) })
+        var idMap: [UUID: UUID] = [:]
+        var cardsByID: [UUID: SimCardRecord] = Dictionary(uniqueKeysWithValues: fetchedExisting.map { ($0.id, $0) })
+        var cardsByICCID: [String: SimCardRecord] = [:]
+        for card in fetchedExisting {
+            let clean = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty, cardsByICCID[clean] == nil {
+                cardsByICCID[clean] = card
+            }
+        }
+
+        var cardsToRemind: [SimCardRecord] = []
 
         for dto in snapshot.cards {
             let cleanICCID = dto.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matched = cardsByID[dto.id] ?? existingCards.first {
-                !cleanICCID.isEmpty && $0.iccid.trimmingCharacters(in: .whitespacesAndNewlines) == cleanICCID
-            }
+            let matched = cardsByID[dto.id] ?? (cleanICCID.isEmpty ? nil : cardsByICCID[cleanICCID])
 
             let target: SimCardRecord
             if let existing = matched {
@@ -200,10 +228,18 @@ enum SimDeckBackupManager {
                     notes: dto.notes,
                     createdAt: dto.createdAt
                 )
-                modelContext.insert(newCard)
+                importContext.insert(newCard)
                 cardsByID[newCard.id] = newCard
+                if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
+                    cardsByICCID[cleanICCID] = newCard
+                }
                 target = newCard
                 addedCards += 1
+            }
+
+            idMap[dto.id] = target.id
+            if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
+                cardsByICCID[cleanICCID] = target
             }
 
             let existingBillIDs = Set(target.bills.map(\.id))
@@ -217,30 +253,53 @@ enum SimDeckBackupManager {
                     notes: b.notes,
                     card: target
                 )
-                modelContext.insert(bill)
+                importContext.insert(bill)
                 addedBills += 1
             }
-
-            await reminderScheduler.scheduleReminder(for: target)
+            cardsToRemind.append(target)
         }
 
-        KeepAliveHistoryStore.shared.mergeAll(snapshot.keepAliveHistory)
+        // Persist SwiftData atomically BEFORE touching UserDefaults/Keychain or scheduling notifications
+        try importContext.save()
+
+        let stringIDMap: [String: String] = Dictionary(uniqueKeysWithValues: idMap.map { ($0.key.uuidString, $0.value.uuidString) })
+        func remapKey(_ raw: String) -> String { stringIDMap[raw] ?? raw }
+        func remapDict<V>(_ dict: [String: V]) -> [String: V] {
+            var out: [String: V] = [:]
+            for (k, v) in dict {
+                out[remapKey(k)] = v
+            }
+            return out
+        }
+
+        // Remap keep-alive history arrays carefully when merging two IDs into the same target card
+        var remappedKeepAlive: [String: [Double]] = [:]
+        for (k, vals) in snapshot.keepAliveHistory {
+            let rk = remapKey(k)
+            remappedKeepAlive[rk, default: []].append(contentsOf: vals)
+        }
+        KeepAliveHistoryStore.shared.mergeAll(remappedKeepAlive)
         ProfileMetadataStore.shared.mergeAll(snapshot.profileMetadata)
-        CarrierIconStore.shared.mergeURLs(snapshot.carrierIconURLs)
+        CarrierIconStore.shared.mergeURLs(remapDict(snapshot.carrierIconURLs))
         CardVisualStore.shared.mergeVisualPrefs(
-            themes: snapshot.cardThemeOverrides,
-            masked: snapshot.maskedCardIDs
+            themes: remapDict(snapshot.cardThemeOverrides),
+            masked: snapshot.maskedCardIDs.map(remapKey)
         )
         if let imei = snapshot.customIMEI, !imei.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             UserDefaults.standard.set(imei, forKey: customIMEIKey)
         }
         CardOrganizationStore.shared.mergeAll(
             groups: snapshot.cardGroupsList,
-            cardGroupMap: snapshot.cardGroupMap,
-            orderedIDs: snapshot.cardOrderIDs
+            cardGroupMap: snapshot.cardGroupMap.map(remapDict),
+            orderedIDs: snapshot.cardOrderIDs?.map(remapKey)
         )
         if let accounts = snapshot.linkedAccounts {
-            LinkedAccountsStore.shared.mergeAll(accounts)
+            var remappedAccounts: [String: [LinkedAccountItem]] = [:]
+            for (k, list) in accounts {
+                let rk = remapKey(k)
+                remappedAccounts[rk, default: []].append(contentsOf: list)
+            }
+            LinkedAccountsStore.shared.mergeAll(remappedAccounts)
         }
         if let templates = snapshot.smsTemplates {
             SMSTemplateStore.shared.mergeAll(templates)
@@ -251,15 +310,15 @@ enum SimDeckBackupManager {
 
         var addedSMS = 0
         if let incomingSMS = snapshot.smsMessages, let smsStore {
-            let before = smsStore.messages.count
-            smsStore.mergeAll(incomingSMS)
-            addedSMS = max(0, smsStore.messages.count - before)
+            addedSMS = smsStore.mergeAll(incomingSMS).addedKept
         }
         var addedCalls = 0
         if let incomingCalls = snapshot.callHistory, let voWiFiManager {
-            let before = voWiFiManager.callHistory.count
-            voWiFiManager.mergeCallHistory(incomingCalls)
-            addedCalls = max(0, voWiFiManager.callHistory.count - before)
+            addedCalls = voWiFiManager.mergeCallHistory(incomingCalls).addedKept
+        }
+
+        for card in cardsToRemind {
+            await reminderScheduler.scheduleReminder(for: card)
         }
 
         return ImportResult(

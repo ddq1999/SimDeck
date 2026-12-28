@@ -21,6 +21,7 @@ struct CarrierGuideEntry: Identifiable {
 struct CarrierGuideSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var container: AppContainer
     @State private var searchText = ""
     @State private var addedToast: String?
 
@@ -199,6 +200,7 @@ struct CarrierGuideSheet: View {
                                         notes: item.keepAliveTip
                                     )
                                     modelContext.insert(card)
+                                    Task { await container.reminderScheduler.scheduleReminder(for: card) }
                                     showToast("已添加「\(item.carrier)」到我的卡片")
                                 } label: {
                                     Label("加入卡片", systemImage: "plus.circle")

@@ -9,6 +9,7 @@ final class CardOrganizationStore: ObservableObject {
     @Published private(set) var groups: [String] = []
     @Published private(set) var cardGroups: [String: String] = [:]
     @Published private(set) var orderedCardIDs: [String] = []
+    @Published private(set) var lastRenameEvent: (token: Int, from: String, to: String) = (0, "", "")
 
     static let defaultSuggestedGroups = ["主力保号", "欧洲", "亚太", "美洲", "备用", "纯流量", "已停用"]
 
@@ -87,6 +88,7 @@ final class CardOrganizationStore: ObservableObject {
         }
         saveGroups()
         saveCardGroups()
+        lastRenameEvent = (lastRenameEvent.token &+ 1, oldName, newName)
     }
 
     func deleteGroup(_ name: String) {

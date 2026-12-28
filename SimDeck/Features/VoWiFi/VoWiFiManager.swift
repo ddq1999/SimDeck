@@ -489,24 +489,44 @@ final class VoWiFiManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: callHistoryKey)
     }
 
-    func mergeCallHistory(_ incoming: [VoWiFiCallRecord]) {
-        let existingIDs = Set(callHistory.map(\.id))
+    struct CallMergeResult {
+        let addedKept: Int
+        let skippedDuplicates: Int
+        let evicted: Int
+    }
+
+    @discardableResult
+    func mergeCallHistory(_ incoming: [VoWiFiCallRecord]) -> CallMergeResult {
+        var existingIDs = Set(callHistory.map(\.id))
+        var addedIDs = Set<UUID>()
+        var skipped = 0
         var merged = callHistory
         var changed = false
-        for rec in incoming where !existingIDs.contains(rec.id) {
+        for rec in incoming {
+            if existingIDs.contains(rec.id) {
+                skipped += 1
+                continue
+            }
+            existingIDs.insert(rec.id)
+            addedIDs.insert(rec.id)
             merged.append(rec)
             changed = true
         }
         if changed {
             merged.sort { $0.timestamp > $1.timestamp }
+            var evicted = 0
             if merged.count > 100 {
+                evicted = merged.count - 100
                 merged = Array(merged.prefix(100))
             }
             callHistory = merged
             if let data = try? JSONEncoder().encode(callHistory) {
                 UserDefaults.standard.set(data, forKey: callHistoryKey)
             }
+            let validIDs = Set(callHistory.map(\.id))
+            return CallMergeResult(addedKept: addedIDs.intersection(validIDs).count, skippedDuplicates: skipped, evicted: evicted)
         }
+        return CallMergeResult(addedKept: 0, skippedDuplicates: skipped, evicted: 0)
     }
 
     private func handleCallStateUpdate(_ newState: VoWiFiCallState) {

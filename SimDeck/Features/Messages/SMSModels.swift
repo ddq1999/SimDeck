@@ -171,20 +171,46 @@ final class SMSStore: ObservableObject {
         messages
     }
 
-    func mergeAll(_ incoming: [SMSMessage]) {
-        let existingIDs = Set(messages.map(\.id))
+    struct MergeResult {
+        let addedKept: Int
+        let skippedDuplicates: Int
+        let evicted: Int
+    }
+
+    @discardableResult
+    func mergeAll(_ incoming: [SMSMessage]) -> MergeResult {
+        var existingIDs = Set(messages.map(\.id))
+        var addedIDs = Set<UUID>()
+        var skipped = 0
         var changed = false
-        for msg in incoming where !existingIDs.contains(msg.id) {
+        for msg in incoming {
+            if existingIDs.contains(msg.id) {
+                skipped += 1
+                continue
+            }
+            existingIDs.insert(msg.id)
+            addedIDs.insert(msg.id)
             messages.append(msg)
             changed = true
         }
+        var evicted = 0
         if changed {
             messages.sort { $0.timestamp < $1.timestamp }
             if messages.count > maxMessages {
+                evicted = messages.count - maxMessages
                 messages = Array(messages.suffix(maxMessages))
             }
+            let validIDs = Set(messages.map(\.id))
+            let unreadBefore = unreadIDs.count
+            unreadIDs = unreadIDs.intersection(validIDs)
+            if unreadIDs.count != unreadBefore {
+                saveUnread()
+            }
             save()
+            let keptNew = addedIDs.intersection(validIDs).count
+            return MergeResult(addedKept: keptNew, skippedDuplicates: skipped, evicted: evicted)
         }
+        return MergeResult(addedKept: 0, skippedDuplicates: skipped, evicted: 0)
     }
 
     private func load() {

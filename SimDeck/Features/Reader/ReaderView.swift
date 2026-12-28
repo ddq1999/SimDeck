@@ -3,6 +3,7 @@ import SwiftData
 
 struct ReaderView: View {
     @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var container: AppContainer
     @Query private var savedCards: [SimCardRecord]
     @ObservedObject var bleReader: BLEReaderManager
     @ObservedObject var usbReader: USBSmartCardReaderManager
@@ -971,6 +972,7 @@ struct ReaderView: View {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         cardSyncToast = "已将「\(nickname)」加入我的卡片"
         Task { @MainActor in
+            await container.reminderScheduler.scheduleReminder(for: newCard)
             if !carrier.isEmpty {
                 await CarrierIconStore.shared.fetchAndAssignIfNeeded(
                     forKey: newCard.id.uuidString,

@@ -131,10 +131,11 @@ struct CardsListView: View {
                                     Text(activeFilter == .all ? "全部卡片 (\(filteredCards.count))" : "筛选结果 (\(filteredCards.count))")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.secondary)
-                                    if activeFilter != .all {
+                                    if activeFilter != .all || !activeGroup.isEmpty {
                                         Button("清除筛选") {
                                             withAnimation(.easeInOut(duration: 0.2)) {
                                                 activeFilter = .all
+                                                activeGroup = ""
                                             }
                                         }
                                         .font(.caption2.weight(.semibold))
@@ -281,6 +282,17 @@ struct CardsListView: View {
                 }
             }
             .navigationTitle("我的卡片")
+            .onChange(of: orgStore.lastRenameEvent.token) { _, _ in
+                let ev = orgStore.lastRenameEvent
+                if activeGroup == ev.from {
+                    activeGroup = ev.to
+                }
+            }
+            .onChange(of: orgStore.allAvailableGroups) { _, newGroups in
+                if !activeGroup.isEmpty && !newGroups.contains(activeGroup) {
+                    activeGroup = ""
+                }
+            }
             .searchable(text: $searchText, prompt: "搜索名称、运营商、国家、ICCID 或号码")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
