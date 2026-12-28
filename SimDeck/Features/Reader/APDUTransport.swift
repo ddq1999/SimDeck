@@ -42,15 +42,35 @@ struct LPAActivationCode: Equatable {
     let confirmationCodeRequired: Bool
 
     static func parse(_ raw: String) -> LPAActivationCode? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.uppercased().hasPrefix("LPA:1$") else { return nil }
-        let parts = trimmed.dropFirst(6).split(separator: "$", omittingEmptySubsequences: false)
-        guard parts.count >= 2 else { return nil }
-        let smdp = String(parts[0])
-        let matchingID = String(parts[1])
+        let normalized = raw
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\t", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized.uppercased().hasPrefix("LPA:1$") else { return nil }
+        let parts = normalized.dropFirst(6).split(separator: "$", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+
+        var smdp = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if smdp.lowercased().hasPrefix("https://") {
+            smdp = String(smdp.dropFirst(8))
+        } else if smdp.lowercased().hasPrefix("http://") {
+            smdp = String(smdp.dropFirst(7))
+        }
+        smdp = smdp.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !smdp.isEmpty else { return nil }
-        let oid = parts.count >= 3 && !parts[2].isEmpty ? String(parts[2]) : nil
-        let requiresCC = parts.count >= 4 ? (parts[3] == "1") : false
+
+        let matchingID = parts.count >= 2
+            ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let oidRaw = parts.count >= 3
+            ? String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let oid = oidRaw.isEmpty ? nil : oidRaw
+        let ccRaw = parts.count >= 4
+            ? String(parts[3]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            : ""
+        let requiresCC = (ccRaw == "1" || ccRaw == "true" || ccRaw == "yes")
         return LPAActivationCode(
             smdpAddress: smdp,
             matchingID: matchingID,

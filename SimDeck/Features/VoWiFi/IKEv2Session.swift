@@ -114,7 +114,7 @@ final class IKEv2Session {
             throw IKEv2SessionError.invalidResponse("无效端口 \(port)")
         }
 
-        let conn = NWConnection(host: NWEndpoint.Host(serverIP), port: nwPort, using: .udp)
+        var conn = NWConnection(host: NWEndpoint.Host(serverIP), port: nwPort, using: .udp)
         self.connection = conn
 
         try await waitReady(conn: conn)
@@ -129,7 +129,7 @@ final class IKEv2Session {
 
         let saInitPacket = buildSAInitRequest(publicKeyXY: pubRaw, dhGroup: 19)
         initRequestBytes = saInitPacket
-        log("→ 发送 IKE_SA_INIT (宽套件: AES/3DES + SHA256/384/SHA1 + DH 19/20/14/5/2) 至 \(serverIP):\(port)")
+        log("→ 发送 IKE_SA_INIT (宽套件: CBC + AES-GCM-16 + SHA256/384/SHA1 + DH 19/20/14/5/2) 至 \(serverIP):\(port)")
 
         let saInitResp = try await exchange(conn: conn, packet: wrapNATT(saInitPacket), label: "IKE_SA_INIT")
         initResponseBytes = saInitResp
@@ -146,14 +146,38 @@ final class IKEv2Session {
         var privMODP: MODPDHKeyPair? = nil
         var activeCookie: Data? = nil
         var activePubBytes: Data = pubRaw
+        var redirectCount = 0
 
         var payloads = parsePayloads(from: finalSAInitResp)
 
-        // Handle COOKIE (16390) and INVALID_KE_PAYLOAD (17) in any order (up to 3 retries)
-        for _ in 0..<3 {
+        // Handle REDIRECT (16406), COOKIE (16390), and INVALID_KE_PAYLOAD (17) in any order (up to 4 retries)
+        for _ in 0..<4 {
             var didRetry = false
 
-            if let cookieNotify = payloads.first(where: { $0.type == 41 && $0.body.count >= 4 && readUInt16($0.body, at: 2) == 16390 }) {
+            if redirectCount < 2,
+               let redirNotify = payloads.first(where: { $0.type == 41 && $0.body.count >= 6 && readUInt16($0.body, at: 2) == 16406 }),
+               let targetHost = parseRedirectHost(notifyBody: redirNotify.body) {
+                redirectCount += 1
+                log("↪️ ePDG 下发 REDIRECT (16406) → 自动跳转到 \(targetHost):\(port)…")
+                conn.cancel()
+                let nextConn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: .udp)
+                self.connection = nextConn
+                conn = nextConn
+                try await waitReady(conn: conn)
+                activeCookie = nil
+                spiI = randomBytes(8)
+                nonceI = randomBytes(32)
+                let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: nil)
+                initRequestBytes = retryPkt
+                finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(REDIRECT)")
+                initResponseBytes = finalSAInitResp
+                if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
+                payloads = parsePayloads(from: finalSAInitResp)
+                didRetry = true
+            }
+
+            if !didRetry,
+               let cookieNotify = payloads.first(where: { $0.type == 41 && $0.body.count >= 4 && readUInt16($0.body, at: 2) == 16390 }) {
                 let cookieVal = cookieNotify.body.subdata(in: 4..<cookieNotify.body.count)
                 if activeCookie != cookieVal {
                     activeCookie = cookieVal
@@ -270,10 +294,11 @@ final class IKEv2Session {
         }
         var respPayloads = try await sendEncryptedIKEAuth(conn: conn, keys: derived, inner: auth1Inner, label: "IKE_AUTH #1")
 
-        // 3. EAP-AKA challenge loop
+        // 3. EAP-AKA / EAP-AKA' challenge loop
         var akaKeys: EAPAKACrypto?
         var authLoop = 0
         var gotEAPSuccess = false
+        var usedEAPIdentity = nai
 
         while authLoop < 8 {
             authLoop += 1
@@ -328,46 +353,71 @@ final class IKEv2Session {
                 throw IKEv2SessionError.unsupportedEAP("EAP-AKA 报文过短 (len=\(eap.count))")
             }
             let subtype = eap[5]
-            guard eapType == 23 else {
-                throw IKEv2SessionError.unsupportedEAP("期望 EAP-AKA (23)，实际收到 type=\(eapType)")
+            let isAKAPrime = (eapType == 50)
+            guard eapType == 23 || eapType == 50 else {
+                throw IKEv2SessionError.unsupportedEAP("期望 EAP-AKA (23) 或 EAP-AKA' (50)，实际收到 type=\(eapType)")
             }
+            let activeEAPIdentity = isAKAPrime ? identity.eapAKAPrimeNAI : nai
+            let protoLabel = isAKAPrime ? "EAP-AKA'" : "EAP-AKA"
 
             if subtype == 5 {
-                // AKA-Identity (RFC 4187 §9.5): respond with AT_IDENTITY (type=14) containing NAI
-                log("→ 收到 EAP-AKA Identity 请求，回复 AT_IDENTITY…")
-                let idResp = buildAKAIdentityResponse(eapId: eapId, identity: nai)
+                // AKA-Identity / AKA'-Identity: respond with AT_IDENTITY (type=14)
+                log("→ 收到 \(protoLabel) Identity 请求，回复 AT_IDENTITY…")
+                usedEAPIdentity = activeEAPIdentity
+                let idResp = buildAKAIdentityResponse(eapId: eapId, eapType: eapType, identity: activeEAPIdentity)
                 respPayloads = try await sendEncryptedIKEAuth(
                     conn: conn,
                     keys: derived,
                     inner: [(48, idResp)],
-                    label: "IKE_AUTH #\(authLoop + 1) (AKA-Identity Resp)"
+                    label: "IKE_AUTH #\(authLoop + 1) (\(protoLabel)-Identity Resp)"
                 )
             } else if subtype == 1 {
-                // AKA-Challenge
+                // AKA-Challenge / AKA'-Challenge
                 let attrs = parseEAPAttributes(from: eap.subdata(in: 8..<eap.count))
                 let attrTypes = attrs.map { String($0.type) }.joined(separator: "/")
-                log("→ 收到 EAP-AKA Challenge (属性 \(attrTypes))，正在调用 USB 卡槽 USIM AUTHENTICATE…")
+                log("→ 收到 \(protoLabel) Challenge (属性 \(attrTypes))，正在调用 USB 卡槽 USIM AUTHENTICATE…")
                 guard let randAttr = attrs.first(where: { $0.type == 1 }), randAttr.value.count >= 18,
                       let autnAttr = attrs.first(where: { $0.type == 2 }), autnAttr.value.count >= 18 else {
-                    throw IKEv2SessionError.unsupportedEAP("AKA-Challenge 缺少 AT_RAND 或 AT_AUTN")
+                    throw IKEv2SessionError.unsupportedEAP("\(protoLabel)-Challenge 缺少 AT_RAND 或 AT_AUTN")
                 }
 
                 let rand = randAttr.value.subdata(in: 2..<18)
                 let autn = autnAttr.value.subdata(in: 2..<18)
                 let checkcodeAttr = attrs.first(where: { $0.type == 134 })
+                // RFC 5448 AT_KDF_INPUT (type=23): 2-byte actual length + network name bytes (default "WLAN")
+                let networkNameData: Data = {
+                    if let kdfIn = attrs.first(where: { $0.type == 23 }), kdfIn.value.count >= 2 {
+                        let actualLen = Int(readUInt16(kdfIn.value, at: 0))
+                        if actualLen > 0 && 2 + actualLen <= kdfIn.value.count {
+                            return kdfIn.value.subdata(in: 2..<(2 + actualLen))
+                        }
+                    }
+                    return Data("WLAN".utf8)
+                }()
 
                 let authRes = try await usimAuth(rand, autn)
                 switch authRes {
                 case .success(let res, let ck, let ik):
                     log("✅ USIM 鉴权成功！RES=\(res.count)B CK=\(ck.count)B IK=\(ik.count)B")
-                    let derivedAKA = EAPAKACrypto.deriveKeys(identity: nai, ik: ik, ck: ck)
+                    let derivedAKA: EAPAKACrypto
+                    if isAKAPrime {
+                        let sqnXorAk = autn.prefix(6)
+                        let (ckP, ikP) = EAPAKACrypto.deriveCKPrimeIKPrime(ck: ck, ik: ik, sqnXorAk: sqnXorAk, networkName: networkNameData)
+                        derivedAKA = EAPAKACrypto.deriveKeysAKAPrime(identity: usedEAPIdentity, ikPrime: ikP, ckPrime: ckP)
+                        let nnStr = String(data: networkNameData, encoding: .utf8) ?? "WLAN"
+                        log("   已完成 EAP-AKA' (RFC 5448) 密钥派生 (net=\(nnStr))")
+                    } else {
+                        derivedAKA = EAPAKACrypto.deriveKeys(identity: usedEAPIdentity, ik: ik, ck: ck)
+                    }
                     akaKeys = derivedAKA
                     lastMSK = derivedAKA.msk
 
                     let eapResp = buildAKAChallengeResponse(
                         eapId: eapId,
+                        eapType: eapType,
                         res: res,
                         kAut: derivedAKA.kAut,
+                        isAKAPrime: isAKAPrime,
                         checkcodeValue: checkcodeAttr?.value
                     )
                     if checkcodeAttr != nil {
@@ -377,16 +427,16 @@ final class IKEv2Session {
                         conn: conn,
                         keys: derived,
                         inner: [(48, eapResp)],
-                        label: "IKE_AUTH #\(authLoop + 1) (AKA-Challenge Resp)"
+                        label: "IKE_AUTH #\(authLoop + 1) (\(protoLabel)-Challenge Resp)"
                     )
                 case .syncFailure(let auts):
-                    log("ℹ️ USIM SQN 不同步，发送 AKA-Synchronization-Failure (AUTS)…")
-                    let syncResp = buildAKASyncFailure(eapId: eapId, auts: auts)
+                    log("ℹ️ USIM SQN 不同步，发送 \(protoLabel)-Synchronization-Failure (AUTS)…")
+                    let syncResp = buildAKASyncFailure(eapId: eapId, eapType: eapType, auts: auts)
                     respPayloads = try await sendEncryptedIKEAuth(
                         conn: conn,
                         keys: derived,
                         inner: [(48, syncResp)],
-                        label: "IKE_AUTH #\(authLoop + 1) (AKA-SyncFail)"
+                        label: "IKE_AUTH #\(authLoop + 1) (\(protoLabel)-SyncFail)"
                     )
                 }
             } else if subtype == 12 {
@@ -397,9 +447,9 @@ final class IKEv2Session {
                     let nCode = readUInt16(attr.value, at: 0)
                     return "\(nCode)"
                 } ?? "unknown"
-                throw IKEv2SessionError.unsupportedEAP("收到 AKA-Notification (code=\(codeStr))")
+                throw IKEv2SessionError.unsupportedEAP("收到 \(protoLabel)-Notification (code=\(codeStr))")
             } else {
-                throw IKEv2SessionError.unsupportedEAP("未支持的 EAP-AKA subtype=\(subtype)")
+                throw IKEv2SessionError.unsupportedEAP("未支持的 \(protoLabel) subtype=\(subtype)")
             }
         }
 
@@ -431,6 +481,7 @@ final class IKEv2Session {
         var innerIPv4 = ""
         var innerIPv6 = ""
         var dns: [String] = []
+        var dns6: [String] = []
         var pcscf: [String] = []
         var pcscf6: [String] = []
         var responderESPSPI = Data(repeating: 0, count: 4)
@@ -440,13 +491,14 @@ final class IKEv2Session {
             innerIPv4 = cfg.innerIPv4
             innerIPv6 = cfg.innerIPv6
             dns = cfg.dns
+            dns6 = cfg.dns6
             pcscf = cfg.pcscf
             pcscf6 = cfg.pcscf6
             log("   CP 属性: \(cfg.summary)")
         } else {
             log("   CP 属性: <missing>")
         }
-        var espSuite = NegotiatedSuite(encrKeyBytes: chosenSuite.encrKeyBytes, prfAlg: chosenSuite.prfAlg, integAlg: chosenSuite.integAlg)
+        var espSuite = NegotiatedSuite(encrKeyBytes: chosenSuite.encrKeyBytes, isAEAD: chosenSuite.isAEAD, prfAlg: chosenSuite.prfAlg, integAlg: chosenSuite.integAlg)
         if let sa2 = finalResp.first(where: { $0.type == 33 }), sa2.body.count >= 12 {
             log("   SAr2 raw: \(hex(sa2.body))")
             if sa2.body[6] == 4 {
@@ -465,9 +517,12 @@ final class IKEv2Session {
             nonceI: nonceI,
             nonceR: nonceR,
             espEncBytes: espSuite.encrKeyBytes,
-            espIntBytes: espSuite.integKeyBytes
+            espIntBytes: espSuite.integKeyBytes,
+            espIsAEAD: espSuite.isAEAD
         )
-        let espSuiteStr = "\(espSuite.encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC") / \(espSuite.integAlg == 2 ? "HMAC-SHA1-96" : (espSuite.integAlg == 13 ? "HMAC-SHA384-192" : "HMAC-SHA256-128"))"
+        let espSuiteStr: String = espSuite.isAEAD
+            ? (espSuite.encrKeyBytes == 16 ? "AES-128-GCM-16" : "AES-256-GCM-16")
+            : "\(espSuite.encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC") / \(espSuite.integAlg == 2 ? "HMAC-SHA1-96" : (espSuite.integAlg == 13 ? "HMAC-SHA384-192" : "HMAC-SHA256-128"))"
         log("✅ ESP 隧道建立成功！套件=\(espSuiteStr)  SPIout=\(hex(responderESPSPI)) SPIin=\(hex(initiatorESPSPI))")
         if !innerIPv4.isEmpty || !pcscf.isEmpty {
             log("   内网 IPv4=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
@@ -484,11 +539,17 @@ final class IKEv2Session {
             encKeyIn: childKeys.encR,
             intKeyIn: childKeys.intR,
             integAlg: espSuite.integAlg,
+            isAEAD: espSuite.isAEAD,
+            saltOut: childKeys.saltI,
+            saltIn: childKeys.saltR,
             innerIPv4: innerIPv4,
             innerIPv6: innerIPv6,
             pcscfAddresses: pcscf,
             pcscfIPv6Addresses: pcscf6,
-            dnsAddresses: dns
+            dnsAddresses: dns,
+            dnsIPv6Addresses: dns6,
+            ikeSuiteSummary: chosenSuite.summary,
+            espSuiteSummary: espSuiteStr
         )
     }
 
@@ -618,11 +679,11 @@ final class IKEv2Session {
         return decapped.payload
     }
 
-    func exchangeESP(tunnel: UserspaceESPTunnel, ipPacket: Data, label: String, timeout: Double = 6.0) async throws -> Data {
+    func exchangeESP(tunnel: UserspaceESPTunnel, ipPacket: Data, nextHeader: UInt8 = 4, label: String, timeout: Double = 6.0) async throws -> Data {
         guard let conn = self.connection else {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
         }
-        let espOut = try tunnel.encapsulate(ipPacket: ipPacket, nextHeader: 4)
+        let espOut = try tunnel.encapsulate(ipPacket: ipPacket, nextHeader: nextHeader)
         log("   [ESP TX] \(label) raw=\(ipPacket.count)B esp=\(espOut.count)B SPI=\(hex(tunnel.responderSPI))")
         let espIn = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let lock = NSLock()
@@ -688,37 +749,57 @@ final class IKEv2Session {
 
         // Send RFC 7296 encrypted empty INFORMATIONAL response (DPD ACK / DELETE ACK)
         do {
-            // 16-byte plaintext: 15 zero pad bytes + padLen(15)
-            let plaintext = Data(repeating: 0, count: 15) + Data([15])
-            let iv = randomBytes(16)
-            let cipher = try AESCBCHelper.encrypt(data: plaintext, key: ikeKeys.skEi, iv: iv)
-            let icvLen = ikeKeys.suite.icvBytes
-            let skPayloadLen = 4 + iv.count + cipher.count + icvLen
-            let totalLen = 28 + skPayloadLen
+            let resp: Data
+            if ikeKeys.suite.isAEAD {
+                let plaintext = Data([0x00]) // 0 pad bytes + padLen=0
+                let iv8 = randomBytes(8)
+                let skPayloadLen = 4 + 8 + plaintext.count + 16
+                let totalLen = 28 + skPayloadLen
+                var aad = Data()
+                aad.append(spiI)
+                aad.append(spiR)
+                aad.append(contentsOf: [
+                    46, 0x20, 37, 0x28,
+                    UInt8((msgID >> 24) & 0xFF), UInt8((msgID >> 16) & 0xFF), UInt8((msgID >> 8) & 0xFF), UInt8(msgID & 0xFF),
+                    UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF), UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                    0x00, 0x00, UInt8((skPayloadLen >> 8) & 0xFF), UInt8(skPayloadLen & 0xFF)
+                ])
+                let ctAndTag = try AESGCMHelper.seal(plaintext: plaintext, key: ikeKeys.skEi, salt: ikeKeys.saltI, iv8: iv8, aad: aad)
+                resp = aad + iv8 + ctAndTag
+            } else {
+                // 16-byte plaintext: 15 zero pad bytes + padLen(15)
+                let plaintext = Data(repeating: 0, count: 15) + Data([15])
+                let iv = randomBytes(16)
+                let cipher = try AESCBCHelper.encrypt(data: plaintext, key: ikeKeys.skEi, iv: iv)
+                let icvLen = ikeKeys.suite.icvBytes
+                let skPayloadLen = 4 + iv.count + cipher.count + icvLen
+                let totalLen = 28 + skPayloadLen
 
-            var resp = Data()
-            resp.append(spiI)
-            resp.append(spiR)
-            resp.append(contentsOf: [
-                46,   // SK
-                0x20, // v2.0
-                37,   // INFORMATIONAL
-                0x28, // Initiator (original) + Response flag (0x20 | 0x08)
-                UInt8((msgID >> 24) & 0xFF),
-                UInt8((msgID >> 16) & 0xFF),
-                UInt8((msgID >> 8) & 0xFF),
-                UInt8(msgID & 0xFF),
-                UInt8((totalLen >> 24) & 0xFF),
-                UInt8((totalLen >> 16) & 0xFF),
-                UInt8((totalLen >> 8) & 0xFF),
-                UInt8(totalLen & 0xFF),
-                0x00, 0x00, // next payload = None
-                UInt8((skPayloadLen >> 8) & 0xFF),
-                UInt8(skPayloadLen & 0xFF)
-            ])
-            resp.append(iv)
-            resp.append(cipher)
-            resp.append(IKEv2Keys.computeICV(alg: ikeKeys.suite.integAlg, key: ikeKeys.skAi, data: resp))
+                var r = Data()
+                r.append(spiI)
+                r.append(spiR)
+                r.append(contentsOf: [
+                    46,   // SK
+                    0x20, // v2.0
+                    37,   // INFORMATIONAL
+                    0x28, // Initiator (original) + Response flag (0x20 | 0x08)
+                    UInt8((msgID >> 24) & 0xFF),
+                    UInt8((msgID >> 16) & 0xFF),
+                    UInt8((msgID >> 8) & 0xFF),
+                    UInt8(msgID & 0xFF),
+                    UInt8((totalLen >> 24) & 0xFF),
+                    UInt8((totalLen >> 16) & 0xFF),
+                    UInt8((totalLen >> 8) & 0xFF),
+                    UInt8(totalLen & 0xFF),
+                    0x00, 0x00, // next payload = None
+                    UInt8((skPayloadLen >> 8) & 0xFF),
+                    UInt8(skPayloadLen & 0xFF)
+                ])
+                r.append(iv)
+                r.append(cipher)
+                r.append(IKEv2Keys.computeICV(alg: ikeKeys.suite.integAlg, key: ikeKeys.skAi, data: r))
+                resp = r
+            }
 
             conn.send(content: wrapNATT(resp), completion: .contentProcessed { _ in })
             if isDelete {
@@ -771,42 +852,74 @@ final class IKEv2Session {
             plaintext.append(body)
         }
 
-        // RFC 7296 padding
-        let padLen = (16 - ((plaintext.count + 1) % 16)) % 16
-        if padLen > 0 { plaintext.append(Data(repeating: 0, count: padLen)) }
-        plaintext.append(UInt8(padLen))
+        let msg: Data
+        if keys.suite.isAEAD {
+            // RFC 5282 AES-GCM-16: 4-byte alignment padding, 8-byte explicit IV, 16-byte tag, AAD = IKE hdr + SK hdr (32B)
+            let padLen = (4 - ((plaintext.count + 1) % 4)) % 4
+            if padLen > 0 { plaintext.append(Data(repeating: 0, count: padLen)) }
+            plaintext.append(UInt8(padLen))
 
-        let iv = randomBytes(16)
-        let cipher = try AESCBCHelper.encrypt(data: plaintext, key: keys.skEi, iv: iv)
-        let icvLen = keys.suite.icvBytes
+            let iv8 = randomBytes(8)
+            let skPayloadLen = 4 + 8 + plaintext.count + 16
+            let totalLen = 28 + skPayloadLen
+            var aad = Data()
+            aad.append(spiI)
+            aad.append(spiR)
+            aad.append(contentsOf: [
+                46, 0x20, 35, 0x08,
+                UInt8((messageID >> 24) & 0xFF),
+                UInt8((messageID >> 16) & 0xFF),
+                UInt8((messageID >> 8) & 0xFF),
+                UInt8(messageID & 0xFF),
+                UInt8((totalLen >> 24) & 0xFF),
+                UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF),
+                UInt8(totalLen & 0xFF),
+                firstType, 0x00,
+                UInt8((skPayloadLen >> 8) & 0xFF),
+                UInt8(skPayloadLen & 0xFF)
+            ])
+            let ctAndTag = try AESGCMHelper.seal(plaintext: plaintext, key: keys.skEi, salt: keys.saltI, iv8: iv8, aad: aad)
+            msg = aad + iv8 + ctAndTag
+        } else {
+            // RFC 7296 CBC padding
+            let padLen = (16 - ((plaintext.count + 1) % 16)) % 16
+            if padLen > 0 { plaintext.append(Data(repeating: 0, count: padLen)) }
+            plaintext.append(UInt8(padLen))
 
-        let skPayloadLen = 4 + iv.count + cipher.count + icvLen
-        let totalLen = 28 + skPayloadLen
+            let iv = randomBytes(16)
+            let cipher = try AESCBCHelper.encrypt(data: plaintext, key: keys.skEi, iv: iv)
+            let icvLen = keys.suite.icvBytes
 
-        var msg = Data()
-        msg.append(spiI)
-        msg.append(spiR)
-        msg.append(contentsOf: [
-            46,   // SK
-            0x20, // v2.0
-            35,   // IKE_AUTH
-            0x08, // Initiator
-            UInt8((messageID >> 24) & 0xFF),
-            UInt8((messageID >> 16) & 0xFF),
-            UInt8((messageID >> 8) & 0xFF),
-            UInt8(messageID & 0xFF),
-            UInt8((totalLen >> 24) & 0xFF),
-            UInt8((totalLen >> 16) & 0xFF),
-            UInt8((totalLen >> 8) & 0xFF),
-            UInt8(totalLen & 0xFF),
-            firstType, 0x00,
-            UInt8((skPayloadLen >> 8) & 0xFF),
-            UInt8(skPayloadLen & 0xFF)
-        ])
-        msg.append(iv)
-        msg.append(cipher)
-        let icv = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAi, data: msg)
-        msg.append(icv)
+            let skPayloadLen = 4 + iv.count + cipher.count + icvLen
+            let totalLen = 28 + skPayloadLen
+
+            var m = Data()
+            m.append(spiI)
+            m.append(spiR)
+            m.append(contentsOf: [
+                46,   // SK
+                0x20, // v2.0
+                35,   // IKE_AUTH
+                0x08, // Initiator
+                UInt8((messageID >> 24) & 0xFF),
+                UInt8((messageID >> 16) & 0xFF),
+                UInt8((messageID >> 8) & 0xFF),
+                UInt8(messageID & 0xFF),
+                UInt8((totalLen >> 24) & 0xFF),
+                UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF),
+                UInt8(totalLen & 0xFF),
+                firstType, 0x00,
+                UInt8((skPayloadLen >> 8) & 0xFF),
+                UInt8(skPayloadLen & 0xFF)
+            ])
+            m.append(iv)
+            m.append(cipher)
+            let icv = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAi, data: m)
+            m.append(icv)
+            msg = m
+        }
 
         log("→ 发送 \(label) (mid=\(messageID), \(msg.count)B)")
         let resp = try await exchange(conn: conn, packet: wrapNATT(msg), label: label)
@@ -814,8 +927,8 @@ final class IKEv2Session {
     }
 
     private func decryptSKResponse(_ packet: Data, keys: IKEv2Keys) throws -> [(type: UInt8, body: Data)] {
-        let icvLen = keys.suite.icvBytes
-        guard packet.count >= 28 + 4 + 16 + 16 + icvLen else {
+        let minLen = keys.suite.isAEAD ? (28 + 4 + 8 + 1 + 16) : (28 + 4 + 16 + 16 + keys.suite.icvBytes)
+        guard packet.count >= minLen else {
             throw IKEv2SessionError.invalidResponse("SK 响应过短 (\(packet.count)B)")
         }
         guard packet[16] == 46 else {
@@ -828,17 +941,25 @@ final class IKEv2Session {
             throw IKEv2SessionError.invalidResponse("收到非加密载荷 next=\(packet[16]) hdr=\(preview)")
         }
 
-        let authPart = packet.prefix(packet.count - icvLen)
-        let icv = packet.suffix(icvLen)
-        let expected = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAr, data: authPart)
-        guard UserspaceESPTunnel.constantTimeEqual(icv, expected) else {
-            throw IKEv2CryptoError.icvMismatch
-        }
-
         let firstInnerType = packet[28]
-        let iv = authPart.subdata(in: 32..<48)
-        let ciphertext = authPart.subdata(in: 48..<authPart.count)
-        let plaintext = try AESCBCHelper.decrypt(data: ciphertext, key: keys.skEr, iv: iv)
+        let plaintext: Data
+        if keys.suite.isAEAD {
+            let aad = packet.subdata(in: 0..<32)
+            let iv8 = packet.subdata(in: 32..<40)
+            let ctAndTag = packet.subdata(in: 40..<packet.count)
+            plaintext = try AESGCMHelper.open(ciphertextAndTag: ctAndTag, key: keys.skEr, salt: keys.saltR, iv8: iv8, aad: aad)
+        } else {
+            let icvLen = keys.suite.icvBytes
+            let authPart = packet.prefix(packet.count - icvLen)
+            let icv = packet.suffix(icvLen)
+            let expected = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAr, data: authPart)
+            guard UserspaceESPTunnel.constantTimeEqual(icv, expected) else {
+                throw IKEv2CryptoError.icvMismatch
+            }
+            let iv = authPart.subdata(in: 32..<48)
+            let ciphertext = authPart.subdata(in: 48..<authPart.count)
+            plaintext = try AESCBCHelper.decrypt(data: ciphertext, key: keys.skEr, iv: iv)
+        }
         guard let padLen = plaintext.last else {
             throw IKEv2CryptoError.invalidPadding
         }
@@ -853,8 +974,8 @@ final class IKEv2Session {
     // MARK: - Packet builders
 
     private func buildSAInitRequest(publicKeyXY: Data, dhGroup: UInt16 = 19, cookie: Data? = nil) -> Data {
-        // Broad 3GPP-compatible proposal #1: AES-256/128-CBC + 3DES + PRF-SHA256/384/SHA1 + INTEG-SHA256/384/SHA1 + DH 19/20/14/5/2
-        let transforms: [[UInt8]] = [
+        // Proposal #1: Broad CBC + HMAC suites (AES-256/128-CBC + 3DES + PRF-SHA256/384/SHA1 + INTEG + DH 19/20/14/5/2)
+        let transforms1: [[UInt8]] = [
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // ENCR AES-CBC-256
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x00, 0x80], // ENCR AES-CBC-128
             [0x03, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x03],                         // ENCR 3DES
@@ -870,16 +991,33 @@ final class IKEv2Session {
             [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x05],                         // DH Group 5 (MODP-1536)
             [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x02]                          // DH Group 2 (MODP-1024)
         ]
-        var prop = Data()
-        let propLen = 8 + transforms.reduce(0) { $0 + $1.count }
-        prop.append(contentsOf: [0x00, 0x00, UInt8((propLen >> 8) & 0xFF), UInt8(propLen & 0xFF)])
-        prop.append(contentsOf: [0x01, 0x01, 0x00, UInt8(transforms.count)])
-        for t in transforms { prop.append(contentsOf: t) }
+        var prop1 = Data()
+        let prop1Len = 8 + transforms1.reduce(0) { $0 + $1.count }
+        prop1.append(contentsOf: [0x02, 0x00, UInt8((prop1Len >> 8) & 0xFF), UInt8(prop1Len & 0xFF)]) // 0x02 = more proposals follow
+        prop1.append(contentsOf: [0x01, 0x01, 0x00, UInt8(transforms1.count)])
+        for t in transforms1 { prop1.append(contentsOf: t) }
+
+        // Proposal #2: Modern AEAD suites (AES-256/128-GCM-16 + PRF-SHA256/384 + DH 19/20/14, no separate INTEG per RFC 7296)
+        let transforms2: [[UInt8]] = [
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x14, 0x80, 0x0E, 0x01, 0x00], // ENCR AES-GCM-16 (256)
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x14, 0x80, 0x0E, 0x00, 0x80], // ENCR AES-GCM-16 (128)
+            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05],                         // PRF HMAC-SHA2-256
+            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x06],                         // PRF HMAC-SHA2-384
+            [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x13],                         // DH Group 19
+            [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x14],                         // DH Group 20
+            [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x0E]                          // DH Group 14
+        ]
+        var prop2 = Data()
+        let prop2Len = 8 + transforms2.reduce(0) { $0 + $1.count }
+        prop2.append(contentsOf: [0x00, 0x00, UInt8((prop2Len >> 8) & 0xFF), UInt8(prop2Len & 0xFF)]) // 0x00 = last proposal
+        prop2.append(contentsOf: [0x02, 0x01, 0x00, UInt8(transforms2.count)])
+        for t in transforms2 { prop2.append(contentsOf: t) }
 
         var sa = Data()
-        let saLen = 4 + prop.count
+        let saLen = 4 + prop1.count + prop2.count
         sa.append(contentsOf: [34, 0x00, UInt8((saLen >> 8) & 0xFF), UInt8(saLen & 0xFF)])
-        sa.append(prop)
+        sa.append(prop1)
+        sa.append(prop2)
 
         var ke = Data()
         let keLen = 8 + publicKeyXY.count
@@ -972,6 +1110,7 @@ final class IKEv2Session {
             let tId = readUInt16(saBody, at: offset + 6)
             switch tType {
             case 1: // ENCR
+                suite.isAEAD = (tId == 20) // ENCR_AES_GCM_16
                 if tLen >= 12 && saBody[offset + 8] == 0x80 && saBody[offset + 9] == 0x0E {
                     let bits = Int(readUInt16(saBody, at: offset + 10))
                     suite.encrKeyBytes = (bits == 128) ? 16 : 32
@@ -989,20 +1128,36 @@ final class IKEv2Session {
     }
 
     private func buildESPSAProposal() -> Data {
-        let transforms: [[UInt8]] = [
+        // Proposal #1: CBC + HMAC
+        let transforms1: [[UInt8]] = [
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // AES-CBC-256
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x00, 0x80], // AES-CBC-128
             [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],                         // HMAC-SHA256-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0D],                         // HMAC-SHA384-192
             [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x02],                         // HMAC-SHA1-96
             [0x00, 0x00, 0x00, 0x08, 0x05, 0x00, 0x00, 0x00]                          // No ESN
         ]
-        var prop = Data()
-        let propLen = 8 + 4 + transforms.reduce(0) { $0 + $1.count }
-        prop.append(contentsOf: [0x00, 0x00, UInt8((propLen >> 8) & 0xFF), UInt8(propLen & 0xFF)])
-        prop.append(contentsOf: [0x01, 0x03, 0x04, UInt8(transforms.count)]) // ESP, spiSize=4
-        prop.append(initiatorESPSPI)
-        for t in transforms { prop.append(contentsOf: t) }
-        return prop
+        var prop1 = Data()
+        let prop1Len = 8 + 4 + transforms1.reduce(0) { $0 + $1.count }
+        prop1.append(contentsOf: [0x02, 0x00, UInt8((prop1Len >> 8) & 0xFF), UInt8(prop1Len & 0xFF)])
+        prop1.append(contentsOf: [0x01, 0x03, 0x04, UInt8(transforms1.count)])
+        prop1.append(initiatorESPSPI)
+        for t in transforms1 { prop1.append(contentsOf: t) }
+
+        // Proposal #2: Modern AEAD AES-GCM-16
+        let transforms2: [[UInt8]] = [
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x14, 0x80, 0x0E, 0x01, 0x00], // AES-GCM-16 (256)
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x14, 0x80, 0x0E, 0x00, 0x80], // AES-GCM-16 (128)
+            [0x00, 0x00, 0x00, 0x08, 0x05, 0x00, 0x00, 0x00]                          // No ESN
+        ]
+        var prop2 = Data()
+        let prop2Len = 8 + 4 + transforms2.reduce(0) { $0 + $1.count }
+        prop2.append(contentsOf: [0x00, 0x00, UInt8((prop2Len >> 8) & 0xFF), UInt8(prop2Len & 0xFF)])
+        prop2.append(contentsOf: [0x02, 0x03, 0x04, UInt8(transforms2.count)])
+        prop2.append(initiatorESPSPI)
+        for t in transforms2 { prop2.append(contentsOf: t) }
+
+        return prop1 + prop2
     }
 
     private func buildAllIPv4TS() -> Data {
@@ -1022,7 +1177,7 @@ final class IKEv2Session {
         ])
     }
 
-    private func buildAKAIdentityResponse(eapId: UInt8, identity: String) -> Data {
+    private func buildAKAIdentityResponse(eapId: UInt8, eapType: UInt8 = 23, identity: String) -> Data {
         let idBytes = Data(identity.utf8)
         // AT_IDENTITY (type=14): type(1) + lenInWords(1) + actualIdLen(2) + idBytes + pad to 4B multiple
         let padCount = (4 - (idBytes.count % 4)) % 4
@@ -1036,13 +1191,20 @@ final class IKEv2Session {
         var eap = Data([
             2, eapId,
             UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
-            23, 5, 0, 0 // EAP-AKA, AKA-Identity
+            eapType, 5, 0, 0 // EAP-AKA (23) / EAP-AKA' (50), Identity
         ])
         eap.append(attr)
         return eap
     }
 
-    private func buildAKAChallengeResponse(eapId: UInt8, res: Data, kAut: Data, checkcodeValue: Data? = nil) -> Data {
+    private func buildAKAChallengeResponse(
+        eapId: UInt8,
+        eapType: UInt8 = 23,
+        res: Data,
+        kAut: Data,
+        isAKAPrime: Bool = false,
+        checkcodeValue: Data? = nil
+    ) -> Data {
         // AT_RES (type=3): type(1) + lenInWords(1) + bitLen(2) + res + pad to 4B multiple
         let padCount = (4 - (res.count % 4)) % 4
         let totalResAttrLen = 4 + res.count + padCount
@@ -1065,27 +1227,49 @@ final class IKEv2Session {
         var eap = Data([
             2, eapId, // EAP-Response
             UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
-            23, 1, 0, 0 // EAP-AKA, AKA-Challenge
+            eapType, 1, 0, 0 // EAP-AKA / EAP-AKA', Challenge
         ])
         eap.append(atRes)
         eap.append(extra)
         let macOffset = eap.count + 4
         eap.append(atMacZero)
 
-        let mac = EAPAKACrypto.hmacSHA1_128(kAut: kAut, data: eap)
+        let mac = isAKAPrime
+            ? EAPAKACrypto.hmacSHA256_128(kAut: kAut, data: eap)
+            : EAPAKACrypto.hmacSHA1_128(kAut: kAut, data: eap)
         eap.replaceSubrange(macOffset..<(macOffset + 16), with: mac)
         return eap
     }
 
-    private func buildAKASyncFailure(eapId: UInt8, auts: Data) -> Data {
+    private func buildAKASyncFailure(eapId: UInt8, eapType: UInt8 = 23, auts: Data) -> Data {
         // AT_AUTS (type=4): 4 words = 16 bytes (type, len=4, 14-byte AUTS)
         var autsAttr = Data([4, 4])
         autsAttr.append(auts.prefix(14))
         if autsAttr.count < 16 { autsAttr.append(Data(repeating: 0, count: 16 - autsAttr.count)) }
         let totalLen = 8 + autsAttr.count
-        var eap = Data([2, eapId, UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF), 23, 4, 0, 0])
+        var eap = Data([2, eapId, UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF), eapType, 4, 0, 0])
         eap.append(autsAttr)
         return eap
+    }
+
+    /// Parses RFC 5685 REDIRECT (Notify 16406) target gateway IPv4, IPv6, or FQDN.
+    private func parseRedirectHost(notifyBody: Data) -> String? {
+        guard notifyBody.count >= 6 else { return nil }
+        let gwType = notifyBody[4]
+        let gwLen = Int(notifyBody[5])
+        guard gwLen > 0, 6 + gwLen <= notifyBody.count else { return nil }
+        let addrBytes = notifyBody.subdata(in: 6..<(6 + gwLen))
+        switch gwType {
+        case 1 where gwLen == 4:
+            return addrBytes.map { String($0) }.joined(separator: ".")
+        case 2 where gwLen == 16:
+            return IPv6UDPPacket.formatIPv6(addrBytes)
+        case 3:
+            let host = String(data: addrBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (host?.isEmpty == false) ? host : nil
+        default:
+            return nil
+        }
     }
 
     private func computeEAPAuthPayload(msk: Data, skPi: Data, idiBody: Data) -> Data {
@@ -1221,10 +1405,11 @@ final class IKEv2Session {
         return out
     }
 
-    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, innerIPv6: String, dns: [String], pcscf: [String], pcscf6: [String], summary: String) {
+    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, innerIPv6: String, dns: [String], dns6: [String], pcscf: [String], pcscf6: [String], summary: String) {
         var inner = ""
         var inner6 = ""
         var dns: [String] = []
+        var dns6: [String] = []
         var pcscf: [String] = []
         var pcscf6: [String] = []
         var desc: [String] = []
@@ -1245,7 +1430,8 @@ final class IKEv2Session {
             } else if len == 16 {
                 let ip6 = IPv6UDPPacket.formatIPv6(val)
                 desc.append("\(type)=\(ip6)")
-                if type == 21 || type == 16386 { pcscf6.append(ip6) }
+                if type == 10 { dns6.append(ip6) }
+                else if type == 21 || type == 16386 { pcscf6.append(ip6) }
             } else if len == 17 && type == 8 {
                 let ip6 = IPv6UDPPacket.formatIPv6(val.prefix(16))
                 desc.append("8=\(ip6)/\(val[16])")
@@ -1254,7 +1440,7 @@ final class IKEv2Session {
                 desc.append("\(type)(\(len)B)=\(hex(val))")
             }
         }
-        return (inner, inner6, dns, pcscf, pcscf6, desc.isEmpty ? "<empty>" : desc.joined(separator: ", "))
+        return (inner, inner6, dns, dns6, pcscf, pcscf6, desc.isEmpty ? "<empty>" : desc.joined(separator: ", "))
     }
 
     private func fatalNotifyDescription(_ body: Data) -> String? {

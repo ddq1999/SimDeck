@@ -520,6 +520,19 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
         }
 
+        var activeCard: TKSmartCard?
+        var sessionActive = false
+        var activeTxId: String?
+        var activeTxBytes: Data?
+        var bppInstalled = false
+        var cancelReason: UInt8 = 127 // undefinedReason by default (SGP.22 §5.7.17)
+        defer {
+            if sessionActive {
+                activeCard?.endSession()
+                sessionActive = false
+            }
+        }
+
         do {
             appendLog("目标 SM-DP+: \(lpa.smdpAddress)")
             let slot: TKSmartCardSlot = try await withCheckedThrowingContinuation { cont in
@@ -541,12 +554,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                     else { cont.resume(throwing: EUICCError.sessionFailed(err?.localizedDescription ?? "未知错误")) }
                 }
             }
-            var sessionActive = true
-            defer {
-                if sessionActive {
-                    card.endSession()
-                }
-            }
+            activeCard = card
+            sessionActive = true
 
             var stepLogs: [String] = []
 
@@ -569,6 +578,14 @@ final class USBSmartCardReaderManager: ObservableObject {
             guard !info1Resp.isEmpty else {
                 throw EUICCError.downloadFailed("eUICCInfo1 返回为空")
             }
+            let supportedCIs: [Data] = BERTLV.parse(info1Resp)
+                .first(where: { $0.tag == 0xBF20 })?
+                .first(tag: 0xA9)?
+                .all(tag: 0x04)
+                .map(\.value) ?? []
+            if !supportedCIs.isEmpty {
+                appendLog("   芯片支持 \(supportedCIs.count) 个 CI 根证书")
+            }
 
             // 4. ES9+ initiateAuthentication
             appendLog("3/7 连接 SM-DP+ initiateAuthentication…")
@@ -577,7 +594,18 @@ final class USBSmartCardReaderManager: ObservableObject {
                 euiccChallenge: challenge,
                 euiccInfo1: info1Resp
             )
+            activeTxId = initAuth.transactionId
+            activeTxBytes = Self.hexToData(initAuth.transactionId)
             appendLog("   txId: \(initAuth.transactionId)")
+
+            // Pre-check CI root certificate compatibility before invoking AuthenticateServer
+            let wantedCI = BERTLV.parse(initAuth.euiccCiPKIdToBeUsed).first?.value ?? initAuth.euiccCiPKIdToBeUsed
+            if !supportedCIs.isEmpty && !wantedCI.isEmpty && !supportedCIs.contains(wantedCI) {
+                let wantedHex = Self.hexPreview(wantedCI, maxBytes: 8)
+                let availHex = supportedCIs.prefix(3).map { Self.hexPreview($0, maxBytes: 4) }.joined(separator: ", ")
+                appendLog("⚠️ CI 根证书不匹配：SM-DP+ 要求 \(wantedHex)，芯片仅有 [\(availHex)]")
+                throw EUICCError.downloadFailed("当前 eSIM 芯片不含该运营商 SM-DP+ 要求的 CI 根证书（\(wantedHex)），可能为测试/非标准证书，无法写入此实体卡")
+            }
 
             // 5. ES10b AuthenticateServer (BF38)
             appendLog("4/7 卡片认证 AuthenticateServer…")
@@ -629,6 +657,8 @@ final class USBSmartCardReaderManager: ObservableObject {
             let signed2Root = smdpSigned2Nodes.first(where: { $0.tag == 0x30 }) ?? smdpSigned2Nodes.first
             let ccRequired = (signed2Root?.first(tag: 0x82)?.value.first ?? 0) != 0
             let txBytes = signed2Root?.first(tag: 0x80)?.value ?? Self.hexToData(authClient.transactionId)
+            activeTxId = authClient.transactionId
+            activeTxBytes = txBytes
 
             var prepareChildren: [Data] = [
                 authClient.smdpSigned2,
@@ -637,6 +667,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             if ccRequired {
                 let cc = (confirmationCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cc.isEmpty else {
+                    cancelReason = 1 // postponed (user needs to enter confirmation code)
                     throw EUICCError.confirmationCodeRequired
                 }
                 let ccHash = Data(SHA256.hash(data: Data(cc.utf8)))
@@ -667,6 +698,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             appendLog("   BPP 大小: \(bppResp.boundProfilePackage.count) bytes")
 
             // 9. ES10b LoadBoundProfilePackage (BF36) streamed in SGP.22 §5.7.16 segments
+            cancelReason = 5 // loadBppExecutionError if BPP streaming fails
             appendLog("7/7 写入 Profile 到 eSIM 芯片（请勿拔出读卡器）…")
             let loadResp = try await Self.streamBoundProfilePackage(
                 card: card,
@@ -680,11 +712,13 @@ final class USBSmartCardReaderManager: ObservableObject {
             let bf27 = bf37?.first(tag: 0xBF27) ?? bf37
             if let finalRes = bf27?.first(tag: 0xA2) {
                 if finalRes.first(tag: 0xA0) != nil {
+                    bppInstalled = true
                     appendLog("✅ 下载并写入成功！")
                 } else if let errRes = finalRes.first(tag: 0xA1) {
                     throw EUICCError.downloadFailed("卡片安装报错：\(Self.hexPreview(errRes.value))")
                 }
             } else {
+                bppInstalled = true
                 appendLog("写入完成（len=\(loadResp.count)）")
             }
 
@@ -702,6 +736,23 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
         } catch {
             appendLog("❌ \(error.localizedDescription)")
+            // Best-effort SGP.22 ES10b CancelSession (BF41) + ES9+ cancelSession so strict SM-DP+ unlocks the QR code
+            if sessionActive, let card = activeCard, let txId = activeTxId, let txBytes = activeTxBytes, !txBytes.isEmpty, !bppInstalled {
+                appendLog("↺ 正在向 SM-DP+ 释放未完成的下载会话 (CancelSession)…")
+                let cancelReq = BERTLV.encode(
+                    tag: 0xBF41,
+                    children: [
+                        BERTLV.encode(tag: 0x80, value: txBytes),
+                        BERTLV.encode(tag: 0x02, value: Data([cancelReason]))
+                    ]
+                )
+                var cancelLogs: [String] = []
+                if let cancelResp = try? await Self.sendES10(card: card, payload: cancelReq, label: "CancelSession", logs: &cancelLogs),
+                   !cancelResp.isEmpty {
+                    await es9Client.cancelSession(smdpHost: lpa.smdpAddress, transactionId: txId, cancelSessionResponse: cancelResp)
+                    appendLog("   ✅ 已通知 SM-DP+ 取消会话，避免二维码锁死")
+                }
+            }
             self.downloadError = error.localizedDescription
             self.isDownloading = false
         }
@@ -1171,10 +1222,39 @@ final class USBSmartCardReaderManager: ObservableObject {
         }
         guard digits.count >= 6 else { return nil }
         let mcc = String(digits.prefix(3))
-        let mnc = String(digits.dropFirst(3).prefix(2))
+        let mncLen = await readMNCLength(card: card, mcc: mcc)
+        let mnc = String(digits.dropFirst(3).prefix(mncLen))
         let smsc = (try? await readSMSC(card: card)) ?? ""
         return USIMIdentity(imsi: digits, mcc: mcc, mnc: mnc, smsc: smsc)
     }
+
+    /// Reads MNC digit length (2 or 3) from USIM EF_AD (6FAD, byte 4 low nibble) per 3GPP TS 31.102 §4.2.18,
+    /// falling back to known 3-digit MNC MCCs (North America / Caribbean / select LATAM).
+    private static func readMNCLength(card: TKSmartCard, mcc: String) async -> Int {
+        if let sel = try? await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x6F, 0xAD]), le: nil),
+           sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100,
+           let bin = try? await transmit(card: card, cla: 0x00, ins: 0xB0, p1: 0x00, p2: 0x00, data: nil, le: 4),
+           bin.sw == 0x9000, bin.data.count >= 4 {
+            let len = Int(bin.data[3] & 0x0F)
+            if len == 2 || len == 3 {
+                return len
+            }
+        }
+        return Self.threeDigitMNCMCCs.contains(mcc) ? 3 : 2
+    }
+
+    static let threeDigitMNCMCCs: Set<String> = [
+        "302", // Canada
+        "310", "311", "312", "313", "314", "315", "316", // United States
+        "330", // Puerto Rico
+        "334", // Mexico
+        "338", // Jamaica
+        "342", // Barbados
+        "344", "346", "348", "350", "352", "354", "356", "358", "360", "364", "365", "366", // Caribbean
+        "368", "370", "372", "374", "376",
+        "722", // Argentina
+        "732"  // Colombia
+    ]
 
     /// Reads the default SMSC address from USIM EF_SMSP (6F42, record 1) per 3GPP TS 31.102 §4.2.28.
     private static func readSMSC(card: TKSmartCard) async throws -> String {

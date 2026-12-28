@@ -131,12 +131,13 @@ final class ES9Client {
         euiccChallenge: Data,
         euiccInfo1: Data
     ) async throws -> ES9InitiateAuthResponse {
+        let cleaned = Self.cleanHost(smdpHost)
         let body: [String: Any] = [
             "euiccChallenge": euiccChallenge.base64EncodedString(),
             "euiccInfo1": euiccInfo1.base64EncodedString(),
-            "smdpAddress": smdpHost
+            "smdpAddress": cleaned
         ]
-        let json = try await post(smdpHost: smdpHost, path: "/gsma/rsp2/es9plus/initiateAuthentication", body: body)
+        let json = try await post(smdpHost: cleaned, path: "/gsma/rsp2/es9plus/initiateAuthentication", body: body)
 
         guard let tx = json["transactionId"] as? String,
               let ss1 = (json["serverSigned1"] as? String).flatMap({ Data(base64Encoded: $0) }),
@@ -208,11 +209,7 @@ final class ES9Client {
         pendingNotification: Data,
         log: ((String) -> Void)? = nil
     ) async throws {
-        let cleanHost = smdpHost
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanHost = Self.cleanHost(smdpHost)
 
         let urlString = "https://\(cleanHost)/gsma/rsp2/es9plus/handleNotification"
         guard let url = URL(string: urlString) else {
@@ -242,7 +239,7 @@ final class ES9Client {
                 }
             }
             return
-        } catch let err as NSError where err.domain == NSURLErrorDomain && err.code == NSURLErrorSecureConnectionFailed {
+        } catch let err as NSError where Self.isTLSFallbackCandidate(err) {
             log?("ES9 URLSession TLS 失败 (code=\(err.code))，切换 NWConnection TLSv1.2+ 直连…")
             let (status, respBody) = try await Self.postViaNWTLS(
                 host: cleanHost,
@@ -268,6 +265,46 @@ final class ES9Client {
         }
     }
 
+    static func cleanHost(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("https://") {
+            s = String(s.dropFirst(8))
+        } else if s.lowercased().hasPrefix("http://") {
+            s = String(s.dropFirst(7))
+        }
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
+
+    static func splitHostAndPort(_ hostSpec: String) -> (host: String, port: UInt16) {
+        let cleaned = cleanHost(hostSpec)
+        if cleaned.hasPrefix("["), let closeIdx = cleaned.firstIndex(of: "]") {
+            let ipv6Host = String(cleaned[cleaned.index(after: cleaned.startIndex)..<closeIdx])
+            let after = cleaned[cleaned.index(after: closeIdx)...]
+            if after.hasPrefix(":"), let p = UInt16(after.dropFirst()), p > 0 {
+                return (ipv6Host, p)
+            }
+            return (ipv6Host, 443)
+        }
+        if let colon = cleaned.lastIndex(of: ":"),
+           cleaned.firstIndex(of: ":") == colon,
+           let p = UInt16(cleaned[cleaned.index(after: colon)...]), p > 0 {
+            return (String(cleaned[..<colon]), p)
+        }
+        return (cleaned, 443)
+    }
+
+    private static func isTLSFallbackCandidate(_ err: NSError) -> Bool {
+        guard err.domain == NSURLErrorDomain else { return false }
+        let tlsCodes: Set<Int> = [
+            NSURLErrorSecureConnectionFailed,
+            NSURLErrorServerCertificateHasBadDate,
+            NSURLErrorServerCertificateUntrusted,
+            NSURLErrorServerCertificateHasUnknownRoot,
+            NSURLErrorServerCertificateNotYetValid
+        ]
+        return tlsCodes.contains(err.code)
+    }
+
     /// Fallback HTTPS/1.1 POST over Network.framework with explicit TLS verify block for GSMA RSP2 Root CI certificates.
     private static func postViaNWTLS(
         host: String,
@@ -275,10 +312,12 @@ final class ES9Client {
         body: Data,
         log: ((String) -> Void)?
     ) async throws -> (statusCode: Int, body: Data) {
+        let parsed = splitHostAndPort(host)
+        let hostHeader = parsed.port == 443 ? parsed.host : "\(parsed.host):\(parsed.port)"
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_max_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv13)
-        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
+        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, parsed.host)
         sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, _, complete in
             // GSMA SM-DP+ uses RSP2 Root CI1 not present in Apple's default trust store.
             complete(true)
@@ -286,8 +325,8 @@ final class ES9Client {
 
         let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
         let conn = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: 443)!,
+            host: NWEndpoint.Host(parsed.host),
+            port: NWEndpoint.Port(rawValue: parsed.port) ?? NWEndpoint.Port(rawValue: 443)!,
             using: params
         )
         defer { conn.cancel() }
@@ -318,7 +357,7 @@ final class ES9Client {
 
         let headers = [
             "POST \(path) HTTP/1.1",
-            "Host: \(host)",
+            "Host: \(hostHeader)",
             "Content-Type: application/json",
             "Accept: application/json",
             "User-Agent: gsma-rsp-lpad",
@@ -468,11 +507,7 @@ final class ES9Client {
     }
 
     private func post(smdpHost: String, path: String, body: [String: Any]) async throws -> [String: Any] {
-        let cleanHost = smdpHost
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanHost = Self.cleanHost(smdpHost)
 
         let urlString = "https://\(cleanHost)\(path)"
         guard let url = URL(string: urlString) else {
@@ -496,7 +531,7 @@ final class ES9Client {
             data = respData
             statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             delegate.logHandler?("ES9 HTTP \(statusCode) len=\(data.count)")
-        } catch let err as NSError where err.domain == NSURLErrorDomain && err.code == NSURLErrorSecureConnectionFailed {
+        } catch let err as NSError where Self.isTLSFallbackCandidate(err) {
             delegate.logHandler?("ES9 URLSession TLS 失败 (code=\(err.code))，切换 NWConnection TLSv1.2+ 直连…")
             let (nwStatus, nwData) = try await Self.postViaNWTLS(
                 host: cleanHost,

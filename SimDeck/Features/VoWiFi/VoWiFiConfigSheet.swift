@@ -5,9 +5,23 @@ struct VoWiFiConfigSheet: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
     let identity: USIMIdentity?
     @State private var showEPDGChecker = false
+    @State private var showPresetPicker = false
     @State private var presetAppliedToast: String?
     @State private var pcapURL: URL?
     @State private var pcapStatus: String?
+
+    private var matchingPresets: [CarrierVoWiFiPreset] {
+        guard let plmn = identity?.plmn, !plmn.isEmpty else { return [] }
+        return CarrierVoWiFiPreset.builtIn.filter { $0.plmn == plmn }
+    }
+
+    private func applyPreset(_ preset: CarrierVoWiFiPreset) {
+        voWiFiManager.customAPN = preset.apn
+        voWiFiManager.customIMSDomain = preset.imsDomain
+        voWiFiManager.customSMSC = preset.smsc
+        voWiFiManager.useDoHBypassFakeIP = preset.recommendDoH
+        presetAppliedToast = "已套用 \(preset.name) 推荐配置"
+    }
 
     var body: some View {
         NavigationStack {
@@ -83,8 +97,8 @@ struct VoWiFiConfigSheet: View {
                             .keyboardType(.phonePad)
                             .font(.caption.monospaced())
                     }
-                    LabeledContent("IP", value: "ipv4")
-                    LabeledContent("IPsec", value: "on")
+                    LabeledContent("IP", value: "IPv4 / IPv6 双栈")
+                    LabeledContent("IPsec", value: "on (CBC / GCM-16)")
                     if let identity {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("NAI").font(.caption).foregroundStyle(.secondary)
@@ -119,32 +133,44 @@ struct VoWiFiConfigSheet: View {
                 }
 
                 Section {
-                    ForEach(CarrierVoWiFiPreset.builtIn) { preset in
-                        Button {
-                            voWiFiManager.customAPN = preset.apn
-                            voWiFiManager.customIMSDomain = preset.imsDomain
-                            voWiFiManager.customSMSC = preset.smsc
-                            voWiFiManager.useDoHBypassFakeIP = preset.recommendDoH
-                            presetAppliedToast = "已套用 \(preset.name) 推荐配置"
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("\(preset.flag) \(preset.name)")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Text("PLMN \(preset.plmn)")
-                                        .font(.caption2.monospaced())
+                    if !matchingPresets.isEmpty {
+                        ForEach(matchingPresets) { preset in
+                            Button {
+                                applyPreset(preset)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text("✨ 匹配当前卡：\(preset.flag) \(preset.name)")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.blue)
+                                        Spacer()
+                                        Text("PLMN \(preset.plmn)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(preset.tip)
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
-                                Text(preset.tip)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                .padding(.vertical, 2)
                             }
-                            .padding(.vertical, 2)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+
+                    Button {
+                        showPresetPicker = true
+                    } label: {
+                        HStack {
+                            Label("浏览全球 \(CarrierVoWiFiPreset.builtIn.count) 家运营商预设（支持搜索）", systemImage: "globe.asia.australia")
+                                .font(.subheadline)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
                     if let presetAppliedToast {
                         Text("✅ \(presetAppliedToast)")
                             .font(.caption)
@@ -152,6 +178,8 @@ struct VoWiFiConfigSheet: View {
                     }
                 } header: {
                     Text("运营商 VoWiFi 一键预设")
+                } footer: {
+                    Text("覆盖欧洲、北美（3位 MNC）、港澳台、日韩、东南亚、澳新及中东主流与小众运营商。")
                 }
 
                 Section {
@@ -200,8 +228,19 @@ struct VoWiFiConfigSheet: View {
 
                 if let tunnel = voWiFiManager.espTunnel {
                     Section("当前隧道信息") {
-                        LabeledContent("内网 IPv4", value: tunnel.innerIPv4)
-                        LabeledContent("P-CSCF", value: tunnel.pcscfAddresses.joined(separator: ", "))
+                        if !tunnel.innerIPv4.isEmpty {
+                            LabeledContent("内网 IPv4", value: tunnel.innerIPv4)
+                        }
+                        if !tunnel.innerIPv6.isEmpty {
+                            LabeledContent("内网 IPv6", value: tunnel.innerIPv6)
+                        }
+                        if !tunnel.pcscfAddresses.isEmpty {
+                            LabeledContent("P-CSCF (IPv4)", value: tunnel.pcscfAddresses.joined(separator: ", "))
+                        }
+                        if !tunnel.pcscfIPv6Addresses.isEmpty {
+                            LabeledContent("P-CSCF (IPv6)", value: tunnel.pcscfIPv6Addresses.joined(separator: ", "))
+                        }
+                        LabeledContent("ESP 加密模式", value: tunnel.isAEAD ? "AEAD (AES-GCM-16)" : "AES-CBC + HMAC")
                         LabeledContent("ESP Out SPI", value: tunnel.responderSPI.map { String(format: "%02X", $0) }.joined())
                         LabeledContent("ESP In SPI", value: tunnel.initiatorSPI.map { String(format: "%02X", $0) }.joined())
                     }
@@ -212,9 +251,84 @@ struct VoWiFiConfigSheet: View {
             .sheet(isPresented: $showEPDGChecker) {
                 EPDGCheckSheet(voWiFiManager: voWiFiManager, activeIdentity: identity)
             }
+            .sheet(isPresented: $showPresetPicker) {
+                CarrierPresetPickerSheet(currentPLMN: identity?.plmn) { preset in
+                    applyPreset(preset)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct CarrierPresetPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let currentPLMN: String?
+    let onSelect: (CarrierVoWiFiPreset) -> Void
+    @State private var query = ""
+
+    private var filtered: [CarrierVoWiFiPreset] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = CarrierVoWiFiPreset.builtIn
+        guard !q.isEmpty else {
+            if let plmn = currentPLMN, !plmn.isEmpty {
+                let matched = base.filter { $0.plmn == plmn }
+                let others = base.filter { $0.plmn != plmn }
+                return matched + others
+            }
+            return base
+        }
+        return base.filter {
+            $0.name.lowercased().contains(q)
+                || $0.plmn.contains(q)
+                || $0.imsDomain.lowercased().contains(q)
+                || $0.tip.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { preset in
+                Button {
+                    onSelect(preset)
+                    dismiss()
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("\(preset.flag) \(preset.name)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if let plmn = currentPLMN, preset.plmn == plmn {
+                                Text("匹配当前卡")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.blue.opacity(0.15), in: Capsule())
+                                    .foregroundStyle(.blue)
+                            }
+                            Text("PLMN \(preset.plmn)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(preset.tip)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+            }
+            .searchable(text: $query, prompt: "搜索国家、运营商或 PLMN（如 310260 / 德国 / AIS）")
+            .navigationTitle("全球运营商预设 (\(CarrierVoWiFiPreset.builtIn.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
                 }
             }
         }

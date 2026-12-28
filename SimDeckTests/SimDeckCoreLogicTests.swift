@@ -233,4 +233,93 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertEqual(csrDER.first, 0x30)
         XCTAssertGreaterThan(csrDER.count, 100)
     }
+
+    func testEAPAKAPrimeKeyDerivationAndAESGCM16Tunnel() throws {
+        // 1. 3-digit MNC NAI formatting (e.g., T-Mobile US 310260)
+        let usIdentity = USIMIdentity(imsi: "310260123456789", mcc: "310", mnc: "260")
+        XCTAssertEqual(usIdentity.defaultEPDGHost, "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org")
+        XCTAssertEqual(usIdentity.eapAKANAI, "0310260123456789@nai.epc.mnc260.mcc310.3gppnetwork.org")
+        XCTAssertEqual(usIdentity.eapAKAPrimeNAI, "6310260123456789@nai.epc.mnc260.mcc310.3gppnetwork.org")
+
+        // 2. RFC 5448 EAP-AKA' CK'/IK' + PRF' key derivation lengths & determinism
+        let ck = Data(repeating: 0xAA, count: 16)
+        let ik = Data(repeating: 0xBB, count: 16)
+        let sqn = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+        let (ckP, ikP) = EAPAKACrypto.deriveCKPrimeIKPrime(ck: ck, ik: ik, sqnXorAk: sqn, networkName: Data("WLAN".utf8))
+        XCTAssertEqual(ckP.count, 16)
+        XCTAssertEqual(ikP.count, 16)
+        let akaP = EAPAKACrypto.deriveKeysAKAPrime(identity: usIdentity.eapAKAPrimeNAI, ikPrime: ikP, ckPrime: ckP)
+        XCTAssertTrue(akaP.isAKAPrime)
+        XCTAssertEqual(akaP.kEncr.count, 16)
+        XCTAssertEqual(akaP.kAut.count, 32)
+        XCTAssertEqual(akaP.msk.count, 64)
+        let mac = EAPAKACrypto.hmacSHA256_128(kAut: akaP.kAut, data: Data("test-eap-aka-prime".utf8))
+        XCTAssertEqual(mac.count, 16)
+
+        // 3. RFC 4106 ESP AES-256-GCM-16 round-trip + tamper detection
+        let key256 = Data(repeating: 0x42, count: 32)
+        let salt = Data([0xDE, 0xAD, 0xBE, 0xEF])
+        let gcmTunnel = UserspaceESPTunnel(
+            initiatorSPI: Data([0x10, 0x20, 0x30, 0x40]),
+            responderSPI: Data([0x50, 0x60, 0x70, 0x80]),
+            encKeyOut: key256,
+            intKeyOut: Data(),
+            encKeyIn: key256,
+            intKeyIn: Data(),
+            integAlg: 0,
+            isAEAD: true,
+            saltOut: salt,
+            saltIn: salt,
+            innerIPv4: "10.0.0.2",
+            innerIPv6: "2001:db8::2",
+            pcscfAddresses: [],
+            dnsAddresses: []
+        )
+        let inner = Data("ipv6-aead-payload".utf8)
+        var esp = try gcmTunnel.encapsulate(ipPacket: inner, nextHeader: 41)
+        let out = try gcmTunnel.decapsulate(espPacket: esp)
+        XCTAssertEqual(out.payload, inner)
+        XCTAssertEqual(out.nextHeader, 41)
+
+        esp[esp.count - 1] ^= 0x01
+        XCTAssertThrowsError(try gcmTunnel.decapsulate(espPacket: esp))
+    }
+
+    func testLPACompatibilityES9HostPortAndDNSAAAAParser() {
+        // Non-standard LPA variants: lowercase, https:// prefix, custom port, newlines, empty matchingID, $true CC
+        let lpa1 = LPAActivationCode.parse("  lpa:1$https://smdp.carrier.io:8443/$MATCH-01$1.2.3$true\n")
+        XCTAssertEqual(lpa1?.smdpAddress, "smdp.carrier.io:8443")
+        XCTAssertEqual(lpa1?.matchingID, "MATCH-01")
+        XCTAssertEqual(lpa1?.oid, "1.2.3")
+        XCTAssertEqual(lpa1?.confirmationCodeRequired, true)
+
+        let lpa2 = LPAActivationCode.parse("LPA:1$smds.gsma.com")
+        XCTAssertEqual(lpa2?.smdpAddress, "smds.gsma.com")
+        XCTAssertEqual(lpa2?.matchingID, "")
+
+        let hp1 = ES9Client.splitHostAndPort("https://smdp.carrier.io:8443/")
+        XCTAssertEqual(hp1.host, "smdp.carrier.io")
+        XCTAssertEqual(hp1.port, 8443)
+        let hp2 = ES9Client.splitHostAndPort("smdp.carrier.io")
+        XCTAssertEqual(hp2.host, "smdp.carrier.io")
+        XCTAssertEqual(hp2.port, 443)
+
+        // Synthetic DNS AAAA response for a.b -> 2001:db8::1 with compressed answer name (C0 0C)
+        var dnsResp = Data([
+            0x12, 0x34, 0x81, 0x80,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x61, 0x01, 0x62, 0x00, // QNAME: a.b
+            0x00, 0x1C, 0x00, 0x01,       // QTYPE=AAAA, QCLASS=IN
+            0xC0, 0x0C,                   // NAME pointer to offset 12
+            0x00, 0x1C, 0x00, 0x01,       // TYPE=AAAA, CLASS=IN
+            0x00, 0x00, 0x00, 0x3C,       // TTL=60
+            0x00, 0x10                    // RDLENGTH=16
+        ])
+        dnsResp.append(contentsOf: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01])
+        let ips6 = VoWiFiManager.parseDNSRecords(from: dnsResp, recordType: 28)
+        XCTAssertEqual(ips6, ["2001:db8::1"])
+
+        XCTAssertGreaterThanOrEqual(CarrierVoWiFiPreset.builtIn.count, 30)
+        XCTAssertTrue(USBSmartCardReaderManager.threeDigitMNCMCCs.contains("310"))
+    }
 }

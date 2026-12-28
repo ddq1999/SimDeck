@@ -44,6 +44,11 @@ struct USIMIdentity: Equatable {
         let paddedMNC = mnc.count == 2 ? "0\(mnc)" : mnc
         return "0\(imsi)@nai.epc.mnc\(paddedMNC).mcc\(mcc).3gppnetwork.org"
     }
+
+    var eapAKAPrimeNAI: String {
+        let paddedMNC = mnc.count == 2 ? "0\(mnc)" : mnc
+        return "6\(imsi)@nai.epc.mnc\(paddedMNC).mcc\(mcc).3gppnetwork.org"
+    }
 }
 
 struct EPDGResolveResult {

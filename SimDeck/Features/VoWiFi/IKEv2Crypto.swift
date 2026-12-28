@@ -88,18 +88,52 @@ enum AESCBCHelper {
     }
 }
 
+enum AESGCMHelper {
+    /// RFC 5282 / RFC 4106 AES-GCM-16 encryption: 12-byte nonce = salt(4B) || explicitIV(8B), returns ciphertext || tag(16B).
+    static func seal(plaintext: Data, key: Data, salt: Data, iv8: Data, aad: Data) throws -> Data {
+        guard (key.count == 16 || key.count == 32), salt.count == 4, iv8.count == 8 else {
+            throw IKEv2CryptoError.invalidKeyLength
+        }
+        let nonce = try AES.GCM.Nonce(data: salt + iv8)
+        let sealed = try AES.GCM.seal(plaintext, using: SymmetricKey(data: key), nonce: nonce, authenticating: aad)
+        return sealed.ciphertext + sealed.tag
+    }
+
+    /// RFC 5282 / RFC 4106 AES-GCM-16 decryption: `ciphertextAndTag` must end with 16-byte GCM tag.
+    static func open(ciphertextAndTag: Data, key: Data, salt: Data, iv8: Data, aad: Data) throws -> Data {
+        guard (key.count == 16 || key.count == 32), salt.count == 4, iv8.count == 8, ciphertextAndTag.count >= 16 else {
+            throw IKEv2CryptoError.invalidKeyLength
+        }
+        let nonce = try AES.GCM.Nonce(data: salt + iv8)
+        let ct = ciphertextAndTag.prefix(ciphertextAndTag.count - 16)
+        let tag = ciphertextAndTag.suffix(16)
+        let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: tag)
+        do {
+            return try AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: aad)
+        } catch {
+            throw IKEv2CryptoError.icvMismatch
+        }
+    }
+}
+
 struct NegotiatedSuite: Equatable {
-    var encrKeyBytes: Int = 32   // 16 (AES-128-CBC) or 32 (AES-256-CBC)
+    var encrKeyBytes: Int = 32   // 16 (AES-128) or 32 (AES-256)
+    var isAEAD: Bool = false     // true for ENCR_AES_GCM_16 (Transform ID 20)
     var prfAlg: UInt16 = 5       // 2=HMAC-SHA1, 5=HMAC-SHA2-256, 6=HMAC-SHA2-384
-    var integAlg: UInt16 = 12    // 2=HMAC-SHA1-96, 12=HMAC-SHA2-256-128, 13=HMAC-SHA2-384-192
+    var integAlg: UInt16 = 12    // 2=HMAC-SHA1-96, 12=HMAC-SHA2-256-128, 13=HMAC-SHA2-384-192 (ignored for AEAD)
 
     var prfKeyBytes: Int { prfAlg == 2 ? 20 : (prfAlg == 6 ? 48 : 32) }
-    var integKeyBytes: Int { integAlg == 2 ? 20 : (integAlg == 13 ? 48 : 32) }
-    var icvBytes: Int { integAlg == 2 ? 12 : (integAlg == 13 ? 24 : 16) }
+    var integKeyBytes: Int { isAEAD ? 0 : (integAlg == 2 ? 20 : (integAlg == 13 ? 48 : 32)) }
+    var saltBytes: Int { isAEAD ? 4 : 0 }
+    var icvBytes: Int { isAEAD ? 16 : (integAlg == 2 ? 12 : (integAlg == 13 ? 24 : 16)) }
 
     var summary: String {
-        let enc = encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC"
         let prf = prfAlg == 2 ? "PRF-SHA1" : (prfAlg == 6 ? "PRF-SHA384" : "PRF-SHA256")
+        if isAEAD {
+            let enc = encrKeyBytes == 16 ? "AES-128-GCM-16" : "AES-256-GCM-16"
+            return "\(enc) / \(prf)"
+        }
+        let enc = encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC"
         let int = integAlg == 2 ? "SHA1-96" : (integAlg == 13 ? "SHA384-192" : "SHA256-128")
         return "\(enc) / \(prf) / \(int)"
     }
@@ -112,6 +146,8 @@ struct IKEv2Keys {
     let skAr: Data
     let skEi: Data
     let skEr: Data
+    let saltI: Data
+    let saltR: Data
     let skPi: Data
     let skPr: Data
 
@@ -166,45 +202,74 @@ struct IKEv2Keys {
     ) -> IKEv2Keys {
         let skeySeed = prf(alg: suite.prfAlg, key: nonceI + nonceR, data: sharedSecret)
         let seed = nonceI + nonceR + spiI + spiR
-        let totalLen = suite.prfKeyBytes + suite.integKeyBytes * 2 + suite.encrKeyBytes * 2 + suite.prfKeyBytes * 2
+        let encMaterialBytes = suite.encrKeyBytes + suite.saltBytes
+        let totalLen = suite.prfKeyBytes + suite.integKeyBytes * 2 + encMaterialBytes * 2 + suite.prfKeyBytes * 2
         let keymat = prfPlus(alg: suite.prfAlg, key: skeySeed, seed: seed, length: totalLen)
         var off = 0
         func take(_ n: Int) -> Data {
+            guard n > 0 else { return Data() }
             let slice = keymat.subdata(in: off..<(off + n))
             off += n
             return slice
         }
+        let skD = take(suite.prfKeyBytes)
+        let skAi = take(suite.integKeyBytes)
+        let skAr = take(suite.integKeyBytes)
+        let skEi = take(suite.encrKeyBytes)
+        let saltI = take(suite.saltBytes)
+        let skEr = take(suite.encrKeyBytes)
+        let saltR = take(suite.saltBytes)
+        let skPi = take(suite.prfKeyBytes)
+        let skPr = take(suite.prfKeyBytes)
         return IKEv2Keys(
             suite: suite,
-            skD: take(suite.prfKeyBytes),
-            skAi: take(suite.integKeyBytes),
-            skAr: take(suite.integKeyBytes),
-            skEi: take(suite.encrKeyBytes),
-            skEr: take(suite.encrKeyBytes),
-            skPi: take(suite.prfKeyBytes),
-            skPr: take(suite.prfKeyBytes)
+            skD: skD,
+            skAi: skAi,
+            skAr: skAr,
+            skEi: skEi,
+            skEr: skEr,
+            saltI: saltI,
+            saltR: saltR,
+            skPi: skPi,
+            skPr: skPr
         )
     }
 
-    /// RFC 7296 §2.17 Child SA KEYMAT
-    func deriveChildSAKeys(nonceI: Data, nonceR: Data, espEncBytes: Int = 32, espIntBytes: Int = 32) -> (encI: Data, intI: Data, encR: Data, intR: Data) {
-        let keymat = Self.prfPlus(alg: suite.prfAlg, key: skD, seed: nonceI + nonceR, length: (espEncBytes + espIntBytes) * 2)
+    /// RFC 7296 §2.17 Child SA KEYMAT (supports both CBC+HMAC and RFC 4106 AES-GCM-16 AEAD with 4-byte salt)
+    func deriveChildSAKeys(
+        nonceI: Data,
+        nonceR: Data,
+        espEncBytes: Int = 32,
+        espIntBytes: Int = 32,
+        espIsAEAD: Bool = false
+    ) -> (encI: Data, intI: Data, saltI: Data, encR: Data, intR: Data, saltR: Data) {
+        let saltLen = espIsAEAD ? 4 : 0
+        let intLen = espIsAEAD ? 0 : espIntBytes
+        let keymat = Self.prfPlus(alg: suite.prfAlg, key: skD, seed: nonceI + nonceR, length: (espEncBytes + saltLen + intLen) * 2)
         var off = 0
         func take(_ n: Int) -> Data {
+            guard n > 0 else { return Data() }
             let s = keymat.subdata(in: off..<(off + n))
             off += n
             return s
         }
-        return (take(espEncBytes), take(espIntBytes), take(espEncBytes), take(espIntBytes))
+        let encI = take(espEncBytes)
+        let saltI = take(saltLen)
+        let intI = take(intLen)
+        let encR = take(espEncBytes)
+        let saltR = take(saltLen)
+        let intR = take(intLen)
+        return (encI, intI, saltI, encR, intR, saltR)
     }
 }
 
-/// RFC 4187 EAP-AKA key derivation (FIPS 186-2 SHA-1 PRF) and AT_MAC helper
+/// RFC 4187 EAP-AKA (FIPS 186-2 SHA-1 PRF) and RFC 5448 EAP-AKA' (HMAC-SHA-256 PRF') key derivation & AT_MAC helper.
 struct EAPAKACrypto {
-    let kEncr: Data // 16 bytes
-    let kAut: Data  // 16 bytes
-    let msk: Data   // 64 bytes
-    let emsk: Data  // 64 bytes
+    let kEncr: Data     // 16 bytes
+    let kAut: Data      // 16 bytes (EAP-AKA) or 32 bytes (EAP-AKA')
+    let msk: Data       // 64 bytes
+    let emsk: Data      // 64 bytes
+    let isAKAPrime: Bool
 
     static func deriveKeys(identity: String, ik: Data, ck: Data) -> EAPAKACrypto {
         var mkInput = Data(identity.utf8)
@@ -218,12 +283,48 @@ struct EAPAKACrypto {
             kEncr: keyStream.subdata(in: 0..<16),
             kAut: keyStream.subdata(in: 16..<32),
             msk: keyStream.subdata(in: 32..<96),
-            emsk: keyStream.subdata(in: 96..<160)
+            emsk: keyStream.subdata(in: 96..<160),
+            isAKAPrime: false
+        )
+    }
+
+    /// 3GPP TS 33.402 Annex A.2: derives CK' and IK' from USIM CK, IK, SQN^AK (first 6 bytes of AUTN) and network name.
+    static func deriveCKPrimeIKPrime(ck: Data, ik: Data, sqnXorAk: Data, networkName: Data) -> (ckPrime: Data, ikPrime: Data) {
+        let key = ck + ik
+        var s = Data([0x20]) // FC = 0x20
+        s.append(networkName)
+        let l0 = UInt16(networkName.count)
+        s.append(contentsOf: [UInt8(l0 >> 8), UInt8(l0 & 0xFF)])
+        let sqn6 = Data(sqnXorAk.prefix(6))
+        s.append(sqn6)
+        let l1 = UInt16(sqn6.count)
+        s.append(contentsOf: [UInt8(l1 >> 8), UInt8(l1 & 0xFF)])
+
+        let out = Data(HMAC<SHA256>.authenticationCode(for: s, using: SymmetricKey(data: key)))
+        return (out.subdata(in: 0..<16), out.subdata(in: 16..<32))
+    }
+
+    /// RFC 5448 §3.3 EAP-AKA' PRF' key derivation (208 bytes: K_encr(16) || K_aut(32) || K_re(32) || MSK(64) || EMSK(64)).
+    static func deriveKeysAKAPrime(identity: String, ikPrime: Data, ckPrime: Data) -> EAPAKACrypto {
+        let mkKey = ikPrime + ckPrime
+        let seed = Data("EAP-AKA'".utf8) + Data(identity.utf8)
+        let keyStream = IKEv2Keys.prfPlus(alg: 5, key: mkKey, seed: seed, length: 208)
+        return EAPAKACrypto(
+            kEncr: keyStream.subdata(in: 0..<16),
+            kAut: keyStream.subdata(in: 16..<48),
+            msk: keyStream.subdata(in: 80..<144),
+            emsk: keyStream.subdata(in: 144..<208),
+            isAKAPrime: true
         )
     }
 
     static func hmacSHA1_128(kAut: Data, data: Data) -> Data {
         let mac = HMAC<Insecure.SHA1>.authenticationCode(for: data, using: SymmetricKey(data: kAut))
+        return Data(mac).prefix(16)
+    }
+
+    static func hmacSHA256_128(kAut: Data, data: Data) -> Data {
+        let mac = HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: kAut))
         return Data(mac).prefix(16)
     }
 
