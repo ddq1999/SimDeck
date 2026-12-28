@@ -10,6 +10,7 @@ struct CardsListView: View {
     @State private var searchText = ""
     @State private var showingAddCard = false
     @State private var showingBackupSheet = false
+    @State private var showingAnalyticsSheet = false
     @State private var editingMetaCard: SimCardRecord?
     @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
@@ -22,6 +23,7 @@ struct CardsListView: View {
     @ObservedObject private var iconStore = CarrierIconStore.shared
     @ObservedObject private var visualStore = CardVisualStore.shared
     @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
+    @ObservedObject private var privacyManager = PrivacyManager.shared
     private let successHaptic = UINotificationFeedbackGenerator()
 
     private enum CardFilter: String, CaseIterable {
@@ -244,10 +246,50 @@ struct CardsListView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         Button {
-                            showingBackupSheet = true
+                            showingAnalyticsSheet = true
                         } label: {
-                            Image(systemName: "ellipsis.circle")
+                            Image(systemName: "calendar")
                         }
+                        .accessibilityLabel("保号日历与账单统计")
+
+                        Menu {
+                            Button {
+                                showingAnalyticsSheet = true
+                            } label: {
+                                Label("保号日历与账单统计", systemImage: "calendar.badge.clock")
+                            }
+
+                            Button {
+                                privacyManager.isPrivacyMaskEnabled.toggle()
+                            } label: {
+                                Label(
+                                    privacyManager.isPrivacyMaskEnabled ? "关闭截图打码模式" : "开启截图打码模式",
+                                    systemImage: privacyManager.isPrivacyMaskEnabled ? "eye" : "eye.slash"
+                                )
+                            }
+
+                            Button {
+                                privacyManager.toggleAppLock()
+                            } label: {
+                                Label(
+                                    privacyManager.isAppLockEnabled ? "关闭 \(privacyManager.biometryLabel) 锁" : "开启 \(privacyManager.biometryLabel) 锁",
+                                    systemImage: privacyManager.isAppLockEnabled ? "lock.open" : privacyManager.biometrySystemImage
+                                )
+                            }
+
+                            Divider()
+
+                            Button {
+                                showingBackupSheet = true
+                            } label: {
+                                Label("备份与恢复", systemImage: "externaldrive")
+                            }
+                        } label: {
+                            Image(systemName: privacyManager.isPrivacyMaskEnabled ? "eye.slash.circle.fill" : "ellipsis.circle")
+                                .foregroundStyle(privacyManager.isPrivacyMaskEnabled ? Color.orange : Color.accentColor)
+                        }
+                        .accessibilityLabel("更多选项")
+
                         Button {
                             showingAddCard = true
                         } label: {
@@ -255,6 +297,9 @@ struct CardsListView: View {
                         }
                     }
                 }
+            }
+            .sheet(isPresented: $showingAnalyticsSheet) {
+                CardsAnalyticsView(cards: cards)
             }
             .sheet(isPresented: $showingBackupSheet) {
                 SimDeckBackupSheet(cards: cards)
@@ -471,6 +516,7 @@ struct PhysicalSimCardView: View {
     @ObservedObject var metadataStore: ProfileMetadataStore
     @ObservedObject var iconStore: CarrierIconStore
     @ObservedObject var visualStore: CardVisualStore
+    @ObservedObject private var privacyManager = PrivacyManager.shared
     let refreshToken: Int
     var heightOverride: CGFloat? = nil
     var showKeepAliveButton: Bool = true
@@ -530,7 +576,7 @@ struct PhysicalSimCardView: View {
 
     private var isPhoneMasked: Bool {
         let _ = visualStore.revision
-        return visualStore.isPhoneMasked(for: card.id)
+        return privacyManager.isPrivacyMaskEnabled || visualStore.isPhoneMasked(for: card.id)
     }
 
     private var expiryProgress: Double {

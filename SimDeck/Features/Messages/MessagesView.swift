@@ -5,9 +5,12 @@ struct MessagesView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @ObservedObject private var forwarder = SMSForwarder.shared
+    @ObservedObject private var privacyManager = PrivacyManager.shared
 
     @State private var searchText = ""
     @State private var showingCompose = false
+    @State private var showingForwardSheet = false
     @State private var recipient = ""
     @State private var draftText = ""
     @State private var quickReplyConv: SMSConversation?
@@ -99,7 +102,7 @@ struct MessagesView: View {
                                     }
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            Text(conv.peer)
+                                            Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskIdentifier(conv.peer, keepPrefix: 2, keepSuffix: 2) : conv.peer)
                                                 .font(.headline)
                                                 .lineLimit(1)
                                             Spacer()
@@ -118,7 +121,7 @@ struct MessagesView: View {
                                                 .clipShape(Capsule())
                                         }
                                         HStack(alignment: .bottom, spacing: 8) {
-                                            Text(conv.latest.body)
+                                            Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskSMSPreview(conv.latest.body) : conv.latest.body)
                                                 .font(.subheadline)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(2)
@@ -209,14 +212,27 @@ struct MessagesView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        recipient = ""
-                        draftText = ""
-                        showingCompose = true
-                    } label: {
-                        Image(systemName: "square.and.pencil")
+                    HStack(spacing: 14) {
+                        Button {
+                            showingForwardSheet = true
+                        } label: {
+                            Image(systemName: forwarder.activeChannelCount > 0 ? "arrow.turn.up.forward.iphone" : "paperplane")
+                                .foregroundStyle(forwarder.activeChannelCount > 0 ? Color.green : Color.accentColor)
+                        }
+                        .accessibilityLabel("短信自动转发")
+
+                        Button {
+                            recipient = ""
+                            draftText = ""
+                            showingCompose = true
+                        } label: {
+                            Image(systemName: "square.and.pencil")
+                        }
                     }
                 }
+            }
+            .sheet(isPresented: $showingForwardSheet) {
+                SMSForwardSettingsSheet()
             }
             .sheet(item: $quickReplyConv) { conv in
                 let lineBadge = metadataStore.lineBadge(
@@ -310,6 +326,7 @@ private struct SMSThreadView: View {
     let recipientDisplay: String
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
+    @ObservedObject private var privacyManager = PrivacyManager.shared
     @State private var replyText = ""
 
     private var threadMessages: [SMSMessage] {
@@ -340,7 +357,7 @@ private struct SMSThreadView: View {
                             HStack {
                                 if msg.direction == .outgoing { Spacer(minLength: 48) }
                                 VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 3) {
-                                    Text(msg.body)
+                                    Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskSMSPreview(msg.body) : msg.body)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
                                         .background(msg.direction == .outgoing ? Color.accentColor : Color(.secondarySystemBackground))

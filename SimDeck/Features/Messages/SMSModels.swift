@@ -116,6 +116,7 @@ final class SMSStore: ObservableObject {
         if message.direction == .incoming {
             unreadIDs.insert(message.id)
             saveUnread()
+            SMSForwarder.shared.forwardIfEnabled(message: message)
         }
         if messages.count > maxMessages {
             let dropped = messages.prefix(messages.count - maxMessages)

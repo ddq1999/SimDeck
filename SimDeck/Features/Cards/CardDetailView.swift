@@ -16,6 +16,7 @@ struct CardDetailView: View {
     @State private var showAppearancePicker = false
     @ObservedObject private var visualStore = CardVisualStore.shared
     @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
+    @ObservedObject private var privacyManager = PrivacyManager.shared
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -138,23 +139,35 @@ struct CardDetailView: View {
                     }
                 )
                 LabeledContent("手机号码") {
-                    TextField("+63  9xxxxxxxxx", text: $card.phoneNumber)
-                        .multilineTextAlignment(.trailing)
-                        .keyboardType(.phonePad)
-                        .onChange(of: card.phoneNumber) { _, newVal in
-                            let formatted = CountryLookup.formatPhoneWithTwoSpaces(newVal)
-                            if formatted != newVal {
-                                card.phoneNumber = formatted
+                    if privacyManager.isPrivacyMaskEnabled {
+                        Text(CountryCardTheme.maskPhoneNumber(card.phoneNumber))
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField("+63  9xxxxxxxxx", text: $card.phoneNumber)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.phonePad)
+                            .onChange(of: card.phoneNumber) { _, newVal in
+                                let formatted = CountryLookup.formatPhoneWithTwoSpaces(newVal)
+                                if formatted != newVal {
+                                    card.phoneNumber = formatted
+                                }
+                                syncMetadataFromCard()
                             }
-                            syncMetadataFromCard()
-                        }
+                    }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("ICCID").font(.caption).foregroundStyle(.secondary)
-                    TextField("输入 ICCID", text: $card.iccid)
-                        .font(.footnote.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    if privacyManager.isPrivacyMaskEnabled {
+                        Text(privacyManager.maskIdentifier(card.iccid, keepPrefix: 4, keepSuffix: 4))
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField("输入 ICCID", text: $card.iccid)
+                            .font(.footnote.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
                 }
             }
 
