@@ -256,6 +256,37 @@ enum CountryCardTheme {
         Preset(id: "EMERALD", title: "祖母绿", subtitle: "深林墨绿金属质感")
     ]
 
+    /// All selectable presets: curated descriptions first, plus every remaining bundled `card_bg_<iso>` artwork
+    /// detected dynamically from Assets.xcassets (so all 181+ countries appear in the manual picker automatically).
+    static let allSelectablePresets: [Preset] = {
+        let curated = selectablePresets
+        let curatedIDs = Set(curated.map { $0.id.uppercased() })
+        let tailIDs: Set<String> = ["OBSIDIAN", "AURORA", "EMERALD"]
+        let head = curated.filter { !tailIDs.contains($0.id.uppercased()) }
+        let tail = curated.filter { tailIDs.contains($0.id.uppercased()) }
+
+        // Check every ISO in CountryLookup + +1 Caribbean territories that share calling code 1
+        var candidateISOs = Set(CountryLookup.allCountries.map { $0.iso.uppercased() })
+        candidateISOs.formUnion(["PR", "BS", "BB", "BM", "DO", "HT", "JM", "KY", "TT"])
+
+        let extras: [Preset] = candidateISOs
+            .filter { !curatedIDs.contains($0) && bundledArtworkName(forThemeKey: $0) != nil }
+            .sorted { a, b in
+                CountryLookup.name(forISO: a).localizedCompare(CountryLookup.name(forISO: b)) == .orderedAscending
+            }
+            .map { iso in
+                let flag = CountryLookup.flag(forISO: iso)
+                let zh = CountryLookup.name(forISO: iso)
+                let en = englishName(forISO: iso)
+                return Preset(
+                    id: iso,
+                    title: "\(flag) \(zh.isEmpty ? en : zh)",
+                    subtitle: "\(en) · \(iso)"
+                )
+            }
+        return head + extras + tail
+    }()
+
     /// Maps any supported 2-letter ISO code automatically to its bundled `card_bg_<iso>` imageset in Assets.xcassets.
     static func bundledArtworkName(forThemeKey key: String) -> String? {
         let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -804,9 +835,20 @@ struct CardAppearanceSheet: View {
     let resolvedISO: String?
     @ObservedObject private var visualStore = CardVisualStore.shared
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var searchText = ""
 
     private var currentOverride: String {
         visualStore.themeOverride(for: cardID) ?? "AUTO"
+    }
+
+    private var filteredPresets: [CountryCardTheme.Preset] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return CountryCardTheme.allSelectablePresets }
+        return CountryCardTheme.allSelectablePresets.filter { p in
+            p.id.localizedCaseInsensitiveContains(q) ||
+            p.title.localizedCaseInsensitiveContains(q) ||
+            p.subtitle.localizedCaseInsensitiveContains(q)
+        }
     }
 
     var body: some View {
@@ -857,8 +899,8 @@ struct CardAppearanceSheet: View {
                     }
                 }
 
-                Section("预设主题") {
-                    ForEach(CountryCardTheme.selectablePresets) { preset in
+                Section("预设主题 (\(filteredPresets.count))") {
+                    ForEach(filteredPresets) { preset in
                         Button {
                             visualStore.clearCustomBackground(for: cardID)
                             visualStore.setThemeOverride(preset.id == "AUTO" ? nil : preset.id, for: cardID)
@@ -894,6 +936,7 @@ struct CardAppearanceSheet: View {
             }
             .navigationTitle("卡面样式")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索国家名、英文或简写（如 马尔代夫 / MV）")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
