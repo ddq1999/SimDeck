@@ -496,6 +496,9 @@ final class TelegramBotController: ObservableObject {
         case "cmd:list":
             await sendProfileList(token: group.token, chatID: chatID, messageID: messageID)
             appendLog(command: "btn:list", result: "已打开卡列表")
+        case "cmd:slots":
+            await sendSlotsPanel(token: group.token, chatID: chatID, messageID: messageID)
+            appendLog(command: "btn:slots", result: "查看读卡器卡槽")
         case "cmd:recent":
             await sendRecentSMSPanel(token: group.token, chatID: chatID, messageID: messageID)
             appendLog(command: "btn:recent", result: "查看最近短信")
@@ -543,6 +546,8 @@ final class TelegramBotController: ObservableObject {
                 } else {
                     await sendMessage(text: "该快捷回复已过期，请直接点「📨 发短信」输入号码。", replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
                 }
+            } else if data.hasPrefix("slot:"), let idx = Int(data.dropFirst(5)) {
+                await runSwitchReaderSlot(index: idx, group: group, chatID: chatID)
             } else if data.hasPrefix("swv:"), let idx = Int(data.dropFirst(4)) {
                 await runSwitchProfile(index: idx, startVoWiFi: true, group: group, chatID: chatID)
             } else if data.hasPrefix("sw:"), let idx = Int(data.dropFirst(3)) {
@@ -866,7 +871,54 @@ final class TelegramBotController: ObservableObject {
             ["text": "🔄 刷新列表", "callback_data": "cmd:list"],
             ["text": "⬅️ 返回主菜单", "callback_data": "cmd:menu"]
         ])
+        if (usbReader?.slots.count ?? 0) > 1 {
+            keyboard.append([["text": "🔀 切换读卡器卡槽", "callback_data": "cmd:slots"]])
+        }
         await upsertPanel(text: lines.joined(separator: "\n"), replyMarkup: ["inline_keyboard": keyboard], token: token, chatID: chatID, messageID: messageID)
+    }
+
+    private func sendSlotsPanel(token: String, chatID: String, messageID: Int64?) async {
+        guard let reader = usbReader else { return }
+        if reader.slots.isEmpty {
+            await upsertPanel(text: "⚠️ 未检测到任何 USB 读卡器卡槽。", replyMarkup: mainMenuMarkup(), token: token, chatID: chatID, messageID: messageID)
+            return
+        }
+        var lines = ["🔀 USB 读卡器卡槽（共 \(reader.slots.count) 个）："]
+        var keyboard: [[[String: String]]] = []
+        for (idx, slot) in reader.slots.enumerated() {
+            let num = idx + 1
+            let activeMark = (reader.connectedSlotName == slot.name) ? "✅ [当前]" : "⚪️"
+            let label = reader.displaySlotName(slot.name)
+            if let summary = reader.slotSummaries[slot.name], !summary.activeProfileTitle.isEmpty {
+                lines.append("\(num). \(activeMark) \(label) · \(summary.activeFlag) \(summary.activeProfileTitle)")
+            } else {
+                lines.append("\(num). \(activeMark) \(label)")
+            }
+            keyboard.append([["text": "切换至卡槽 \(num) (\(label.prefix(10)))", "callback_data": "slot:\(num)"]])
+        }
+        keyboard.append([["text": "⬅️ 返回主菜单", "callback_data": "cmd:menu"]])
+        await upsertPanel(text: lines.joined(separator: "\n"), replyMarkup: ["inline_keyboard": keyboard], token: token, chatID: chatID, messageID: messageID)
+    }
+
+    private func runSwitchReaderSlot(index: Int, group: MergedBotPollingGroup, chatID: String) async {
+        guard let reader = usbReader, let manager = voWiFiManager else { return }
+        guard !reader.isBusy else {
+            await sendMessage(text: "⏳ 读卡器正忙，请稍后重试", replyMarkup: nil, token: group.token, chatID: chatID)
+            return
+        }
+        guard index >= 1 && index <= reader.slots.count else {
+            await sendMessage(text: "❌ 卡槽序号无效", replyMarkup: nil, token: group.token, chatID: chatID)
+            return
+        }
+        let target = reader.slots[index - 1]
+        let label = reader.displaySlotName(target.name)
+        await sendMessage(text: "🔀 正在切换至读卡器 #\(index)（\(label)）…", replyMarkup: nil, token: group.token, chatID: chatID)
+        if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
+            manager.stop()
+        }
+        await reader.switchToSlot(target.name)
+        appendLog(command: "slot:\(index)", result: label)
+        await sendMessage(text: "✅ 已切换至 \(label)\n\n\(buildStatusText(allowSMS: group.allowRemoteSMS))", replyMarkup: mainMenuMarkup(), token: group.token, chatID: chatID)
     }
 
     private func runSwitchProfile(index: Int, startVoWiFi: Bool, group: MergedBotPollingGroup, chatID: String) async {

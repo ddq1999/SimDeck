@@ -42,11 +42,23 @@ enum EUICCError: LocalizedError {
     }
 }
 
+struct SlotCachedSummary: Equatable {
+    let slotName: String
+    let eidTail: String
+    let activeProfileTitle: String
+    let activeFlag: String
+    let profileCount: Int
+    let plmn: String
+    let lastReadAt: Date
+}
+
 @MainActor
 final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var isSupportedBySigning = false
     @Published private(set) var slots: [SmartCardSlotItem] = []
     @Published private(set) var connectedSlotName: String?
+    @Published private(set) var slotSummaries: [String: SlotCachedSummary] = [:]
+    @Published private(set) var slotAliases: [String: String] = UserDefaults.standard.dictionary(forKey: "simdeck.usb_slot_aliases.v1") as? [String: String] ?? [:]
     @Published private(set) var isBusy = false
     @Published private(set) var euiccInfo = EUICCInfo()
     @Published private(set) var usimIdentity: USIMIdentity?
@@ -151,6 +163,26 @@ final class USBSmartCardReaderManager: ObservableObject {
 
     // MARK: - High-level eUICC actions
 
+    func displaySlotName(_ slotName: String) -> String {
+        let alias = slotAliases[slotName]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return alias.isEmpty ? slotName : alias
+    }
+
+    func setSlotAlias(_ rawAlias: String, for slotName: String) {
+        let clean = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            slotAliases.removeValue(forKey: slotName)
+        } else {
+            slotAliases[slotName] = clean
+        }
+        UserDefaults.standard.set(slotAliases, forKey: "simdeck.usb_slot_aliases.v1")
+    }
+
+    func switchToSlot(_ slotName: String) async {
+        guard !isBusy, slotName != connectedSlotName else { return }
+        await readCard(slotName: slotName)
+    }
+
     func readCard(slotName: String) async {
         guard !isBusy else { return }
         isBusy = true
@@ -241,6 +273,16 @@ final class USBSmartCardReaderManager: ObservableObject {
             self.usimIdentity = result.2
             self.profiles = result.3
             self.fallbackICCID = result.4
+            let active = result.3.first(where: { $0.isEnabled })
+            self.slotSummaries[slotName] = SlotCachedSummary(
+                slotName: slotName,
+                eidTail: result.1.eid.count >= 4 ? String(result.1.eid.suffix(4)) : result.1.eid,
+                activeProfileTitle: active?.displayTitle ?? "",
+                activeFlag: active?.flagEmoji ?? "",
+                profileCount: result.3.count,
+                plmn: result.2?.plmn ?? "",
+                lastReadAt: Date()
+            )
             self.statusMessage = "已读卡 · \(result.3.count) 个 Profile"
         } catch {
             self.lastError = error.localizedDescription

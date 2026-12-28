@@ -14,6 +14,8 @@ struct ReaderView: View {
     @State private var parsedLPA: LPAActivationCode?
     @State private var renamingProfile: EUICCProfile?
     @State private var renameText = ""
+    @State private var renamingSlotName: String?
+    @State private var slotAliasDraft = ""
     @State private var deletingProfile: EUICCProfile?
     @State private var showAdvancedBLE = false
     @State private var showDebugLog = false
@@ -43,6 +45,10 @@ struct ReaderView: View {
             ScrollView {
                 SimDeckAdaptiveContainer {
                     VStack(alignment: .leading, spacing: 14) {
+                        if usbReader.slots.count > 1 {
+                            multiSlotSwitcherStrip
+                        }
+
                         readerHeaderCard
 
                         if usbReader.connectedSlotName != nil {
@@ -191,6 +197,27 @@ struct ReaderView: View {
             .navigationDestination(isPresented: $showVoWiFiDiagnostics) {
                 VoWiFiView(usbReader: usbReader, voWiFiManager: voWiFiManager)
             }
+            .alert("重命名读卡器备注", isPresented: Binding(
+                get: { renamingSlotName != nil },
+                set: { if !$0 { renamingSlotName = nil } }
+            )) {
+                TextField("如：主力槽 / 英国卡槽", text: $slotAliasDraft)
+                Button("清除备注", role: .destructive) {
+                    if let target = renamingSlotName {
+                        usbReader.setSlotAlias("", for: target)
+                    }
+                    renamingSlotName = nil
+                }
+                Button("取消", role: .cancel) { renamingSlotName = nil }
+                Button("保存") {
+                    if let target = renamingSlotName {
+                        usbReader.setSlotAlias(slotAliasDraft, for: target)
+                    }
+                    renamingSlotName = nil
+                }
+            } message: {
+                Text("仅保存在本机，方便区分拓展坞上的多个 USB 读卡器。")
+            }
             .alert("修改 Profile 昵称", isPresented: Binding(
                 get: { renamingProfile != nil },
                 set: { if !$0 { renamingProfile = nil } }
@@ -240,9 +267,16 @@ struct ReaderView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(usbReader.connectedSlotName ?? usbReader.slots.first?.name ?? "未检测到 USB 读卡器")
+                    let rawTitle = usbReader.connectedSlotName ?? usbReader.slots.first?.name
+                    Text(rawTitle.map { usbReader.displaySlotName($0) } ?? "未检测到 USB 读卡器")
                         .font(.headline)
                         .lineLimit(1)
+                    if let rawTitle, usbReader.slotAliases[rawTitle] != nil {
+                        Text(rawTitle)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
 
                     if !usbReader.euiccInfo.eid.isEmpty {
                         Button {
@@ -712,14 +746,95 @@ struct ReaderView: View {
 
     // MARK: - Auxiliary Cards
 
+    private var multiSlotSwitcherStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(Array(usbReader.slots.enumerated()), id: \.element.id) { idx, slot in
+                    let isSelected = usbReader.connectedSlotName == slot.name
+                    let summary = usbReader.slotSummaries[slot.name]
+                    let title = usbReader.displaySlotName(slot.name)
+
+                    Button {
+                        Task { await usbReader.switchToSlot(slot.name) }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(isSelected ? Color.green : Color.secondary.opacity(0.4))
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(title == slot.name ? "卡槽 \(idx + 1) · \(title)" : title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                    .lineLimit(1)
+                                if let summary {
+                                    let sub = summary.activeProfileTitle.isEmpty
+                                        ? "\(summary.profileCount) 张 Profile"
+                                        : "\(summary.activeFlag) \(summary.activeProfileTitle) · \(summary.profileCount) 张"
+                                    Text(sub)
+                                        .font(.caption2)
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                                        .lineLimit(1)
+                                } else {
+                                    Text(isSelected ? "已连接" : "点击切换并读卡")
+                                        .font(.caption2)
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.82) : Color.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.18), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(usbReader.isBusy)
+                    .contextMenu {
+                        Button {
+                            renamingSlotName = slot.name
+                            slotAliasDraft = usbReader.slotAliases[slot.name] ?? ""
+                        } label: {
+                            Label("重命名此读卡器备注", systemImage: "pencil")
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 1)
+        }
+    }
+
     private var slotPickerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("检测到读卡器卡槽")
+            Text(usbReader.slots.count > 1 ? "检测到 \(usbReader.slots.count) 个读卡器卡槽（点击读取，长按可备注）" : "检测到读卡器卡槽")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ForEach(usbReader.slots) { slot in
-                HStack {
-                    Text(slot.name).font(.body.weight(.medium))
+            ForEach(Array(usbReader.slots.enumerated()), id: \.element.id) { idx, slot in
+                let summary = usbReader.slotSummaries[slot.name]
+                HStack(spacing: 12) {
+                    SimDeckIconBadge(systemImage: "simcard", colors: [.blue, .cyan], size: 34)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(usbReader.displaySlotName(slot.name))
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                        if let summary {
+                            let label = summary.activeProfileTitle.isEmpty
+                                ? "已缓存 \(summary.profileCount) 张 Profile"
+                                : "\(summary.activeFlag) \(summary.activeProfileTitle) · \(summary.profileCount) 张"
+                            Text(label)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("卡槽 #\(idx + 1) · \(slot.name)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer()
                     Button("读取卡片") {
                         Task { await usbReader.readCard(slotName: slot.name) }
@@ -730,6 +845,14 @@ struct ReaderView: View {
                 }
                 .padding(14)
                 .simDeckCard()
+                .contextMenu {
+                    Button {
+                        renamingSlotName = slot.name
+                        slotAliasDraft = usbReader.slotAliases[slot.name] ?? ""
+                    } label: {
+                        Label("重命名备注", systemImage: "pencil")
+                    }
+                }
             }
         }
     }
