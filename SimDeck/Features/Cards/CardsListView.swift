@@ -106,183 +106,53 @@ struct CardsListView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if cards.isEmpty {
-                    ContentUnavailableView {
-                        Label("暂无卡片", systemImage: "simcard")
-                    } description: {
-                        Text("添加你的 SIM / eSIM 卡片，享受国旗地标卡面、保号倒计时和本地提醒。")
-                    } actions: {
-                        Button("添加第一张卡片") {
-                            showingAddCard = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else {
-                    let visibleCards = filteredCards
-                    ScrollView {
-                        SimDeckAdaptiveContainer(maxWidth: 1120) {
-                            VStack(alignment: .leading, spacing: 16) {
-                                summaryStrip
-
-                                if orgStore.hasAnyAssignedGroup {
-                                    groupFilterStrip
-                                }
-
-                                HStack {
-                                    Text(activeFilter == .all ? "全部卡片 (\(visibleCards.count))" : "筛选结果 (\(visibleCards.count))")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    if activeFilter != .all || !activeGroup.isEmpty {
-                                        Button("清除筛选") {
-                                            withAnimation(.easeInOut(duration: 0.2)) {
-                                                activeFilter = .all
-                                                activeGroup = ""
-                                            }
-                                        }
-                                        .font(.caption2.weight(.semibold))
-                                    }
-                                    Spacer()
-                                    Menu {
-                                        ForEach(CardSortOption.allCases) { opt in
-                                            Button {
-                                                withAnimation(.easeInOut(duration: 0.2)) {
-                                                    sortOption = opt
-                                                }
-                                            } label: {
-                                                Label(opt.rawValue, systemImage: sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
-                                            }
-                                        }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "arrow.up.arrow.down")
-                                                .font(.caption2)
-                                            Text(sortOption.rawValue)
-                                                .font(.caption.weight(.medium))
-                                        }
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color(.secondarySystemGroupedBackground))
-                                        .clipShape(Capsule())
-                                    }
-                                }
-                                .padding(.horizontal, 2)
-
-                                if visibleCards.isEmpty {
-                                    ContentUnavailableView(
-                                        "没有匹配的卡片",
-                                        systemImage: "line.3.horizontal.decrease.circle",
-                                        description: Text("尝试调整搜索关键词或切换筛选条件。")
-                                    )
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 24)
-                                } else {
-                                    LazyVGrid(columns: gridColumns, spacing: 16) {
-                                        ForEach(visibleCards) { card in
-                                            NavigationLink(destination: CardDetailView(card: card)) {
-                                                PhysicalSimCardView(
-                                                    card: card,
-                                                    metadataStore: metadataStore,
-                                                    iconStore: iconStore,
-                                                    visualStore: visualStore,
-                                                    refreshToken: keepAliveRefreshToken,
-                                                    onKeepAlive: {
-                                                        confirmingKeepAliveCard = card
-                                                    }
-                                                )
-                                            }
-                                            .buttonStyle(SimDeckPressButtonStyle(scale: 0.985))
-                                            .contextMenu {
-                                                let metaPhone = metadataStore.metadata(for: card.iccid)?.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                                let copyPhone = metaPhone.isEmpty ? card.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) : metaPhone
-                                                if !copyPhone.isEmpty {
-                                                    Button {
-                                                        UIPasteboard.general.string = copyPhone
-                                                        successHaptic.notificationOccurred(.success)
-                                                        copiedToast = "已复制 \(copyPhone)"
-                                                        Task { @MainActor in
-                                                            try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                                            if copiedToast == "已复制 \(copyPhone)" {
-                                                                copiedToast = nil
-                                                            }
-                                                        }
-                                                    } label: {
-                                                        Label("复制手机号", systemImage: "doc.on.doc")
-                                                    }
-                                                }
-                                                Button {
-                                                    confirmingKeepAliveCard = card
-                                                } label: {
-                                                    Label("确认保号（+\(max(1, card.renewalCycleDays))天）", systemImage: "checkmark.shield")
-                                                }
-                                                Button {
-                                                    editingAppearanceCard = card
-                                                } label: {
-                                                    Label("更换卡面背景", systemImage: "photo.on.rectangle.angled")
-                                                }
-                                                Menu {
-                                                    Button {
-                                                        orgStore.setGroup("", for: card.id)
-                                                    } label: {
-                                                        Label("未分组", systemImage: orgStore.group(for: card.id).isEmpty ? "checkmark" : "circle")
-                                                    }
-                                                    ForEach(orgStore.allAvailableGroups, id: \.self) { g in
-                                                        Button {
-                                                            orgStore.setGroup(g, for: card.id)
-                                                        } label: {
-                                                            Label(g, systemImage: orgStore.group(for: card.id) == g ? "checkmark" : "folder")
-                                                        }
-                                                    }
-                                                    Divider()
-                                                    Button {
-                                                        showingGroupManager = true
-                                                    } label: {
-                                                        Label("新建/管理分组…", systemImage: "folder.badge.plus")
-                                                    }
-                                                } label: {
-                                                    let curG = orgStore.group(for: card.id)
-                                                    Label(curG.isEmpty ? "设置分组" : "分组：\(curG)", systemImage: "folder")
-                                                }
-                                                if !card.iccid.isEmpty {
-                                                    Button {
-                                                        editingMetaCard = card
-                                                    } label: {
-                                                        Label("编辑备注与元数据", systemImage: "note.text")
-                                                    }
-                                                }
-                                                Divider()
-                                                Button(role: .destructive) {
-                                                    deletingCard = card
-                                                } label: {
-                                                    Label("删除卡片", systemImage: "trash")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                recentActivityCard
-                            }
-                        }
-                    }
-                    .background(Color(.systemGroupedBackground))
+            cardsNavigationContent
+                .sheet(isPresented: $showingAnalyticsSheet) {
+                    CardsAnalyticsView(cards: cards)
                 }
-            }
-            .overlay(alignment: .top) {
-                if let toast = copiedToast {
-                    Text(toast)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.82))
-                        .clipShape(Capsule())
-                        .padding(.top, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: copiedToast)
+                .sheet(isPresented: $showingLPAVault) {
+                    LPAVaultView()
                 }
-            }
+                .sheet(isPresented: $showingGroupManager) {
+                    CardGroupManagerSheet()
+                }
+                .sheet(isPresented: $showingReorderSheet) {
+                    CardReorderSheet(allCards: cards)
+                }
+                .sheet(isPresented: $showingCarrierGuide) {
+                    CarrierGuideSheet()
+                }
+                .fullScreenCover(isPresented: $showingStandbyDock) {
+                    StandbyDockView(usbReader: container.usbReader, voWiFiManager: container.voWiFiManager)
+                }
+                .sheet(isPresented: $showingAppIconSheet) {
+                    AppIconPickerSheet()
+                }
+                .sheet(isPresented: $showingBackupSheet) {
+                    SimDeckBackupSheet(cards: cards)
+                }
+                .sheet(isPresented: $showingAddCard) {
+                    AddSimCardSheet()
+                }
+                .sheet(item: $editingAppearanceCard) { card in
+                    let iso = CountryCardTheme.resolveISO(countryCode: card.countryCode, phone: card.phoneNumber, iccid: card.iccid)
+                    CardAppearanceSheet(cardID: card.id, cardTitle: card.nickname, resolvedISO: iso)
+                }
+                .sheet(item: $editingMetaCard) { card in
+                    ProfileMetadataEditorSheet(
+                        iccid: card.iccid,
+                        fallbackTitle: card.nickname,
+                        fallbackCarrier: card.carrier,
+                        fallbackFlag: "",
+                        store: metadataStore
+                    )
+                }
+        }
+    }
+
+    private var cardsNavigationContent: some View {
+        mainCardsContent
+            .overlay(alignment: .top) { copiedToastOverlay }
             .navigationTitle("我的卡片")
             .onChange(of: orgStore.lastRenameEvent.token) { _, _ in
                 let ev = orgStore.lastRenameEvent
@@ -298,138 +168,8 @@ struct CardsListView: View {
             .searchable(text: $searchText, prompt: "搜索名称、运营商、国家、ICCID 或号码")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        Button {
-                            showingAnalyticsSheet = true
-                        } label: {
-                            Image(systemName: "calendar")
-                        }
-                        .accessibilityLabel("保号日历与账单统计")
-
-                        Menu {
-                            Button {
-                                showingAnalyticsSheet = true
-                            } label: {
-                                Label("保号日历与账单统计", systemImage: "calendar.badge.clock")
-                            }
-
-                            Button {
-                                showingLPAVault = true
-                            } label: {
-                                Label("未启用 eSIM 库 & LPA 解析", systemImage: "tray.full")
-                            }
-
-                            Button {
-                                showingGroupManager = true
-                            } label: {
-                                Label("管理卡片分组", systemImage: "folder")
-                            }
-
-                            Button {
-                                sortOption = .customOrder
-                                showingReorderSheet = true
-                            } label: {
-                                Label("自定义排序卡片", systemImage: "arrow.up.arrow.down.square")
-                            }
-
-                            Button {
-                                showingCarrierGuide = true
-                            } label: {
-                                Label("海外保号卡速查", systemImage: "globe.badge.chevron.backward")
-                            }
-
-                            Button {
-                                showingStandbyDock = true
-                            } label: {
-                                Label("纯黑挂机模式", systemImage: "moon.stars")
-                            }
-
-                            Button {
-                                showingAppIconSheet = true
-                            } label: {
-                                Label("更换 App 图标", systemImage: "app.badge")
-                            }
-
-                            Divider()
-
-                            Button {
-                                privacyManager.isPrivacyMaskEnabled.toggle()
-                            } label: {
-                                Label(
-                                    privacyManager.isPrivacyMaskEnabled ? "关闭截图打码模式" : "开启截图打码模式",
-                                    systemImage: privacyManager.isPrivacyMaskEnabled ? "eye" : "eye.slash"
-                                )
-                            }
-
-                            Button {
-                                privacyManager.toggleAppLock()
-                            } label: {
-                                Label(
-                                    privacyManager.isAppLockEnabled ? "关闭 \(privacyManager.biometryLabel) 锁" : "开启 \(privacyManager.biometryLabel) 锁",
-                                    systemImage: privacyManager.isAppLockEnabled ? "lock.open" : privacyManager.biometrySystemImage
-                                )
-                            }
-
-                            Divider()
-
-                            Button {
-                                showingBackupSheet = true
-                            } label: {
-                                Label("备份与恢复", systemImage: "externaldrive")
-                            }
-                        } label: {
-                            Image(systemName: privacyManager.isPrivacyMaskEnabled ? "eye.slash.circle.fill" : "ellipsis.circle")
-                                .foregroundStyle(privacyManager.isPrivacyMaskEnabled ? Color.orange : Color.accentColor)
-                        }
-                        .accessibilityLabel("更多选项")
-
-                        Button {
-                            showingAddCard = true
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                    }
+                    trailingToolbarButtons
                 }
-            }
-            .sheet(isPresented: $showingAnalyticsSheet) {
-                CardsAnalyticsView(cards: cards)
-            }
-            .sheet(isPresented: $showingLPAVault) {
-                LPAVaultView()
-            }
-            .sheet(isPresented: $showingGroupManager) {
-                CardGroupManagerSheet()
-            }
-            .sheet(isPresented: $showingReorderSheet) {
-                CardReorderSheet(allCards: cards)
-            }
-            .sheet(isPresented: $showingCarrierGuide) {
-                CarrierGuideSheet()
-            }
-            .fullScreenCover(isPresented: $showingStandbyDock) {
-                StandbyDockView(usbReader: container.usbReader, voWiFiManager: container.voWiFiManager)
-            }
-            .sheet(isPresented: $showingAppIconSheet) {
-                AppIconPickerSheet()
-            }
-            .sheet(isPresented: $showingBackupSheet) {
-                SimDeckBackupSheet(cards: cards)
-            }
-            .sheet(isPresented: $showingAddCard) {
-                AddSimCardSheet()
-            }
-            .sheet(item: $editingAppearanceCard) { card in
-                let iso = CountryCardTheme.resolveISO(countryCode: card.countryCode, phone: card.phoneNumber, iccid: card.iccid)
-                CardAppearanceSheet(cardID: card.id, cardTitle: card.nickname, resolvedISO: iso)
-            }
-            .sheet(item: $editingMetaCard) { card in
-                ProfileMetadataEditorSheet(
-                    iccid: card.iccid,
-                    fallbackTitle: card.nickname,
-                    fallbackCarrier: card.carrier,
-                    fallbackFlag: "",
-                    store: metadataStore
-                )
             }
             .alert(
                 "确认保号",
@@ -472,6 +212,287 @@ struct CardsListView: View {
                 }
             } message: { card in
                 Text("确定删除「\(card.nickname)」及其账单和提醒记录吗？")
+            }
+    }
+
+    @ViewBuilder
+    private var mainCardsContent: some View {
+        if cards.isEmpty {
+            ContentUnavailableView {
+                Label("暂无卡片", systemImage: "simcard")
+            } description: {
+                Text("添加你的 SIM / eSIM 卡片，享受国旗地标卡面、保号倒计时和本地提醒。")
+            } actions: {
+                Button("添加第一张卡片") {
+                    showingAddCard = true
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else {
+            let visibleCards = filteredCards
+            ScrollView {
+                SimDeckAdaptiveContainer(maxWidth: 1120) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        summaryStrip
+
+                        if orgStore.hasAnyAssignedGroup {
+                            groupFilterStrip
+                        }
+
+                        cardsHeaderRow(visibleCount: visibleCards.count)
+
+                        if visibleCards.isEmpty {
+                            ContentUnavailableView(
+                                "没有匹配的卡片",
+                                systemImage: "line.3.horizontal.decrease.circle",
+                                description: Text("尝试调整搜索关键词或切换筛选条件。")
+                            )
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                        } else {
+                            LazyVGrid(columns: gridColumns, spacing: 16) {
+                                ForEach(visibleCards) { card in
+                                    NavigationLink(destination: CardDetailView(card: card)) {
+                                        PhysicalSimCardView(
+                                            card: card,
+                                            metadataStore: metadataStore,
+                                            iconStore: iconStore,
+                                            visualStore: visualStore,
+                                            refreshToken: keepAliveRefreshToken,
+                                            onKeepAlive: {
+                                                confirmingKeepAliveCard = card
+                                            }
+                                        )
+                                    }
+                                    .buttonStyle(SimDeckPressButtonStyle(scale: 0.985))
+                                    .contextMenu { cardContextMenu(for: card) }
+                                }
+                            }
+                        }
+
+                        recentActivityCard
+                    }
+                }
+            }
+            .background(Color(.systemGroupedBackground))
+        }
+    }
+
+    private func cardsHeaderRow(visibleCount: Int) -> some View {
+        HStack {
+            Text(activeFilter == .all ? "全部卡片 (\(visibleCount))" : "筛选结果 (\(visibleCount))")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if activeFilter != .all || !activeGroup.isEmpty {
+                Button("清除筛选") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        activeFilter = .all
+                        activeGroup = ""
+                    }
+                }
+                .font(.caption2.weight(.semibold))
+            }
+            Spacer()
+            Menu {
+                ForEach(CardSortOption.allCases) { opt in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            sortOption = opt
+                        }
+                    } label: {
+                        Label(opt.rawValue, systemImage: sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.caption2)
+                    Text(sortOption.rawValue)
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
+    @ViewBuilder
+    private func cardContextMenu(for card: SimCardRecord) -> some View {
+        let metaPhone = metadataStore.metadata(for: card.iccid)?.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let copyPhone = metaPhone.isEmpty ? card.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) : metaPhone
+        if !copyPhone.isEmpty {
+            Button {
+                UIPasteboard.general.string = copyPhone
+                successHaptic.notificationOccurred(.success)
+                copiedToast = "已复制 \(copyPhone)"
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    if copiedToast == "已复制 \(copyPhone)" {
+                        copiedToast = nil
+                    }
+                }
+            } label: {
+                Label("复制手机号", systemImage: "doc.on.doc")
+            }
+        }
+        Button {
+            confirmingKeepAliveCard = card
+        } label: {
+            Label("确认保号（+\(max(1, card.renewalCycleDays))天）", systemImage: "checkmark.shield")
+        }
+        Button {
+            editingAppearanceCard = card
+        } label: {
+            Label("更换卡面背景", systemImage: "photo.on.rectangle.angled")
+        }
+        Menu {
+            Button {
+                orgStore.setGroup("", for: card.id)
+            } label: {
+                Label("未分组", systemImage: orgStore.group(for: card.id).isEmpty ? "checkmark" : "circle")
+            }
+            ForEach(orgStore.allAvailableGroups, id: \.self) { g in
+                Button {
+                    orgStore.setGroup(g, for: card.id)
+                } label: {
+                    Label(g, systemImage: orgStore.group(for: card.id) == g ? "checkmark" : "folder")
+                }
+            }
+            Divider()
+            Button {
+                showingGroupManager = true
+            } label: {
+                Label("新建/管理分组…", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            let curG = orgStore.group(for: card.id)
+            Label(curG.isEmpty ? "设置分组" : "分组：\(curG)", systemImage: "folder")
+        }
+        if !card.iccid.isEmpty {
+            Button {
+                editingMetaCard = card
+            } label: {
+                Label("编辑备注与元数据", systemImage: "note.text")
+            }
+        }
+        Divider()
+        Button(role: .destructive) {
+            deletingCard = card
+        } label: {
+            Label("删除卡片", systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder
+    private var copiedToastOverlay: some View {
+        if let toast = copiedToast {
+            Text(toast)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.82))
+                .clipShape(Capsule())
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .animation(.spring(response: 0.25, dampingFraction: 0.8), value: copiedToast)
+        }
+    }
+
+    private var trailingToolbarButtons: some View {
+        HStack(spacing: 12) {
+            Button {
+                showingAnalyticsSheet = true
+            } label: {
+                Image(systemName: "calendar")
+            }
+            .accessibilityLabel("保号日历与账单统计")
+
+            Menu {
+                Button {
+                    showingAnalyticsSheet = true
+                } label: {
+                    Label("保号日历与账单统计", systemImage: "calendar.badge.clock")
+                }
+
+                Button {
+                    showingLPAVault = true
+                } label: {
+                    Label("未启用 eSIM 库 & LPA 解析", systemImage: "tray.full")
+                }
+
+                Button {
+                    showingGroupManager = true
+                } label: {
+                    Label("管理卡片分组", systemImage: "folder")
+                }
+
+                Button {
+                    sortOption = .customOrder
+                    showingReorderSheet = true
+                } label: {
+                    Label("自定义排序卡片", systemImage: "arrow.up.arrow.down.square")
+                }
+
+                Button {
+                    showingCarrierGuide = true
+                } label: {
+                    Label("海外保号卡速查", systemImage: "globe.badge.chevron.backward")
+                }
+
+                Button {
+                    showingStandbyDock = true
+                } label: {
+                    Label("纯黑挂机模式", systemImage: "moon.stars")
+                }
+
+                Button {
+                    showingAppIconSheet = true
+                } label: {
+                    Label("更换 App 图标", systemImage: "app.badge")
+                }
+
+                Divider()
+
+                Button {
+                    privacyManager.isPrivacyMaskEnabled.toggle()
+                } label: {
+                    Label(
+                        privacyManager.isPrivacyMaskEnabled ? "关闭截图打码模式" : "开启截图打码模式",
+                        systemImage: privacyManager.isPrivacyMaskEnabled ? "eye" : "eye.slash"
+                    )
+                }
+
+                Button {
+                    privacyManager.toggleAppLock()
+                } label: {
+                    Label(
+                        privacyManager.isAppLockEnabled ? "关闭 \(privacyManager.biometryLabel) 锁" : "开启 \(privacyManager.biometryLabel) 锁",
+                        systemImage: privacyManager.isAppLockEnabled ? "lock.open" : privacyManager.biometrySystemImage
+                    )
+                }
+
+                Divider()
+
+                Button {
+                    showingBackupSheet = true
+                } label: {
+                    Label("备份与恢复", systemImage: "externaldrive")
+                }
+            } label: {
+                Image(systemName: privacyManager.isPrivacyMaskEnabled ? "eye.slash.circle.fill" : "ellipsis.circle")
+                    .foregroundStyle(privacyManager.isPrivacyMaskEnabled ? Color.orange : Color.accentColor)
+            }
+            .accessibilityLabel("更多选项")
+
+            Button {
+                showingAddCard = true
+            } label: {
+                Image(systemName: "plus")
             }
         }
     }
