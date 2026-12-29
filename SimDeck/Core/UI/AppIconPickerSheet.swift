@@ -20,22 +20,6 @@ struct AppIconOption: Identifiable, Equatable {
             styleBadge: "经典"
         ),
         AppIconOption(
-            id: "liquidprism",
-            alternateIconName: "AppIconLiquidPrism",
-            previewAssetName: "icon_preview_liquid_prism",
-            title: "冰川液态叠层",
-            subtitle: "冰川浅蓝折射玻璃与通透叠层光影",
-            styleBadge: "液态"
-        ),
-        AppIconOption(
-            id: "obsidianorbit",
-            alternateIconName: "AppIconObsidianOrbit",
-            previewAssetName: "icon_preview_obsidian_orbit",
-            title: "黑曜石轨道环",
-            subtitle: "深邃暗黑蓝宝石光核与铂金星轨",
-            styleBadge: "暗黑"
-        ),
-        AppIconOption(
             id: "sculpteds",
             alternateIconName: "AppIconSculptedS",
             previewAssetName: "icon_preview_sculpted_s",
@@ -52,52 +36,12 @@ struct AppIconOption: Identifiable, Equatable {
             styleBadge: "极简"
         ),
         AppIconOption(
-            id: "aurorasilk",
-            alternateIconName: "AppIconAuroraSilk",
-            previewAssetName: "icon_preview_aurora_silk",
-            title: "极光丝绸光带",
-            subtitle: "极夜深海蓝与流动翡翠青紫极光",
-            styleBadge: "极光"
-        ),
-        AppIconOption(
-            id: "titaniumdial",
-            alternateIconName: "AppIconTitaniumDial",
-            previewAssetName: "icon_preview_titanium_dial",
-            title: "钛金属精工盘",
-            subtitle: "原色微拉丝钛灰与精密表盘刻度",
-            styleBadge: "精工"
-        ),
-        AppIconOption(
-            id: "sagemist",
-            alternateIconName: "AppIconSageMist",
-            previewAssetName: "icon_preview_sage_mist",
-            title: "柔雾白玉光核",
-            subtitle: "鼠尾草雾绿涟漪与温润磨砂白玉",
-            styleBadge: "治愈"
-        ),
-        AppIconOption(
-            id: "monolithprism",
-            alternateIconName: "AppIconMonolithPrism",
-            previewAssetName: "icon_preview_monolith_prism",
-            title: "暗影建筑棱镜",
-            subtitle: "深炭灰极简等轴晶柱与冰蓝微光切面",
-            styleBadge: "雕塑"
-        ),
-        AppIconOption(
             id: "graphitesketch",
             alternateIconName: "AppIconGraphiteSketch",
             previewAssetName: "icon_preview_graphite_sketch",
             title: "手绘铅笔素描",
             subtitle: "暖白棉纸与建筑手绘铅笔排线质感",
             styleBadge: "素描"
-        ),
-        AppIconOption(
-            id: "celanime",
-            alternateIconName: "AppIconCelAnime",
-            previewAssetName: "icon_preview_cel_anime",
-            title: "赛璐璐动画",
-            subtitle: "复古日系晴空云朵与星芒光晶",
-            styleBadge: "赛璐璐"
         ),
         AppIconOption(
             id: "impressionistsea",
