@@ -292,7 +292,13 @@ final class LocalGatewayServer: ObservableObject {
 
         // Serve static HTML web console shell without sensitive data (browser prompts user for Bearer token)
         if method == "GET" && (path == "/" || path == "/index.html") {
-            sendResponse(on: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.webConsoleHTML.utf8))
+            sendResponse(
+                on: connection,
+                status: "200 OK",
+                contentType: "text/html; charset=utf-8",
+                body: Data(LocalGatewayWebConsole.html.utf8),
+                extraHeaders: ["Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"]
+            )
             return
         }
 
@@ -333,47 +339,120 @@ final class LocalGatewayServer: ObservableObject {
             UIDevice.current.isBatteryMonitoringEnabled = true
             let battery = UIDevice.current.batteryLevel >= 0 ? Int(UIDevice.current.batteryLevel * 100) : -1
             let activeProfile = usbReader?.profiles.first(where: \.isEnabled)
+            let slotName = usbReader?.connectedSlotName ?? ""
+            let slotDisplay = slotName.isEmpty ? "" : (usbReader?.displaySlotName(slotName) ?? slotName)
+            let tunnel = voWiFiManager?.espTunnel
+            let tunnelIP = tunnel.map { $0.innerIPv4.isEmpty ? $0.innerIPv6 : $0.innerIPv4 } ?? ""
+            let tunnelSuite = tunnel?.espSuiteSummary ?? ""
+            let patrol = ProfilePatrolScheduler.shared
+            let autoStopLeft = autoStopAt.map { max(0, Int($0.timeIntervalSinceNow)) } ?? 0
+            let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
             let payload: [String: Any] = [
                 "reader_connected": usbReader?.connectedSlotName != nil,
-                "slot_name": usbReader?.connectedSlotName ?? "",
+                "slot_name": slotName,
+                "slot_display_name": slotDisplay,
+                "slots_count": usbReader?.slots.count ?? 0,
+                "plmn": usbReader?.usimIdentity?.plmn ?? "",
                 "active_profile": activeProfile.map { ProfileMetadataStore.shared.displayTitle(for: $0) } ?? "",
                 "active_iccid": activeProfile?.iccid ?? "",
                 "vowifi_online": voWiFiManager?.imsRegistration != nil,
+                "vowifi_running": voWiFiManager?.isRunning ?? false,
+                "vowifi_reconnecting": voWiFiManager?.isAutoReconnecting ?? false,
                 "vowifi_status": voWiFiManager?.statusSummary ?? "未启动",
+                "tunnel_ip": tunnelIP,
+                "tunnel_suite": tunnelSuite,
                 "phone_number": voWiFiManager?.currentPhoneNumber ?? "",
                 "allow_write": allowWriteActions,
-                "patrolling": ProfilePatrolScheduler.shared.isPatrolling,
+                "patrolling": patrol.isPatrolling,
+                "patrol_progress": patrol.isPatrolling ? "\(patrol.currentIndex)/\(patrol.totalCount)" : "",
                 "battery_percent": battery,
-                "unread_sms": voWiFiManager?.smsStore.unreadCount ?? 0
+                "unread_sms": voWiFiManager?.smsStore.unreadCount ?? 0,
+                "total_sms": voWiFiManager?.smsStore.messages.count ?? 0,
+                "total_calls": voWiFiManager?.callHistory.count ?? 0,
+                "auto_stop_in_seconds": autoStopLeft,
+                "app_version": appVer,
+                "tls_mode": LocalTLSManager.shared.mode.shortBadge
             ]
             sendJSON(on: connection, status: "200 OK", object: payload)
 
         case ("GET", "/api/profiles"):
+            let metaStore = ProfileMetadataStore.shared
             let list: [[String: Any]] = (usbReader?.profiles ?? []).enumerated().map { idx, p in
-                [
+                let meta = metaStore.metadata(for: p.iccid)
+                return [
                     "index": idx + 1,
                     "iccid": p.iccid,
-                    "title": ProfileMetadataStore.shared.displayTitle(for: p),
+                    "title": metaStore.displayTitle(for: p),
                     "provider": p.serviceProviderName,
+                    "flag": metaStore.displayFlag(for: p),
+                    "phone": meta?.phoneNumber ?? "",
+                    "note": meta?.planNote ?? "",
+                    "country": CountryLookup.countryName(forICCID: p.iccid),
                     "enabled": p.isEnabled
                 ]
             }
-            sendJSON(on: connection, status: "200 OK", object: ["profiles": list])
+            let slotItems: [[String: Any]] = (usbReader?.slots ?? []).map { sl in
+                let sum = usbReader?.slotSummaries[sl.name]
+                return [
+                    "name": sl.name,
+                    "display_name": usbReader?.displaySlotName(sl.name) ?? sl.name,
+                    "connected": usbReader?.connectedSlotName == sl.name,
+                    "active_title": sum?.activeProfileTitle ?? ""
+                ]
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["profiles": list, "slots": slotItems])
 
         case ("GET", "/api/sms"):
-            let items: [[String: Any]] = (voWiFiManager?.smsStore.messages.suffix(50).reversed() ?? []).map { m in
+            let fmt = ISO8601DateFormatter()
+            let unreadSet = voWiFiManager?.smsStore.unreadIDs ?? []
+            let contacts = ContactLookupStore.shared
+            let recentSMS = Array((voWiFiManager?.smsStore.messages ?? []).suffix(100).reversed())
+            let items: [[String: Any]] = recentSMS.map { m in
                 [
                     "id": m.id.uuidString,
                     "peer": m.peer,
+                    "contact_name": contacts.displayName(forPhoneNumber: m.peer) ?? "",
                     "body": m.body,
                     "direction": m.direction.rawValue,
                     "status": m.status,
                     "plmn": m.plmn,
                     "recipient": m.recipient,
-                    "timestamp": ISO8601DateFormatter().string(from: m.timestamp)
+                    "recipient_display": m.recipientDisplay,
+                    "unread": unreadSet.contains(m.id),
+                    "timestamp": fmt.string(from: m.timestamp)
                 ]
             }
             sendJSON(on: connection, status: "200 OK", object: ["messages": items])
+
+        case ("GET", "/api/calls"):
+            let fmt = ISO8601DateFormatter()
+            let contacts = ContactLookupStore.shared
+            let recentCalls = Array((voWiFiManager?.callHistory ?? []).prefix(50))
+            let items: [[String: Any]] = recentCalls.map { c in
+                [
+                    "id": c.id.uuidString,
+                    "number": c.number,
+                    "contact_name": contacts.displayName(forPhoneNumber: c.number) ?? "",
+                    "direction": c.direction.rawValue,
+                    "duration_seconds": c.durationSeconds,
+                    "local_line": c.localLine,
+                    "timestamp": fmt.string(from: c.timestamp)
+                ]
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["calls": items])
+
+        case ("GET", "/api/logs"):
+            let voLogs = Array((voWiFiManager?.logs ?? []).suffix(120))
+            let readerLogs = Array((usbReader?.debugLogs ?? []).suffix(80))
+            sendJSON(on: connection, status: "200 OK", object: ["vowifi": voLogs, "reader": readerLogs])
+
+        case ("POST", "/api/sms/mark-read"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            voWiFiManager?.smsStore.markAllRead()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
 
         case ("POST", "/api/sms/send"):
             guard allowWriteActions else {
@@ -391,8 +470,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "vowifi_not_connected"])
                 return
             }
-            await mgr.sendSMS(to: to, text: text)
-            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "to": to])
+            let ok = await mgr.sendSMS(to: to, text: text)
+            sendJSON(on: connection, status: ok ? "200 OK" : "502 Bad Gateway", object: ["ok": ok, "to": to])
 
         case ("POST", "/api/profiles/switch"):
             guard allowWriteActions else {
@@ -406,8 +485,39 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
+            let autoVo = (json["auto_vowifi"] as? Bool) ?? false
+            if autoVo, let mgr = voWiFiManager, mgr.isToggleOn {
+                mgr.stop()
+            }
             await reader.setProfileEnabled(target, enabled: true)
-            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid])
+            if let err = reader.lastError {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+                return
+            }
+            if autoVo, let mgr = voWiFiManager, let id = reader.usimIdentity {
+                mgr.toggle(enabled: true, identity: id) { rand, autn in
+                    try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
+                }
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid, "auto_vowifi": autoVo])
+
+        case ("POST", "/api/slots/switch"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let slotName = (json["slot_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let reader = usbReader,
+                  reader.slots.contains(where: { $0.name == slotName }) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "slot_not_found"])
+                return
+            }
+            if let mgr = voWiFiManager, mgr.isToggleOn {
+                mgr.stop()
+            }
+            await reader.switchToSlot(slotName)
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "slot_name": slotName])
 
         case ("POST", "/api/vowifi/start"):
             guard allowWriteActions else {
@@ -431,6 +541,22 @@ final class LocalGatewayServer: ObservableObject {
             voWiFiManager?.stop()
             sendJSON(on: connection, status: "200 OK", object: ["ok": true])
 
+        case ("POST", "/api/patrol/start"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            let msg = ProfilePatrolScheduler.shared.startPatrol(trigger: "局域网 Web 控制台")
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "message": msg])
+
+        case ("POST", "/api/patrol/stop"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            ProfilePatrolScheduler.shared.stopPatrol()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+
         default:
             sendJSON(on: connection, status: "404 Not Found", object: ["error": "not_found"])
         }
@@ -441,19 +567,26 @@ final class LocalGatewayServer: ObservableObject {
         sendResponse(on: conn, status: status, contentType: "application/json; charset=utf-8", body: data)
     }
 
-    nonisolated private func sendResponse(on conn: NWConnection, status: String, contentType: String, body: Data) {
-        let headers = [
+    nonisolated private func sendResponse(
+        on conn: NWConnection,
+        status: String,
+        contentType: String,
+        body: Data,
+        extraHeaders: [String] = []
+    ) {
+        var headers = [
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
             "Content-Length: \(body.count)",
             "Connection: close",
             "Cache-Control: no-store",
             "X-Content-Type-Options: nosniff",
-            "X-Frame-Options: DENY",
-            "",
-            ""
-        ].joined(separator: "\r\n")
-        var resp = Data(headers.utf8)
+            "X-Frame-Options: DENY"
+        ]
+        headers.append(contentsOf: extraHeaders)
+        headers.append("")
+        headers.append("")
+        var resp = Data(headers.joined(separator: "\r\n").utf8)
         resp.append(body)
         conn.send(content: resp, completion: .contentProcessed { _ in
             conn.cancel()
@@ -539,86 +672,4 @@ final class LocalGatewayServer: ObservableObject {
         }
         return result
     }
-
-    private static let webConsoleHTML = """
-    <!doctype html>
-    <html lang="zh-CN">
-    <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>SimDeck 局域网安全控制台</title>
-    <style>
-      body{font-family:-apple-system,system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:20px}
-      .wrap{max-width:860px;margin:0 auto}
-      .card{background:#1e293b;border-radius:14px;padding:16px;margin-bottom:14px;border:1px solid #334155}
-      h1{font-size:20px;margin:0 0 12px}
-      h2{font-size:15px;margin:0 0 10px;color:#93c5fd}
-      input,textarea,button{font:inherit;border-radius:8px;border:1px solid #475569;padding:8px 10px;background:#0f172a;color:#f8fafc}
-      button{background:#2563eb;border:none;cursor:pointer;font-weight:600}
-      button.sec{background:#334155}
-      .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-      .item{padding:10px;border-radius:10px;background:#0f172a;margin-bottom:8px;border:1px solid #1e293b}
-      .muted{color:#94a3b8;font-size:12px}
-    </style>
-    </head>
-    <body>
-    <div class="wrap">
-      <h1>SimDeck 局域网安全控制台</h1>
-      <div class="card">
-        <div class="row">
-          <input id="tok" type="password" placeholder="粘贴 SimDeck Bearer Token" style="flex:1;min-width:220px" />
-          <button onclick="saveAndLoad()">连接 / 刷新</button>
-        </div>
-        <div id="err" class="muted" style="color:#f87171;margin-top:6px"></div>
-      </div>
-      <div class="card"><h2>设备状态</h2><div id="status" class="muted">等待认证…</div></div>
-      <div class="card"><h2>eSIM 卡列表</h2><div id="profiles" class="muted">—</div></div>
-      <div class="card" id="sendBox" style="display:none">
-        <h2>发送短信（需在 iPad 开启写权限）</h2>
-        <div class="row" style="margin-bottom:8px">
-          <input id="to" placeholder="收件号码（如 +44...）" style="flex:1" />
-          <button onclick="sendSMS()">发送</button>
-        </div>
-        <textarea id="body" rows="2" placeholder="短信内容" style="width:100%;box-sizing:border-box"></textarea>
-      </div>
-      <div class="card"><h2>最近短信</h2><div id="sms" class="muted">—</div></div>
-    </div>
-    <script>
-    const $=id=>document.getElementById(id);
-    const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-    $('tok').value=sessionStorage.getItem('sd_tok')||'';
-    $('profiles').addEventListener('click',e=>{
-      const btn=e.target.closest('button[data-iccid]');
-      if(btn) sw(btn.dataset.iccid);
-    });
-    async function api(p,opt={}){
-      const t=$('tok').value.trim();
-      const r=await fetch(p,{...opt,headers:{'Authorization':'Bearer '+t,'Content-Type':'application/json',...(opt.headers||{})}});
-      const j=await r.json().catch(()=>({}));
-      if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
-      return j;
-    }
-    async function saveAndLoad(){
-      sessionStorage.setItem('sd_tok',$('tok').value.trim());
-      $('err').textContent='';
-      try{
-        const s=await api('/api/status');
-        $('status').innerHTML=`读卡器：<b>${esc(s.reader_connected?s.slot_name:'未连接')}</b> · 当前卡：<b>${esc(s.active_profile||'—')}</b> · VoWiFi：<b>${s.vowifi_online?'在线':'离线'}</b> (${esc(s.phone_number||'—')}) · 电量：${esc(s.battery_percent)}% · 模式：${s.allow_write?'读写':'仅只读'}`;
-        $('sendBox').style.display=s.allow_write?'block':'none';
-        const p=await api('/api/profiles');
-        $('profiles').innerHTML=(p.profiles||[]).map(x=>`<div class="item"><b>${esc(x.title)}</b> ${x.enabled?'✅':''} <span class="muted">${esc(x.iccid)}</span>${s.allow_write&&!x.enabled?` <button class="sec" data-iccid="${esc(x.iccid)}">启用</button>`:''}</div>`).join('')||'无';
-        const m=await api('/api/sms');
-        $('sms').innerHTML=(m.messages||[]).map(x=>`<div class="item"><div><b>${esc(x.peer)}</b> <span class="muted">${esc(x.direction)} · ${esc(x.timestamp)}</span></div><div>${esc(x.body)}</div></div>`).join('')||'暂无短信';
-      }catch(e){$('err').textContent='错误：'+e.message;}
-    }
-    async function sendSMS(){
-      try{await api('/api/sms/send',{method:'POST',body:JSON.stringify({to:$('to').value,text:$('body').value})});$('body').value='';saveAndLoad();}catch(e){$('err').textContent=e.message;}
-    }
-    async function sw(iccid){
-      try{await api('/api/profiles/switch',{method:'POST',body:JSON.stringify({iccid})});saveAndLoad();}catch(e){$('err').textContent=e.message;}
-    }
-    </script>
-    </body>
-    </html>
-    """
 }
