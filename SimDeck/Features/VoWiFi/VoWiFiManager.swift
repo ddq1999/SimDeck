@@ -194,9 +194,9 @@ final class VoWiFiManager: ObservableObject {
         cachedRealEPDGIP = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)") ?? ""
     }
 
-    func loadPolicy(iccid: String?, identity: USIMIdentity?) {
+    func loadPolicy(iccid: String?, identity: USIMIdentity?, forceReload: Bool = false) {
         let key = VoWiFiCardPolicyStore.makeKey(iccid: iccid, plmn: identity?.plmn)
-        guard key != activePolicyKey else { return }
+        guard forceReload || key != activePolicyKey else { return }
         activePolicyKey = key
         if let iccid, iccid.filter(\.isNumber).count >= 10 {
             activePolicyLabel = "按卡保存 · ICCID 尾号 \(iccid.suffix(4))"
@@ -206,6 +206,15 @@ final class VoWiFiManager: ObservableObject {
             activePolicyLabel = "全局默认"
         }
 
+        applyPolicy(forKey: key)
+    }
+
+    func reloadActivePolicy() {
+        let key = activePolicyKey.isEmpty ? "global" : activePolicyKey
+        applyPolicy(forKey: key)
+    }
+
+    private func applyPolicy(forKey key: String) {
         isLoadingPolicy = true
         defer { isLoadingPolicy = false }
         if let saved = VoWiFiCardPolicyStore.shared.policy(forKey: key) {
@@ -724,6 +733,18 @@ final class VoWiFiManager: ObservableObject {
         let cleanPeer = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPeer.isEmpty, !cleanText.isEmpty else { return false }
+        guard SMSPDU.isValidDestination(cleanPeer) else {
+            let msg = SMSMessage(
+                peer: cleanPeer,
+                body: cleanText,
+                direction: .outgoing,
+                status: "失败：号码无效（缺少数字）",
+                plmn: currentPLMN,
+                recipient: currentPhoneNumber
+            )
+            smsStore.append(msg)
+            return false
+        }
 
         let msg = SMSMessage(
             peer: cleanPeer,
@@ -751,7 +772,10 @@ final class VoWiFiManager: ObservableObject {
 
     // MARK: - VoWiFi Voice Calling (SIP INVITE + RTP)
 
+    private var isCallActionInProgress = false
+
     func makeCall(to number: String) async {
+        guard !isCallActionInProgress, !callState.isActive else { return }
         let clean = number.trimmingCharacters(in: .whitespacesAndNewlines)
             .filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
         guard !clean.isEmpty else { return }
@@ -761,7 +785,10 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
+        isCallActionInProgress = true
+        defer { isCallActionInProgress = false }
         _ = await ensureMicrophonePermission()
+        guard let activeIMS = activeIMSClient, activeIMS === ims, isEnabled, !callState.isActive else { return }
         callEndedResetTask?.cancel()
         pendingCallNumber = clean
         pendingCallDirection = .outgoing
@@ -769,7 +796,7 @@ final class VoWiFiManager: ObservableObject {
         isCallMuted = false
         isCallSpeaker = false
         do {
-            try await ims.makeCall(to: clean)
+            try await activeIMS.makeCall(to: clean)
         } catch {
             callState = .ended("呼叫失败：\(error.localizedDescription)")
             scheduleCallIdleReset()
@@ -777,10 +804,14 @@ final class VoWiFiManager: ObservableObject {
     }
 
     func answerCall() async {
+        guard !isCallActionInProgress else { return }
         guard let ims = activeIMSClient else { return }
+        isCallActionInProgress = true
+        defer { isCallActionInProgress = false }
         _ = await ensureMicrophonePermission()
+        guard let activeIMS = activeIMSClient, activeIMS === ims else { return }
         do {
-            try await ims.answerIncomingCall()
+            try await activeIMS.answerIncomingCall()
         } catch {
             callState = .ended("接听失败：\(error.localizedDescription)")
             scheduleCallIdleReset()
@@ -859,8 +890,10 @@ final class VoWiFiManager: ObservableObject {
         switch newState {
         case .calling, .ringing:
             BackgroundKeepAlive.shared.setVoiceCallActive(true)
+            NotificationCenter.default.post(name: .simDeckVoiceCallBecameActive, object: nil)
         case .incoming(let number):
             BackgroundKeepAlive.shared.setVoiceCallActive(true)
+            NotificationCenter.default.post(name: .simDeckVoiceCallBecameActive, object: nil)
             pendingCallNumber = number
             pendingCallDirection = .incoming
             pendingCallStartDate = nil
@@ -869,19 +902,16 @@ final class VoWiFiManager: ObservableObject {
             startIncomingRingAndNotification(caller: number)
         case .connected(_, let start):
             BackgroundKeepAlive.shared.setVoiceCallActive(true)
+            NotificationCenter.default.post(name: .simDeckVoiceCallBecameActive, object: nil)
             stopIncomingRing()
             pendingCallStartDate = start
         case .ended:
             stopIncomingRing()
-            if CallRecorder.shared.isRecording {
-                CallRecorder.shared.stopRecording(
-                    finalTranscript: CallTranslator.shared.liveTranscript,
-                    finalTranslation: CallTranslator.shared.liveTranslation
-                )
-            }
-            if CallTranslator.shared.isLiveActive {
-                CallTranslator.shared.stopLive()
-            }
+            CallRecorder.shared.stopRecording(
+                finalTranscript: CallTranslator.shared.liveTranscript,
+                finalTranslation: CallTranslator.shared.liveTranslation
+            )
+            CallTranslator.shared.stopLive()
             BackgroundKeepAlive.shared.setVoiceCallActive(false)
             if !pendingCallNumber.isEmpty {
                 let dur = pendingCallStartDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
@@ -1009,15 +1039,11 @@ final class VoWiFiManager: ObservableObject {
         let droppedPLMN = currentPLMN
 
         stopIncomingRing()
-        if CallRecorder.shared.isRecording {
-            CallRecorder.shared.stopRecording(
-                finalTranscript: CallTranslator.shared.liveTranscript,
-                finalTranslation: CallTranslator.shared.liveTranslation
-            )
-        }
-        if CallTranslator.shared.isLiveActive {
-            CallTranslator.shared.stopLive()
-        }
+        CallRecorder.shared.stopRecording(
+            finalTranscript: CallTranslator.shared.liveTranscript,
+            finalTranslation: CallTranslator.shared.liveTranslation
+        )
+        CallTranslator.shared.stopLive()
         BackgroundKeepAlive.shared.setVoiceCallActive(false)
         callEndedResetTask?.cancel()
         callState = .idle
@@ -1135,15 +1161,11 @@ final class VoWiFiManager: ObservableObject {
         lastIdentity = nil
         lastUSIMAuth = nil
         stopIncomingRing()
-        if CallRecorder.shared.isRecording {
-            CallRecorder.shared.stopRecording(
-                finalTranscript: CallTranslator.shared.liveTranscript,
-                finalTranslation: CallTranslator.shared.liveTranslation
-            )
-        }
-        if CallTranslator.shared.isLiveActive {
-            CallTranslator.shared.stopLive()
-        }
+        CallRecorder.shared.stopRecording(
+            finalTranscript: CallTranslator.shared.liveTranscript,
+            finalTranslation: CallTranslator.shared.liveTranslation
+        )
+        CallTranslator.shared.stopLive()
         BackgroundKeepAlive.shared.setVoiceCallActive(false)
         callEndedResetTask?.cancel()
         callState = .idle

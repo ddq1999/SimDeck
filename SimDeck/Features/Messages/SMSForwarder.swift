@@ -226,7 +226,7 @@ final class SMSForwarder: ObservableObject {
         let eval = SMSRuleEngine.shared.evaluate(message: message)
         Task {
             await SMSRuleEngine.shared.executeSideEffects(for: message, eval: eval)
-            guard isEnabled, activeChannelCount > 0 else { return }
+            guard isEnabled, activeChannelCount > 0 || eval.restrictedBotIDs != nil else { return }
             if eval.suppressDefaultForward {
                 appendLog(channel: "规则静音", succeeded: true, summary: eval.matchedRules.map(\.name).joined(separator: ","))
                 return
@@ -297,8 +297,12 @@ final class SMSForwarder: ObservableObject {
                 replyMarkupForSMS = nil
             }
 
-            for bot in telegramBots where bot.forwardEnabled && bot.isValid {
-                if let restrictedBotIDs, !restrictedBotIDs.contains(bot.id) { continue }
+            for bot in telegramBots where bot.isValid {
+                if let restrictedBotIDs {
+                    guard restrictedBotIDs.contains(bot.id) else { continue }
+                } else {
+                    guard bot.forwardEnabled else { continue }
+                }
                 let markup = (bot.remoteControlEnabled && bot.remoteSMSEnabled) ? replyMarkupForSMS : nil
                 for chatID in bot.parsedChatIDs {
                     let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)

@@ -20,6 +20,7 @@ struct MessagesView: View {
     @State private var quickReplyConv: SMSConversation?
     @State private var quickReplyText = ""
     @State private var showingClearAllConfirm = false
+    @State private var isMessagesVisible = false
 
     private var isVoWiFiReady: Bool {
         voWiFiManager.imsRegistration != nil
@@ -217,8 +218,17 @@ struct MessagesView: View {
             .navigationTitle("信息")
             .searchable(text: $searchText, prompt: "搜索号码、内容或运营商标记")
             .onAppear {
+                isMessagesVisible = true
                 smsStore.markAllRead()
                 consumePendingRecipient()
+            }
+            .onDisappear {
+                isMessagesVisible = false
+            }
+            .onChange(of: smsStore.unreadCount) { _, newCount in
+                if isMessagesVisible && newCount > 0 {
+                    smsStore.markAllRead()
+                }
             }
             .onChange(of: container.pendingSMSRecipient) { _, _ in
                 consumePendingRecipient()
@@ -270,17 +280,35 @@ struct MessagesView: View {
                 SMSTemplateManagerSheet()
             }
             .sheet(item: $quickReplyConv) { conv in
-                let lineBadge = metadataStore.lineBadge(
+                let activeLineBadge = metadataStore.lineBadge(
+                    forPhoneNumber: voWiFiManager.currentPhoneNumber,
+                    plmn: voWiFiManager.currentPLMN,
+                    fallbackDisplay: voWiFiManager.currentPhoneNumber
+                )
+                let origLineBadge = metadataStore.lineBadge(
                     forPhoneNumber: conv.recipient,
                     plmn: conv.plmn,
                     fallbackDisplay: conv.recipientDisplay
+                )
+                let lineMismatched = Self.isLineMismatched(
+                    convRecipient: conv.recipient,
+                    convPLMN: conv.plmn,
+                    activePhone: voWiFiManager.currentPhoneNumber,
+                    activePLMN: voWiFiManager.currentPLMN
                 )
                 NavigationStack {
                     Form {
                         Section("快捷回复") {
                             LabeledContent("收件人", value: conv.peer)
-                            if !lineBadge.isEmpty {
-                                LabeledContent("使用线路", value: lineBadge)
+                            if !activeLineBadge.isEmpty {
+                                LabeledContent("当前发信线路", value: activeLineBadge)
+                            } else if !origLineBadge.isEmpty {
+                                LabeledContent("会话原线路", value: origLineBadge)
+                            }
+                            if lineMismatched {
+                                Label("当前在线 VoWiFi 卡与该会话原卡不同，发送将使用当前在线卡。", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
                             }
                             TextEditor(text: $quickReplyText)
                                 .frame(minHeight: 110)
@@ -403,16 +431,31 @@ struct MessagesView: View {
         showingCompose = true
     }
 
+    fileprivate static func isLineMismatched(
+        convRecipient: String,
+        convPLMN: String,
+        activePhone: String,
+        activePLMN: String
+    ) -> Bool {
+        let convDigits = convRecipient.filter(\.isNumber)
+        let activeDigits = activePhone.filter(\.isNumber)
+        if convDigits.count >= 6 && activeDigits.count >= 6 {
+            let tailLen = min(8, min(convDigits.count, activeDigits.count))
+            return convDigits.suffix(tailLen) != activeDigits.suffix(tailLen)
+        }
+        if !convPLMN.isEmpty && !activePLMN.isEmpty {
+            return convPLMN != activePLMN
+        }
+        return false
+    }
+
     private static func smsSegmentSummary(for text: String) -> String {
-        let count = text.count
-        guard count > 0 else { return "0 字" }
-        let isASCII = text.unicodeScalars.allSatisfy { $0.value < 128 }
-        if isASCII {
-            let segs = count <= 160 ? 1 : ((count + 152) / 153)
-            return "\(count) 字符 · GSM-7 · \(segs) 段"
+        let m = SMSPDU.segmentMetrics(for: text)
+        guard m.units > 0 else { return "0 字" }
+        if m.isGSM7 {
+            return "\(m.units) 字符 · GSM-7 · \(m.segments) 段"
         } else {
-            let segs = count <= 70 ? 1 : ((count + 66) / 67)
-            return "\(count) 字 · UCS-2 · \(segs) 段"
+            return "\(m.units) 码元 · UCS-2 · \(m.segments) 段"
         }
     }
 }
@@ -425,9 +468,11 @@ private struct SMSThreadView: View {
     let recipientDisplay: String
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
     @State private var replyText = ""
+    @State private var isThreadVisible = false
 
     private var threadMessages: [SMSMessage] {
         let targetKey = recipient.isEmpty ? plmn : recipient
@@ -518,6 +563,28 @@ private struct SMSThreadView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.10))
+            } else if MessagesView.isLineMismatched(
+                convRecipient: recipient,
+                convPLMN: plmn,
+                activePhone: voWiFiManager.currentPhoneNumber,
+                activePLMN: voWiFiManager.currentPLMN
+            ) {
+                let activeLine = metadataStore.lineBadge(
+                    forPhoneNumber: voWiFiManager.currentPhoneNumber,
+                    plmn: voWiFiManager.currentPLMN,
+                    fallbackDisplay: voWiFiManager.currentPhoneNumber
+                )
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                    Text("当前在线卡为 \(activeLine.isEmpty ? "其他线路" : activeLine)，回复将由当前在线卡发出")
+                        .font(.caption2)
+                    Spacer()
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
             }
             HStack(spacing: 8) {
                 TextField("输入短信内容…", text: $replyText, axis: .vertical)
@@ -562,7 +629,16 @@ private struct SMSThreadView: View {
             }
         }
         .onAppear {
+            isThreadVisible = true
             smsStore.markAllRead()
+        }
+        .onDisappear {
+            isThreadVisible = false
+        }
+        .onChange(of: smsStore.unreadCount) { _, newCount in
+            if isThreadVisible && newCount > 0 {
+                smsStore.markAllRead()
+            }
         }
     }
 }

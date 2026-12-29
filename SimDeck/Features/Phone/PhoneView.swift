@@ -18,7 +18,12 @@ struct PhoneView: View {
     @State private var showTranslatorSettings: Bool = false
     @State private var showLiveSystemTranslation: Bool = false
     @State private var showClearHistoryConfirm: Bool = false
-    @State private var suppressNextZeroTap: Bool = false
+    @State private var lastZeroLongPressAt: Date = .distantPast
+    private static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
@@ -462,7 +467,9 @@ struct PhoneView: View {
                     .autocorrectionDisabled()
                 if !dialedNumber.isEmpty {
                     Button {
-                        dialedNumber.removeLast()
+                        if !dialedNumber.isEmpty {
+                            dialedNumber.removeLast()
+                        }
                     } label: {
                         Image(systemName: "delete.left.fill")
                             .font(.title3)
@@ -481,8 +488,8 @@ struct PhoneView: View {
                     HStack(spacing: 18) {
                         ForEach(keypadRows[rowIdx], id: \.digit) { key in
                             Button {
-                                if key.digit == "0" && suppressNextZeroTap {
-                                    suppressNextZeroTap = false
+                                if key.digit == "0" && Date().timeIntervalSince(lastZeroLongPressAt) < 0.6 {
+                                    lastZeroLongPressAt = .distantPast
                                     return
                                 }
                                 lightImpact.impactOccurred()
@@ -505,7 +512,7 @@ struct PhoneView: View {
                             .simultaneousGesture(
                                 LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                                     if key.digit == "0" {
-                                        suppressNextZeroTap = true
+                                        lastZeroLongPressAt = Date()
                                         mediumImpact.impactOccurred()
                                         dialedNumber.append("+")
                                     }
@@ -701,8 +708,6 @@ struct PhoneView: View {
     }
 
     private func shortTime(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
+        Self.shortTimeFormatter.string(from: date)
     }
 }

@@ -226,6 +226,9 @@ final class ProfilePatrolScheduler: ObservableObject {
     func stopPatrol() {
         patrolTask?.cancel()
         patrolTask = nil
+        if isPatrolling, let manager = voWiFiManager, manager.isRunning || manager.isAutoReconnecting {
+            manager.stop()
+        }
     }
 
     private func runPatrol(
@@ -236,7 +239,7 @@ final class ProfilePatrolScheduler: ObservableObject {
     ) async {
         let startedAt = Date()
         let originalPrimary = reader.profiles.first(where: \.isEnabled)
-        let wasVoWiFiOnline = (manager.imsRegistration != nil || manager.isEnabled)
+        let wasVoWiFiOnline = manager.isToggleOn
         var results: [PatrolCardResult] = []
         var cancelled = false
 
@@ -247,7 +250,7 @@ final class ProfilePatrolScheduler: ObservableObject {
             isPatrolling = false
             currentStepText = ""
             patrolTask = nil
-            if manager.imsRegistration == nil && !manager.isRunning && !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
+            if !manager.isToggleOn && !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.stop()
             }
         }
@@ -262,7 +265,7 @@ final class ProfilePatrolScheduler: ObservableObject {
             currentStepText = "[\(idx + 1)/\(targets.count)] 正在切换到 \(title)…"
 
             // Disconnect previous temporary tunnel cleanly before switching card
-            if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
+            if manager.isToggleOn {
                 manager.stop()
                 try? await Task.sleep(nanoseconds: 600_000_000)
             }
@@ -303,7 +306,11 @@ final class ProfilePatrolScheduler: ObservableObject {
                 continue
             }
 
-            let smsBefore = manager.smsStore.messages.count
+            // Load per-card policy & cached ePDG IP synchronously before handshaking
+            manager.loadPolicy(iccid: profile.iccid, identity: identity)
+            manager.loadCachedRealEPDGIP(forPLMN: identity.plmn)
+
+            let existingSMSIDs = Set(manager.smsStore.messages.map(\.id))
             currentStepText = "[\(idx + 1)/\(targets.count)] 正在为 \(title) 拉起 VoWiFi…"
             await manager.startHandshake(
                 identity: identity,
@@ -345,8 +352,9 @@ final class ProfilePatrolScheduler: ObservableObject {
                     currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 监听积压短信中（剩余 \(sec)s）"
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
-                let smsAfter = manager.smsStore.messages.count
-                let receivedDelta = max(0, smsAfter - smsBefore - (kaSent ? 1 : 0))
+                let receivedDelta = manager.smsStore.messages.filter {
+                    $0.direction == .incoming && !existingSMSIDs.contains($0.id)
+                }.count
                 if cancelled {
                     note = note.isEmpty ? "已中止" : "\(note)；已中止"
                 }
@@ -376,7 +384,7 @@ final class ProfilePatrolScheduler: ObservableObject {
         if restorePrimaryCard, let primary = originalPrimary {
             currentStepText = "正在恢复主力卡 \(ProfileMetadataStore.shared.displayTitle(for: primary))…"
             await Task { @MainActor in
-                if manager.isEnabled || manager.isRunning || manager.imsRegistration != nil {
+                if manager.isToggleOn {
                     manager.stop()
                     try? await Task.sleep(nanoseconds: 600_000_000)
                 }
@@ -384,15 +392,18 @@ final class ProfilePatrolScheduler: ObservableObject {
                     await reader.setProfileEnabled(primary, enabled: true)
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
-                if wasVoWiFiOnline,
-                   reader.profiles.first(where: \.isEnabled)?.iccid == primary.iccid,
+                if reader.profiles.first(where: \.isEnabled)?.iccid == primary.iccid,
                    let primaryID = reader.usimIdentity {
-                    await manager.startHandshake(
-                        identity: primaryID,
-                        usimAuth: { rand, autn in
-                            try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
-                        }
-                    )
+                    manager.loadPolicy(iccid: primary.iccid, identity: primaryID)
+                    manager.loadCachedRealEPDGIP(forPLMN: primaryID.plmn)
+                    if wasVoWiFiOnline {
+                        await manager.startHandshake(
+                            identity: primaryID,
+                            usimAuth: { rand, autn in
+                                try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
+                            }
+                        )
+                    }
                 }
             }.value
         }

@@ -88,23 +88,30 @@ final class CardVisualStore: ObservableObject {
 
     func setCustomBackground(imageData: Data, for cardID: UUID) {
         let key = cardID.uuidString
-        let cacheKey = key as NSString
         let file = bgDir.appendingPathComponent("\(key).jpg")
-        // Downscale & compress so card scrolling stays silky smooth and disk usage stays tiny.
-        if let source = UIImage(data: imageData) {
-            let resized = Self.downscale(image: source, maxDimension: 1200)
-            if let jpeg = resized.jpegData(compressionQuality: 0.82) {
-                try? jpeg.write(to: file, options: .atomic)
-                memoryImages.setObject(resized, forKey: cacheKey)
-                revision &+= 1
-                return
+        // Decode, downscale, encode, and write atomically off the MainActor to keep UI silky smooth.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var resultImage: UIImage?
+            if let source = UIImage(data: imageData) {
+                let resized = Self.downscaleOffMain(image: source, maxDimension: 1200)
+                if let jpeg = resized.jpegData(compressionQuality: 0.82) {
+                    try? jpeg.write(to: file, options: .atomic)
+                    resultImage = resized
+                }
+            }
+            if resultImage == nil {
+                try? imageData.write(to: file, options: .atomic)
+                resultImage = UIImage(data: imageData)
+            }
+            let finalImg = resultImage
+            await MainActor.run {
+                guard let self else { return }
+                if let finalImg {
+                    self.memoryImages.setObject(finalImg, forKey: key as NSString)
+                }
+                self.revision &+= 1
             }
         }
-        try? imageData.write(to: file, options: .atomic)
-        if let img = UIImage(data: imageData) {
-            memoryImages.setObject(img, forKey: cacheKey)
-        }
-        revision &+= 1
     }
 
     func clearCustomBackground(for cardID: UUID) {
@@ -153,7 +160,7 @@ final class CardVisualStore: ObservableObject {
         revision &+= 1
     }
 
-    private static func downscale(image: UIImage, maxDimension: CGFloat) -> UIImage {
+    nonisolated private static func downscaleOffMain(image: UIImage, maxDimension: CGFloat) -> UIImage {
         let size = image.size
         let longest = max(size.width, size.height)
         guard longest > maxDimension, longest > 0 else { return image }
@@ -334,11 +341,23 @@ enum CountryCardTheme {
         return TimeZone(identifier: id)
     }
 
+    private static let timeFormatterLock = NSLock()
+    private static var cachedTimeFormatters: [String: DateFormatter] = [:]
+
     static func localTimeString(forISO iso: String?, at date: Date = Date()) -> String? {
         guard let tz = timeZone(forISO: iso) else { return nil }
-        let formatter = DateFormatter()
-        formatter.timeZone = tz
-        formatter.dateFormat = "HH:mm"
+        timeFormatterLock.lock()
+        defer { timeFormatterLock.unlock() }
+        let formatter: DateFormatter
+        if let existing = cachedTimeFormatters[tz.identifier] {
+            formatter = existing
+        } else {
+            let f = DateFormatter()
+            f.timeZone = tz
+            f.dateFormat = "HH:mm"
+            cachedTimeFormatters[tz.identifier] = f
+            formatter = f
+        }
         return formatter.string(from: date)
     }
 

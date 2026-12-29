@@ -68,8 +68,15 @@ final class CarrierIconStore: ObservableObject {
     }
 
     func mergeURLs(_ incoming: [String: String]) {
+        var clearedChanged = false
         for (k, v) in incoming where !v.isEmpty {
             iconURLs[k] = v
+            if clearedKeys.remove(k) != nil {
+                clearedChanged = true
+            }
+        }
+        if clearedChanged {
+            UserDefaults.standard.set(Array(clearedKeys), forKey: clearedKeysStorageKey)
         }
         saveURLs()
     }
@@ -89,7 +96,9 @@ final class CarrierIconStore: ObservableObject {
         if let cached = image(forURL: urlString) { return cached }
         guard let url = URL(string: urlString) else { return nil }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            let (data, _) = try await URLSession.shared.data(for: request)
             guard let img = UIImage(data: data) else { return nil }
             memoryImages.setObject(img, forKey: urlString as NSString)
             try? data.write(to: diskPath(forURL: urlString), options: .atomic)
@@ -119,7 +128,9 @@ final class CarrierIconStore: ObservableObject {
         guard let url = comps.url else { return [] }
 
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            let (data, _) = try await URLSession.shared.data(for: request)
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = json["results"] as? [[String: Any]] else {
                 return []
@@ -242,6 +253,7 @@ struct AppStoreIconPickerSheet: View {
     @State private var query = ""
     @State private var candidates: [AppStoreIconCandidate] = []
     @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -251,8 +263,10 @@ struct AppStoreIconPickerSheet: View {
                         TextField("例如 MyLebara / VOXI / MeinVodafone", text: $query)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .submitLabel(.search)
+                            .onSubmit { triggerSearch() }
                         Button("搜索") {
-                            Task { await search() }
+                            triggerSearch()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -319,19 +333,30 @@ struct AppStoreIconPickerSheet: View {
             .onAppear {
                 query = initialQuery
                 if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Task { await search() }
+                    triggerSearch()
                 }
+            }
+            .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
             }
         }
     }
 
-    private func search() async {
-        isSearching = true
-        candidates = await CarrierIconStore.shared.searchIcons(
-            query: query,
-            countryCode: countryCode,
-            limit: 8
-        )
-        isSearching = false
+    private func triggerSearch() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        searchTask?.cancel()
+        searchTask = Task {
+            isSearching = true
+            let res = await CarrierIconStore.shared.searchIcons(
+                query: q,
+                countryCode: countryCode,
+                limit: 8
+            )
+            guard !Task.isCancelled else { return }
+            candidates = res
+            isSearching = false
+        }
     }
 }

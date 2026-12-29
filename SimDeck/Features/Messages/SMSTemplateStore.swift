@@ -29,10 +29,10 @@ final class SMSTemplateStore: ObservableObject {
     private let key = "simdeck.sms_templates.v1"
 
     private static let defaults: [SMSTemplateItem] = [
-        .init(title: "保号发信", body: "Hi, keep alive."),
-        .init(title: "查余额 (EN)", body: "BAL", suggestedRecipient: ""),
-        .init(title: "查套餐 (EN)", body: "STATUS", suggestedRecipient: ""),
-        .init(title: "查流量 (EN)", body: "DATA", suggestedRecipient: "")
+        .init(id: UUID(uuidString: "00000000-0000-4000-8000-000000000001")!, title: "保号发信", body: "Hi, keep alive."),
+        .init(id: UUID(uuidString: "00000000-0000-4000-8000-000000000002")!, title: "查余额 (EN)", body: "BAL", suggestedRecipient: ""),
+        .init(id: UUID(uuidString: "00000000-0000-4000-8000-000000000003")!, title: "查套餐 (EN)", body: "STATUS", suggestedRecipient: ""),
+        .init(id: UUID(uuidString: "00000000-0000-4000-8000-000000000004")!, title: "查流量 (EN)", body: "DATA", suggestedRecipient: "")
     ]
 
     private init() {
@@ -60,10 +60,22 @@ final class SMSTemplateStore: ObservableObject {
     }
 
     func mergeAll(_ incoming: [SMSTemplateItem]) {
+        func contentKey(_ item: SMSTemplateItem) -> String {
+            let t = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let b = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = item.suggestedRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(t)\u{1F}\(b)\u{1F}\(r)"
+        }
         var existingIDs = Set(templates.map(\.id))
+        var existingKeys = Set(templates.map(contentKey))
         var changed = false
-        for item in incoming where !existingIDs.contains(item.id) {
+        for item in incoming {
+            let key = contentKey(item)
+            if existingIDs.contains(item.id) || existingKeys.contains(key) {
+                continue
+            }
             existingIDs.insert(item.id)
+            existingKeys.insert(key)
             templates.append(item)
             changed = true
         }

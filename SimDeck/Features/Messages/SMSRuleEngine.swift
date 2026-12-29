@@ -441,12 +441,49 @@ private struct SMSRuleEditorSheet: View {
     @State private var autoReplyText = ""
     @State private var markAsRead = false
 
+    private var validationError: String? {
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "请填写规则名称"
+        }
+        let sp = senderPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bp = bodyPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lf = lineFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sp.isEmpty && bp.isEmpty && lf.isEmpty {
+            return "请至少填写一项触发条件"
+        }
+        if useRegex {
+            if !sp.isEmpty && (try? NSRegularExpression(pattern: sp)) == nil {
+                return "发件人正则表达式语法无效"
+            }
+            if !bp.isEmpty && (try? NSRegularExpression(pattern: bp)) == nil {
+                return "正文正则表达式语法无效"
+            }
+        }
+        switch actionType {
+        case .routeToBots:
+            if selectedBotIDs.isEmpty {
+                return "请至少选择一个定向转发的 Telegram Bot"
+            }
+        case .customWebhook:
+            let trimmed = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  !(url.host ?? "").isEmpty else {
+                return "请填写有效的 http/https Webhook 地址"
+            }
+        case .autoReply:
+            if autoReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "请填写自动回复内容"
+            }
+        case .muteForward:
+            break
+        }
+        return nil
+    }
+
     private var canSave: Bool {
-        let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasCond = !senderPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !bodyPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !lineFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasName && hasCond
+        validationError == nil
     }
 
     var body: some View {
@@ -516,6 +553,14 @@ private struct SMSRuleEditorSheet: View {
                     }
 
                     Toggle("命中后自动标为已读", isOn: $markAsRead)
+                }
+
+                if let validationError {
+                    Section {
+                        Text(validationError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
             .navigationTitle(existing == nil ? "新建规则" : "编辑规则")

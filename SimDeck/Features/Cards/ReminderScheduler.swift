@@ -1,12 +1,22 @@
 import Foundation
+import Combine
 import UserNotifications
 
 @MainActor
-final class ReminderScheduler {
+final class ReminderScheduler: ObservableObject {
+    @Published private(set) var isPermissionDenied = false
+
+    func refreshPermissionStatus() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        isPermissionDenied = (settings.authorizationStatus == .denied)
+    }
+
     func requestAuthorization() async -> Bool {
         do {
-            return try await UNUserNotificationCenter.current()
+            let granted = try await UNUserNotificationCenter.current()
                 .requestAuthorization(options: [.alert, .sound, .badge])
+            isPermissionDenied = !granted
+            return granted
         } catch {
             return false
         }
@@ -23,10 +33,12 @@ final class ReminderScheduler {
         let granted: Bool
         switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
+            isPermissionDenied = false
             granted = true
         case .notDetermined:
             granted = await requestAuthorization()
         default:
+            isPermissionDenied = true
             granted = false
         }
         guard granted else { return }

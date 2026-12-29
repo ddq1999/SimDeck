@@ -86,6 +86,10 @@ final class KeepAliveHistoryStore: ObservableObject {
     func mergeAll(_ incoming: [String: [Double]]) {
         for (key, vals) in incoming {
             var merged = Set(history[key] ?? [])
+            let legacyTS = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(key)")
+            if legacyTS > 0 {
+                merged.insert(legacyTS)
+            }
             for v in vals where v > 0 {
                 merged.insert(v)
             }

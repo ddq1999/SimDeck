@@ -161,7 +161,7 @@ enum SMSPDU {
         let concatInfo = hasUDH ? parseUDHConcat(udBytes: udBytes) : nil
 
         let text: String
-        let coding = (dcs >> 2) & 0x03
+        let coding = Self.dcsCodingScheme(dcs)
         if coding == 2 {
             // UCS-2 (UTF-16BE): respect TP-UDL byte length to strip trailing 0xFF EF_SMS padding
             var payload = Array(udBytes.prefix(min(udBytes.count, udl)))
@@ -232,6 +232,73 @@ enum SMSPDU {
         return nil
     }
 
+    /// Decodes 3GPP TS 23.038 §4 TP-DCS into: 0 = GSM-7, 1 = 8-bit data, 2 = UCS-2.
+    static func dcsCodingScheme(_ dcs: UInt8) -> UInt8 {
+        let hiNibble = dcs >> 4
+        switch hiNibble {
+        case 0x0...0x7:
+            // General Data Coding (00xx) & Automatic Deletion (01xx): bits 3..2 select alphabet
+            let alpha = (dcs >> 2) & 0x03
+            return alpha == 3 ? 0 : alpha
+        case 0xC, 0xD:
+            // Message Waiting Indication Group: Discard / Store Message (GSM-7 default alphabet)
+            return 0
+        case 0xE:
+            // Message Waiting Indication Group: Store Message (UCS-2)
+            return 2
+        case 0xF:
+            // Data coding / message class: bit 2 = 0 -> GSM-7, 1 -> 8-bit
+            return (dcs & 0x04) != 0 ? 1 : 0
+        default:
+            return 0
+        }
+    }
+
+    static func isValidDestination(_ raw: String) -> Bool {
+        !raw.filter(\.isNumber).isEmpty
+    }
+
+    static func segmentMetrics(for text: String) -> (isGSM7: Bool, units: Int, segments: Int) {
+        guard !text.isEmpty else { return (true, 0, 0) }
+        if let gsm7 = encodeGSM7IfPossible(text) {
+            let count = gsm7.count
+            if count <= 160 {
+                return (true, count, 1)
+            }
+            // Count actual 153-septet segments without splitting an escape (0x1B) pair across boundaries
+            var segs = 0
+            var offset = 0
+            while offset < count {
+                var end = min(count, offset + 153)
+                if end < count && gsm7[end - 1] == 0x1B && end > offset + 1 {
+                    end -= 1
+                }
+                segs += 1
+                offset = end
+            }
+            return (true, count, segs)
+        } else {
+            let units = Array(text.utf16)
+            if units.count <= 70 {
+                return (false, units.count, 1)
+            }
+            var segs = 0
+            var offset = 0
+            while offset < units.count {
+                var end = min(units.count, offset + 67)
+                if end < units.count && end > offset + 1 {
+                    let last = units[end - 1]
+                    if last >= 0xD800 && last <= 0xDBFF {
+                        end -= 1
+                    }
+                }
+                segs += 1
+                offset = end
+            }
+            return (false, units.count, segs)
+        }
+    }
+
     // MARK: - SMS-SUBMIT (MS→Network)
 
     static func encodeSubmit(destination: String, text: String, msgRef: UInt8) -> Data {
@@ -278,7 +345,11 @@ enum SMSPDU {
             var chunks: [[UInt8]] = []
             var offset = 0
             while offset < gsm7.count && chunks.count < clampedMax {
-                let end = min(gsm7.count, offset + 153)
+                var end = min(gsm7.count, offset + 153)
+                // Avoid splitting a GSM-7 escape pair (0x1B + extCode) across two segments
+                if end < gsm7.count && gsm7[end - 1] == 0x1B && end > offset + 1 {
+                    end -= 1
+                }
                 chunks.append(Array(gsm7[offset..<end]))
                 offset = end
             }
@@ -407,6 +478,14 @@ enum SMSPDU {
         0x2F: "\\", 0x3C: "[", 0x3D: "~", 0x3E: "]", 0x40: "|", 0x65: "€"
     ]
 
+    private static let gsm7ExtEncode: [Character: UInt8] = {
+        var m: [Character: UInt8] = [:]
+        for (code, ch) in gsm7ExtDecode {
+            m[ch] = code
+        }
+        return m
+    }()
+
     private static func unpackGSM7(bytes: [UInt8], septetCount: Int) -> [UInt8] {
         var out: [UInt8] = []
         out.reserveCapacity(septetCount)
@@ -463,11 +542,14 @@ enum SMSPDU {
         return result
     }
 
-    private static func encodeGSM7IfPossible(_ text: String) -> [UInt8]? {
+    static func encodeGSM7IfPossible(_ text: String) -> [UInt8]? {
         var out: [UInt8] = []
         for ch in text {
             if let code = gsm7BasicMap[ch] {
                 out.append(code)
+            } else if let ext = gsm7ExtEncode[ch] {
+                out.append(0x1B)
+                out.append(ext)
             } else {
                 return nil
             }

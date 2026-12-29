@@ -146,8 +146,8 @@ final class CardOrganizationStore: ObservableObject {
             saveGroups()
             saveCardGroups()
         }
-        if let orderedIDs, orderedCardIDs.isEmpty && !orderedIDs.isEmpty {
-            orderedCardIDs = Self.dedupOrderedIDs(orderedIDs)
+        if let orderedIDs, !orderedIDs.isEmpty {
+            orderedCardIDs = Self.dedupOrderedIDs(orderedCardIDs + orderedIDs)
             UserDefaults.standard.set(orderedCardIDs, forKey: Keys.orderedIDs)
         }
     }
@@ -294,6 +294,7 @@ struct CardGroupManagerSheet: View {
 
 struct CardReorderSheet: View {
     let allCards: [SimCardRecord]
+    var onSave: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var orgStore = CardOrganizationStore.shared
     @State private var editableCards: [SimCardRecord] = []
@@ -340,6 +341,7 @@ struct CardReorderSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         orgStore.setOrder(ids: editableCards.map(\.id))
+                        onSave?()
                         dismiss()
                     }
                 }

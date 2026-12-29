@@ -39,6 +39,7 @@ struct CardsAnalyticsView: View {
     @State private var selectedCurrency: String = ""
 
     @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var visualStore = CardVisualStore.shared
 
     private let calendar: Calendar = {
         var cal = Calendar.current
@@ -308,7 +309,9 @@ struct CardsAnalyticsView: View {
         let flag = iso.map { CountryLookup.flag(forISO: $0) } ?? "🌐"
         let days = card.daysUntilExpiry
         let badgeColor = dotColor(for: card)
-        let phone = privacyManager.isPrivacyMaskEnabled
+        let _ = visualStore.revision
+        let isMasked = privacyManager.isPrivacyMaskEnabled || visualStore.isPhoneMasked(for: card.id)
+        let phone = isMasked
             ? CountryCardTheme.maskPhoneNumber(card.phoneNumber)
             : card.phoneNumber
 
@@ -379,6 +382,7 @@ struct CardsAnalyticsView: View {
     private func shiftMonth(_ delta: Int) {
         if let next = calendar.date(byAdding: .month, value: delta, to: displayedMonth) {
             displayedMonth = next
+            selectedDay = nil
         }
     }
 
@@ -470,6 +474,7 @@ struct CardsAnalyticsView: View {
         let activeCurrency = (selectedCurrency.isEmpty || !totals.contains(where: { $0.currency == selectedCurrency }))
             ? (totals.first?.currency ?? "CNY")
             : selectedCurrency
+        let currencyBills = bills.filter { $0.bill.currency.uppercased() == activeCurrency }
         let mSeries = monthlySeries(from: bills, currency: activeCurrency)
         let cSeries = byCardSeries(from: bills, currency: activeCurrency)
 
@@ -557,14 +562,14 @@ struct CardsAnalyticsView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
 
-                        // Recent bill list
+                        // Recent bill list (consistent with selected currency)
                         HStack {
-                            sectionHeader("明细记录 (\(bills.count))")
+                            sectionHeader("明细记录（\(activeCurrency) · \(currencyBills.count)）")
                             Spacer()
-                            if let csv = makeBillsCSVTransferable(from: bills) {
+                            if let csv = makeBillsCSVTransferable(from: currencyBills) {
                                 ShareLink(
                                     item: csv,
-                                    preview: SharePreview("SimDeck_Bills.csv", image: Image(systemName: "tablecells"))
+                                    preview: SharePreview("SimDeck_Bills_\(activeCurrency).csv", image: Image(systemName: "tablecells"))
                                 ) {
                                     Label("导出 CSV", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
@@ -572,7 +577,7 @@ struct CardsAnalyticsView: View {
                             }
                         }
                         VStack(spacing: 8) {
-                            ForEach(bills, id: \.bill.id) { item in
+                            ForEach(currencyBills, id: \.bill.id) { item in
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.bill.title)

@@ -414,4 +414,38 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertEqual(fqdnUnwrapped?.srcPort, 4500)
         XCTAssertEqual(fqdnUnwrapped?.payload, payload)
     }
+
+    func testSMSPDUDCSCodingGSM7ExtAndLineBadgeDeduplication() {
+        // 3GPP TS 23.038 §4 TP-DCS coding schemes
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0x00), 0) // General GSM-7
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0x04), 1) // General 8-bit
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0x08), 2) // General UCS-2
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0xC8), 0) // MWI Discard GSM-7 (must not misdecode as UCS-2)
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0xD4), 0) // MWI Store GSM-7 (must not misdecode as 8-bit)
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0xE0), 2) // MWI Store UCS-2 (must not misdecode as GSM-7)
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0xF0), 0) // Data coding GSM-7
+        XCTAssertEqual(SMSPDU.dcsCodingScheme(0xF4), 1) // Data coding 8-bit
+
+        // GSM-7 extension table encoding (€, [, ], {, }) stays in GSM-7 instead of UCS-2
+        let euroText = "Price: €10 [OK]"
+        let gsm7 = SMSPDU.encodeGSM7IfPossible(euroText)
+        XCTAssertNotNil(gsm7)
+        XCTAssertEqual(gsm7?.count, 18) // 15 chars + 3 escape septets (€, [, ])
+        let metrics = SMSPDU.segmentMetrics(for: euroText)
+        XCTAssertTrue(metrics.isGSM7)
+        XCTAssertEqual(metrics.units, 18)
+        XCTAssertEqual(metrics.segments, 1)
+
+        // Destination validation rejects 0-digit strings
+        XCTAssertFalse(SMSPDU.isValidDestination("+++"))
+        XCTAssertTrue(SMSPDU.isValidDestination("+447700900123"))
+
+        // ProfileMetadataStore.lineBadge does not duplicate leading flag emoji
+        let badge = ProfileMetadataStore.shared.lineBadge(
+            forPhoneNumber: "+639340245074",
+            plmn: "51566",
+            fallbackDisplay: "🇵🇭 +639340245074"
+        )
+        XCTAssertFalse(badge.contains("🇵🇭 🇵🇭"))
+    }
 }

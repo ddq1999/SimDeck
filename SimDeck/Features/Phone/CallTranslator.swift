@@ -29,16 +29,15 @@ final class CallTranslatorAudioTap: @unchecked Sendable {
 
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        let req = request
-        lock.unlock()
-        req?.append(buffer)
+        defer { lock.unlock() }
+        request?.append(buffer)
     }
 
     func finish() {
         lock.lock()
+        defer { lock.unlock() }
         let req = request
         request = nil
-        lock.unlock()
         req?.endAudio()
     }
 }
@@ -86,6 +85,7 @@ final class CallTranslator: ObservableObject {
     private let keychain = KeychainStore(service: "com.example.simdeck.translator")
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var liveSessionID = UUID()
     private var lastTranslatedSnapshot = ""
     private var translateDebounceTask: Task<Void, Never>?
     private var liveAuthRequested = false
@@ -167,18 +167,20 @@ final class CallTranslator: ObservableObject {
         recognitionRequest = request
         CallTranslatorAudioTap.shared.set(request)
 
+        let sessionID = UUID()
+        liveSessionID = sessionID
         isLiveActive = true
         liveAuthRequested = false
         statusText = hasAPIConfig ? "实时转写 + 自动翻译中" : "实时转写中（可点系统翻译）"
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
-                guard let self, self.isLiveActive else { return }
+                guard let self, self.isLiveActive, self.liveSessionID == sessionID else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
                     self.liveTranscript = text
                     if self.hasAPIConfig && !text.isEmpty && text != self.lastTranslatedSnapshot {
-                        self.scheduleLiveTranslate(text: text)
+                        self.scheduleLiveTranslate(text: text, sessionID: sessionID)
                     }
                 }
                 if let error {
@@ -195,6 +197,7 @@ final class CallTranslator: ObservableObject {
 
     func stopLive() {
         liveAuthRequested = false
+        liveSessionID = UUID()
         translateDebounceTask?.cancel()
         translateDebounceTask = nil
         CallTranslatorAudioTap.shared.finish()
@@ -205,22 +208,92 @@ final class CallTranslator: ObservableObject {
         statusText = ""
     }
 
-    private func scheduleLiveTranslate(text: String) {
+    private func scheduleLiveTranslate(text: String, sessionID: UUID) {
         translateDebounceTask?.cancel()
         let target = targetLanguage
         // Keep only the latest ~400 chars for fast, low-cost real-time translation
         let snippet = text.count > 400 ? String(text.suffix(400)) : text
         translateDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled, let self, self.isLiveActive else { return }
+            guard !Task.isCancelled, let self, self.isLiveActive, self.liveSessionID == sessionID else { return }
             do {
                 let translated = try await self.translateText(snippet, targetLanguage: target)
-                guard !Task.isCancelled, self.isLiveActive else { return }
+                guard !Task.isCancelled, self.isLiveActive, self.liveSessionID == sessionID else { return }
                 self.lastTranslatedSnapshot = text
                 self.liveTranslation = translated
             } catch {
-                guard !Task.isCancelled, self.isLiveActive else { return }
+                guard !Task.isCancelled, self.isLiveActive, self.liveSessionID == sessionID else { return }
                 self.statusText = "翻译接口异常：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private final class SpeechTaskHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: SFSpeechRecognitionTask?
+        private var bestText: String = ""
+        private var continuation: CheckedContinuation<String, Error>?
+        private var timeoutWork: DispatchWorkItem?
+        private var finished = false
+
+        func attach(continuation: CheckedContinuation<String, Error>, timeoutWork: DispatchWorkItem) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                timeoutWork.cancel()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            self.timeoutWork = timeoutWork
+            lock.unlock()
+        }
+
+        func setTask(_ t: SFSpeechRecognitionTask?) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                t?.cancel()
+                return
+            }
+            self.task = t
+            lock.unlock()
+        }
+
+        func updateBestText(_ s: String) {
+            lock.lock()
+            bestText = s
+            lock.unlock()
+        }
+
+        func finish(result: Result<String, Error>, cancelTask: Bool = false) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            let t = task
+            let tw = timeoutWork
+            continuation = nil
+            task = nil
+            timeoutWork = nil
+            lock.unlock()
+
+            tw?.cancel()
+            if cancelTask { t?.cancel() }
+            cont?.resume(with: result)
+        }
+
+        func finishWithBestOrError(_ error: Error, cancelTask: Bool) {
+            lock.lock()
+            let partial = bestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            lock.unlock()
+            if !partial.isEmpty {
+                finish(result: .success(partial), cancelTask: cancelTask)
+            } else {
+                finish(result: .failure(error), cancelTask: cancelTask)
             }
         }
     }
@@ -240,19 +313,42 @@ final class CallTranslator: ObservableObject {
             throw NSError(domain: "SimDeckTranslator", code: 2, userInfo: [NSLocalizedDescriptionKey: "当前语言的语音识别服务不可用"])
         }
         let request = SFSpeechURLRecognitionRequest(url: url)
-        request.shouldReportPartialResults = false
+        request.shouldReportPartialResults = true
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let once = ResumeOnceBox()
-            recognizer.recognitionTask(with: request) { result, error in
-                if let error {
-                    if once.tryConsume() { continuation.resume(throwing: error) }
-                    return
+        let holder = SpeechTaskHolder()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timeoutWork = DispatchWorkItem {
+                    holder.finishWithBestOrError(
+                        NSError(
+                            domain: "SimDeckTranslator",
+                            code: 5,
+                            userInfo: [NSLocalizedDescriptionKey: "语音识别超时或未检测到人声内容"]
+                        ),
+                        cancelTask: true
+                    )
                 }
-                if let result, result.isFinal {
-                    if once.tryConsume() { continuation.resume(returning: result.bestTranscription.formattedString) }
+                holder.attach(continuation: continuation, timeoutWork: timeoutWork)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60, execute: timeoutWork)
+
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    if let result {
+                        let text = result.bestTranscription.formattedString
+                        holder.updateBestText(text)
+                        if result.isFinal {
+                            holder.finish(result: .success(text), cancelTask: false)
+                            return
+                        }
+                    }
+                    if let error {
+                        holder.finishWithBestOrError(error, cancelTask: false)
+                    }
                 }
+                holder.setTask(task)
             }
+        } onCancel: {
+            holder.finish(result: .failure(CancellationError()), cancelTask: true)
         }
     }
 

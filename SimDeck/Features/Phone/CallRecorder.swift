@@ -2,6 +2,10 @@ import Foundation
 import SwiftUI
 import AVFoundation
 
+extension Notification.Name {
+    static let simDeckVoiceCallBecameActive = Notification.Name("com.example.simdeck.voiceCallBecameActive")
+}
+
 struct CallRecordingItem: Identifiable, Codable, Equatable {
     let id: UUID
     var phoneNumber: String
@@ -50,6 +54,7 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
     private let writerQueue = DispatchQueue(label: "com.example.simdeck.callrecorder", qos: .utility)
     private let stateLock = NSLock()
     private var recordingFlag = false
+    private var recordingSessionID: UUID?
     private var activeURL: URL?
     private var activeHandle: FileHandle?
     private var activeID: UUID?
@@ -75,12 +80,20 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
            let decoded = try? JSONDecoder().decode([CallRecordingItem].self, from: data) {
             recordings = decoded.filter { FileManager.default.fileExists(atPath: dirURL.appendingPathComponent($0.fileName).path) }
         }
+        let knownFiles = Set(recordings.map(\.fileName))
+        let dir = dirURL
+        writerQueue.async {
+            guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+            for name in files where name.hasPrefix("call_") && name.hasSuffix(".wav") && !knownFiles.contains(name) {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
     }
 
-    private func isRecordingActive() -> Bool {
+    private func isSessionActive(_ sessionID: UUID) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return recordingFlag
+        return recordingFlag && recordingSessionID == sessionID
     }
 
     func fileURL(for item: CallRecordingItem) -> URL {
@@ -99,18 +112,35 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             return
         }
         recordingFlag = true
+        recordingSessionID = id
         stateLock.unlock()
 
         writerQueue.async { [weak self] in
             guard let self else { return }
+            guard self.isSessionActive(id) else { return }
             FileManager.default.createFile(atPath: url.path, contents: nil)
             guard let handle = try? FileHandle(forWritingTo: url) else {
                 self.stateLock.lock()
-                self.recordingFlag = false
+                if self.recordingSessionID == id {
+                    self.recordingFlag = false
+                    self.recordingSessionID = nil
+                }
                 self.stateLock.unlock()
                 return
             }
-            handle.write(Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sr), channels: 1, bitsPerSample: 16))
+            do {
+                try handle.write(contentsOf: Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sr), channels: 1, bitsPerSample: 16))
+            } catch {
+                try? handle.close()
+                try? FileManager.default.removeItem(at: url)
+                self.stateLock.lock()
+                if self.recordingSessionID == id {
+                    self.recordingFlag = false
+                    self.recordingSessionID = nil
+                }
+                self.stateLock.unlock()
+                return
+            }
             self.activeURL = url
             self.activeHandle = handle
             self.activeID = id
@@ -122,13 +152,14 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             self.localQueue.removeAll(keepingCapacity: true)
 
             Task { @MainActor [weak self] in
-                guard let self, self.isRecordingActive() else { return }
+                guard let self, self.isSessionActive(id) else { return }
                 self.isRecording = true
                 self.recordingDuration = 0
                 self.durationTimer?.invalidate()
                 self.durationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                     Task { @MainActor in
-                        self?.recordingDuration += 1
+                        guard let self, self.isSessionActive(id) else { return }
+                        self.recordingDuration += 1
                     }
                 }
             }
@@ -147,7 +178,7 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             if sampleRate != self.activeSampleRate && self.bytesWritten == 0 && sampleRate >= 8000 {
                 self.activeSampleRate = sampleRate
                 try? self.activeHandle?.seek(toOffset: 0)
-                self.activeHandle?.write(Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16))
+                try? self.activeHandle?.write(contentsOf: Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16))
             }
             self.remoteQueue.append(contentsOf: copy)
             self.drainMixedFrames(flushAll: false)
@@ -166,7 +197,7 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             if sampleRate != self.activeSampleRate && self.bytesWritten == 0 && sampleRate >= 8000 {
                 self.activeSampleRate = sampleRate
                 try? self.activeHandle?.seek(toOffset: 0)
-                self.activeHandle?.write(Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16))
+                try? self.activeHandle?.write(contentsOf: Self.makeWAVHeader(dataSize: 0, sampleRate: UInt32(sampleRate), channels: 1, bitsPerSample: 16))
             }
             self.localQueue.append(contentsOf: copy)
             self.drainMixedFrames(flushAll: false)
@@ -180,15 +211,24 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             return
         }
         recordingFlag = false
+        let stoppingID = recordingSessionID
+        recordingSessionID = nil
         stateLock.unlock()
 
         let savedTranscript = finalTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedTranslation = finalTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task { @MainActor [weak self] in
-            self?.durationTimer?.invalidate()
-            self?.durationTimer = nil
-            self?.isRecording = false
+            guard let self else { return }
+            // Only clear UI recording state if a brand-new recording hasn't started in the meantime
+            self.stateLock.lock()
+            let stillStopped = !self.recordingFlag || self.recordingSessionID == stoppingID
+            self.stateLock.unlock()
+            if stillStopped {
+                self.durationTimer?.invalidate()
+                self.durationTimer = nil
+                self.isRecording = false
+            }
         }
 
         writerQueue.async { [weak self] in
@@ -198,7 +238,7 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             let totalDataBytes = self.bytesWritten
             let header = Self.makeWAVHeader(dataSize: totalDataBytes, sampleRate: UInt32(self.activeSampleRate), channels: 1, bitsPerSample: 16)
             try? handle.seek(toOffset: 0)
-            handle.write(header)
+            try? handle.write(contentsOf: header)
             try? handle.close()
 
             let duration = Double(totalDataBytes) / Double(max(1, self.activeSampleRate * 2))
@@ -256,9 +296,9 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         if flushAll {
             count = max(remoteQueue.count, localQueue.count)
         } else {
-            // Mix overlapping samples; if one queue lags badly (>0.5s), drain the leading side so memory stays tiny
+            // Mix overlapping samples; if one side uses DTX/silence (>200ms lag), drain excess smoothly so A/V stays aligned
             let overlap = min(remoteQueue.count, localQueue.count)
-            let maxLag = activeSampleRate / 2
+            let maxLag = max(1600, activeSampleRate / 5)
             if overlap > 0 {
                 count = overlap
             } else if max(remoteQueue.count, localQueue.count) > maxLag {
@@ -288,8 +328,13 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         }
 
         let data = mixed.withUnsafeBufferPointer { Data(buffer: $0) }
-        handle.write(data)
-        bytesWritten &+= UInt32(data.count)
+        let maxWavData = UInt32.max - 44
+        guard bytesWritten < maxWavData else { return }
+        let allowed = Int(min(UInt32(data.count), maxWavData - bytesWritten))
+        let slice = allowed == data.count ? data : data.prefix(allowed)
+        if (try? handle.write(contentsOf: slice)) != nil {
+            bytesWritten &+= UInt32(slice.count)
+        }
     }
 
     private func saveMetadata() {
@@ -328,6 +373,7 @@ struct CallRecordingsSheet: View {
     @ObservedObject private var recorder = CallRecorder.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
     @State private var selectedItem: CallRecordingItem?
+    @State private var deletingItem: CallRecordingItem?
     @State private var showingSettings = false
 
     var body: some View {
@@ -373,9 +419,9 @@ struct CallRecordingsSheet: View {
                             .padding(.vertical, 2)
                         }
                         .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                recorder.deleteRecording(id: item.id)
+                                deletingItem = item
                             } label: {
                                 Label("删除", systemImage: "trash")
                             }
@@ -403,6 +449,25 @@ struct CallRecordingsSheet: View {
             }
             .sheet(isPresented: $showingSettings) {
                 CallTranslatorSettingsSheet()
+            }
+            .confirmationDialog(
+                "删除通话录音？",
+                isPresented: Binding(
+                    get: { deletingItem != nil },
+                    set: { if !$0 { deletingItem = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: deletingItem
+            ) { item in
+                Button("删除「\(item.phoneNumber)」(\(item.formattedDuration))", role: .destructive) {
+                    recorder.deleteRecording(id: item.id)
+                    deletingItem = nil
+                }
+                Button("取消", role: .cancel) {
+                    deletingItem = nil
+                }
+            } message: { _ in
+                Text("删除后本地 WAV 音频及转写记录无法恢复。")
             }
         }
     }
@@ -549,6 +614,19 @@ private struct CallRecordingDetailSheet: View {
             }
             .onDisappear {
                 stopPlayback()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .simDeckVoiceCallBecameActive)) { _ in
+                if isPlaying {
+                    stopPlayback()
+                    statusMessage = "检测到 VoWiFi 通话已激活，已自动停止录音播放。"
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
+                if isPlaying {
+                    audioPlayer?.pause()
+                    isPlaying = false
+                    progressTimer?.invalidate()
+                }
             }
             .modifier(OptionalSystemTranslationModifier(isPresented: $showSystemTranslation, text: liveItem.transcript))
         }

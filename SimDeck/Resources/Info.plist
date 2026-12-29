@@ -40,6 +40,12 @@
 	<string>SimDeck connects to card reader gateways and cellular modules on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SimDeck uses the microphone for Wi-Fi Calling voice calls (SIP INVITE + RTP).</string>
+	<key>NSContactsUsageDescription</key>
+	<string>SimDeck uses read-only access to Contacts to display saved names in call history and SMS threads.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>SimDeck uses Speech Recognition to transcribe call recordings and provide live captions during VoWiFi calls.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>SimDeck uses Face ID to lock access to your SIM cards, messages, and diagnostic data.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

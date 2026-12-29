@@ -16,6 +16,8 @@ final class BonjourServiceBrowser: ObservableObject {
 
     private var browsers: [NWBrowser] = []
     private var resultsByType: [String: [DiscoveredGateway]] = [:]
+    private var failedTypes: Set<String> = []
+    private var totalTypesCount = 0
     private var scanGeneration: UInt64 = 0
     private let queue = DispatchQueue(label: "com.example.simdeck.bonjour")
 
@@ -24,8 +26,10 @@ final class BonjourServiceBrowser: ObservableObject {
         scanGeneration &+= 1
         let gen = scanGeneration
         resultsByType.removeAll()
+        failedTypes.removeAll()
+        totalTypesCount = types.count
         services = []
-        isSearching = true
+        isSearching = !types.isEmpty
         lastError = nil
 
         for type in types {
@@ -38,8 +42,13 @@ final class BonjourServiceBrowser: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.scanGeneration == gen else { return }
                     if case .failed(let error) = state {
+                        self.failedTypes.insert(type)
                         self.lastError = error.localizedDescription
-                        self.isSearching = false
+                        if self.failedTypes.count >= self.totalTypesCount {
+                            self.isSearching = false
+                        }
+                    } else if case .ready = state {
+                        self.failedTypes.remove(type)
                     }
                 }
             }

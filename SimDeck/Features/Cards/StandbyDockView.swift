@@ -8,6 +8,8 @@ struct StandbyDockView: View {
     @ObservedObject var usbReader: USBSmartCardReaderManager
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject private var botController = TelegramBotController.shared
+    @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @State private var driftOffset: CGSize = .zero
     @State private var showExitHint = true
 
@@ -36,9 +38,12 @@ struct StandbyDockView: View {
                         )
                         statusChip(
                             ok: voWiFiManager.imsRegistration != nil,
-                            label: voWiFiManager.imsRegistration != nil
-                                ? (voWiFiManager.currentPhoneNumber.isEmpty ? "VoWiFi 在线" : voWiFiManager.currentPhoneNumber)
-                                : "VoWiFi 离线"
+                            label: {
+                                guard voWiFiManager.imsRegistration != nil else { return "VoWiFi 离线" }
+                                let num = voWiFiManager.currentPhoneNumber
+                                guard !num.isEmpty else { return "VoWiFi 在线" }
+                                return privacyManager.isPrivacyMaskEnabled ? CountryCardTheme.maskPhoneNumber(num) : num
+                            }()
                         )
                         statusChip(
                             ok: botController.isPolling,
@@ -47,7 +52,9 @@ struct StandbyDockView: View {
                     }
 
                     if let active = usbReader.profiles.first(where: { $0.isEnabled }) {
-                        Text("\(active.flagEmoji) \(active.displayTitle)")
+                        let flag = metadataStore.displayFlag(for: active)
+                        let title = metadataStore.displayTitle(for: active)
+                        Text("\(flag) \(title)")
                             .font(.caption)
                             .foregroundStyle(Color.white.opacity(0.22))
                     }

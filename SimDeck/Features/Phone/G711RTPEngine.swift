@@ -11,6 +11,10 @@ final class G711RTPEngine: @unchecked Sendable {
     private var playbackFormat: AVAudioFormat?
 
     private let lock = NSLock()
+    private let dtmfQueue = DispatchQueue(label: "com.example.simdeck.dtmf", qos: .userInteractive)
+    private let audioLifecycleQueue = DispatchQueue(label: "com.example.simdeck.audiolifecycle", qos: .userInitiated)
+    private var configChangeObserver: NSObjectProtocol?
+    private var sessionGeneration: UInt64 = 0
     private var isRunning = false
     private var isMuted = false
     private var codec: VoWiFiAudioCodec = .defaultPCMU
@@ -60,6 +64,8 @@ final class G711RTPEngine: @unchecked Sendable {
             break
         }
         self.isRunning = true
+        self.sessionGeneration &+= 1
+        let myGen = self.sessionGeneration
         lock.unlock()
 
         VoWiFiPacketTracer.shared.resetQuality(codecName: codec.displayName, sampleRate: Int(codec.kind.sampleRate))
@@ -72,7 +78,7 @@ final class G711RTPEngine: @unchecked Sendable {
             try session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: [.allowBluetooth, .defaultToSpeaker]
+                options: [.allowBluetooth]
             )
             try session.setPreferredSampleRate(sampleRate)
             try session.setPreferredIOBufferDuration(0.02)
@@ -102,10 +108,25 @@ final class G711RTPEngine: @unchecked Sendable {
             return
         }
 
+        lock.lock()
+        guard isRunning && sessionGeneration == myGen else {
+            lock.unlock()
+            engine.stop()
+            return
+        }
         self.engine = engine
         self.player = player
         self.converter = conv
         self.playbackFormat = rtpPCMFormat
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleEngineConfigurationChange(expectedGeneration: myGen)
+        }
+        self.configChangeObserver = observer
+        lock.unlock()
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             self?.processMicBuffer(buffer, converter: conv, targetFormat: int16Format)
@@ -116,6 +137,64 @@ final class G711RTPEngine: @unchecked Sendable {
             player.play()
         } catch {
             stop()
+            return
+        }
+
+        // Guard against concurrent stop() arriving while engine.start() was executing
+        lock.lock()
+        let stillActive = isRunning && sessionGeneration == myGen
+        lock.unlock()
+        if !stillActive {
+            engine.inputNode.removeTap(onBus: 0)
+            player.stop()
+            engine.stop()
+        }
+    }
+
+    private func handleEngineConfigurationChange(expectedGeneration: UInt64) {
+        audioLifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.isRunning,
+                  self.sessionGeneration == expectedGeneration,
+                  let eng = self.engine,
+                  let p = self.player,
+                  let rtpFmt = self.playbackFormat else {
+                self.lock.unlock()
+                return
+            }
+            let sampleRate = self.codec.kind.sampleRate
+            self.lock.unlock()
+
+            guard let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: false) else {
+                return
+            }
+
+            eng.inputNode.removeTap(onBus: 0)
+            eng.connect(p, to: eng.mainMixerNode, format: rtpFmt)
+            let hwFormat = eng.inputNode.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
+                  let newConv = AVAudioConverter(from: hwFormat, to: int16Format) else {
+                return
+            }
+
+            self.lock.lock()
+            guard self.isRunning, self.sessionGeneration == expectedGeneration, self.engine === eng else {
+                self.lock.unlock()
+                return
+            }
+            self.converter = newConv
+            self.lock.unlock()
+
+            eng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+                self?.processMicBuffer(buffer, converter: newConv, targetFormat: int16Format)
+            }
+            do {
+                try eng.start()
+                if !p.isPlaying { p.play() }
+            } catch {
+                // Keep running if audio route is momentarily transitioning; next route notification can recover
+            }
         }
     }
 
@@ -173,7 +252,7 @@ final class G711RTPEngine: @unchecked Sendable {
             frames.append((payload: payload, marker: false, delayAfter: i == 0))
         }
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        dtmfQueue.async { [weak self] in
             for frame in frames {
                 guard let self else { return }
                 self.lock.lock()
@@ -340,6 +419,9 @@ final class G711RTPEngine: @unchecked Sendable {
         lock.lock()
         let wasRunning = isRunning
         isRunning = false
+        sessionGeneration &+= 1
+        let observer = configChangeObserver
+        configChangeObserver = nil
         let eng = engine
         let p = player
         let nbE = amrNBEnc
@@ -361,6 +443,9 @@ final class G711RTPEngine: @unchecked Sendable {
         jitterPrimed = false
         lock.unlock()
 
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let eng { eng.inputNode.removeTap(onBus: 0) }
         p?.stop()
         eng?.stop()

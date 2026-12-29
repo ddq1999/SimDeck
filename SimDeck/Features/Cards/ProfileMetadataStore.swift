@@ -105,6 +105,17 @@ final class ProfileMetadataStore: ObservableObject {
         }
     }
 
+    private static func stripLeadingFlagEmoji(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return trimmed }
+        let scalars = first.unicodeScalars
+        let isRegionalFlag = scalars.count == 2 && scalars.allSatisfy { (0x1F1E6...0x1F1FF).contains($0.value) }
+        if isRegionalFlag || first == "🌐" {
+            return String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
     func lineBadge(forPhoneNumber rawNumber: String, plmn: String = "", fallbackDisplay: String = "") -> String {
         let meta = metadata(matchingPhoneNumber: rawNumber)
         let flag = (meta?.flag.isEmpty == false) ? meta!.flag : SMSMessage.flagFor(plmn: plmn, number: rawNumber)
@@ -117,13 +128,14 @@ final class ProfileMetadataStore: ObservableObject {
             }
             return ""
         }()
-        let numText = fallbackDisplay.isEmpty ? rawNumber : fallbackDisplay
+        let numText = Self.stripLeadingFlagEmoji(fallbackDisplay.isEmpty ? rawNumber : fallbackDisplay)
+        let prefix = flag.isEmpty ? "" : "\(flag) "
         if !label.isEmpty && !numText.isEmpty {
-            return "\(flag) \(label) · \(numText)"
+            return "\(prefix)\(label) · \(numText)"
         } else if !label.isEmpty {
-            return "\(flag) \(label)"
+            return "\(prefix)\(label)"
         } else if !numText.isEmpty {
-            return "\(flag) \(numText)"
+            return "\(prefix)\(numText)"
         }
         return ""
     }

@@ -50,6 +50,7 @@ struct SimDeckBackupSnapshot: Codable {
     var linkedAccounts: [String: [LinkedAccountItem]]?
     var smsTemplates: [SMSTemplateItem]?
     var lpaVaultItems: [LPAVaultItem]?
+    var voWiFiCardPolicies: [String: VoWiFiCardPolicy]? = nil
 }
 
 struct SimDeckBackupDocument: FileDocument {
@@ -132,7 +133,8 @@ enum SimDeckBackupManager {
             cardOrderIDs: CardOrganizationStore.shared.exportOrderedIDs(),
             linkedAccounts: LinkedAccountsStore.shared.exportAll(),
             smsTemplates: SMSTemplateStore.shared.exportAll(),
-            lpaVaultItems: includeLPAVault ? LPAVaultStore.shared.exportAll() : nil
+            lpaVaultItems: includeLPAVault ? LPAVaultStore.shared.exportAll() : nil,
+            voWiFiCardPolicies: VoWiFiCardPolicyStore.shared.exportAll()
         )
 
         let encoder = JSONEncoder()
@@ -361,8 +363,9 @@ enum SimDeckBackupManager {
                 cardsByICCID[cleanICCID] = target
             }
 
-            let existingBillIDs = Set(target.bills.map(\.id))
+            var existingBillIDs = Set(target.bills.map(\.id))
             for b in dto.bills where !existingBillIDs.contains(b.id) {
+                existingBillIDs.insert(b.id)
                 let bill = CardBillRecord(
                     id: b.id,
                     title: b.title,
@@ -412,6 +415,10 @@ enum SimDeckBackupManager {
         if let imei = snapshot.customIMEI, !imei.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             UserDefaults.standard.set(imei, forKey: customIMEIKey)
         }
+        if let policies = snapshot.voWiFiCardPolicies {
+            VoWiFiCardPolicyStore.shared.mergeAll(policies)
+        }
+        voWiFiManager?.reloadActivePolicy()
         CardOrganizationStore.shared.mergeAll(
             groups: snapshot.cardGroupsList,
             cardGroupMap: snapshot.cardGroupMap.map(remapDict),
@@ -491,7 +498,8 @@ struct SimDeckBackupSheet: View {
                     LabeledContent("保号历史", value: "\(KeepAliveHistoryStore.shared.totalRecordCount())")
                     LabeledContent("分组 / 绑定账号", value: "\(CardOrganizationStore.shared.allAvailableGroups.count) 组 / \(LinkedAccountsStore.shared.exportAll().values.reduce(0) { $0 + $1.count }) 条")
                     LabeledContent("短信模板", value: "\(SMSTemplateStore.shared.templates.count)")
-                    LabeledContent("未启用 LPA 激活码", value: "\(LPAVaultStore.shared.items.count)")
+                    LabeledContent("eSIM 激活码库", value: "共 \(LPAVaultStore.shared.items.count) 条（未启用 \(LPAVaultStore.shared.unusedCount) 条）")
+                    LabeledContent("VoWiFi 分卡策略", value: "\(VoWiFiCardPolicyStore.shared.policies.count) 组")
                     LabeledContent("短信记录", value: "\(container.voWiFiManager.smsStore.messages.count)")
                     LabeledContent("通话记录", value: "\(container.voWiFiManager.callHistory.count)")
                     LabeledContent("本地备注 / 元数据", value: "\(ProfileMetadataStore.shared.items.count)")
@@ -502,7 +510,17 @@ struct SimDeckBackupSheet: View {
                     Toggle("包含短信记录", isOn: $includeSMS)
                     Toggle("包含通话记录", isOn: $includeCalls)
                     Toggle("包含未启用 eSIM 激活码库（敏感）", isOn: $includeLPAVault)
+                        .onChange(of: includeLPAVault) { _, on in
+                            if on {
+                                encryptExport = true
+                            }
+                        }
                     Toggle("使用密码加密备份 (AES-256-GCM)", isOn: $encryptExport)
+                    if includeLPAVault && !encryptExport {
+                        Label("已勾选 eSIM 激活码库但未开启加密，导出的 JSON 将包含明文激活码，强烈建议开启密码加密。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     if encryptExport {
                         SecureField("设置备份密码（至少 4 位）", text: $exportPassword)
                             .textInputAutocapitalization(.never)

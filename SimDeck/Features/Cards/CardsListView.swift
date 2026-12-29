@@ -130,7 +130,9 @@ struct CardsListView: View {
                     CardGroupManagerSheet()
                 }
                 .sheet(isPresented: $showingReorderSheet) {
-                    CardReorderSheet(allCards: cards)
+                    CardReorderSheet(allCards: cards) {
+                        sortOption = .customOrder
+                    }
                 }
                 .sheet(isPresented: $showingCarrierGuide) {
                     CarrierGuideSheet()
@@ -160,8 +162,8 @@ struct CardsListView: View {
                         store: metadataStore,
                         onSave: { meta in
                             if !meta.nickname.isEmpty { card.nickname = meta.nickname }
-                            if !meta.carrier.isEmpty { card.carrier = meta.carrier }
-                            if !meta.phoneNumber.isEmpty { card.phoneNumber = meta.phoneNumber }
+                            card.carrier = meta.carrier
+                            card.phoneNumber = meta.phoneNumber
                         }
                     )
                 }
@@ -450,7 +452,6 @@ struct CardsListView: View {
                 }
 
                 Button {
-                    sortOption = .customOrder
                     showingReorderSheet = true
                 } label: {
                     Label("自定义排序卡片", systemImage: "arrow.up.arrow.down.square")
@@ -966,7 +967,7 @@ struct PhysicalSimCardView: View {
                                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(Color.white.opacity(0.94))
                                 .lineLimit(1)
-                            if showPrivacyToggle {
+                            if showPrivacyToggle && !privacyManager.isPrivacyMaskEnabled {
                                 Button {
                                     visualStore.togglePhoneMask(for: card.id)
                                 } label: {

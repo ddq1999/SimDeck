@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UIKit
 
 struct CardDetailView: View {
     @Environment(\.modelContext) private var modelContext
@@ -23,6 +24,8 @@ struct CardDetailView: View {
     @State private var showAddLinkedAccount = false
     @State private var deletingLinkedAccount: LinkedAccountItem?
     @State private var reminderDebounceTask: Task<Void, Never>?
+    @State private var lastSyncedICCID: String = ""
+    @State private var notificationsDenied = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -204,8 +207,8 @@ struct CardDetailView: View {
                             .font(.footnote.monospaced())
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .onChange(of: card.iccid) { _, _ in
-                                syncMetadataFromCard()
+                            .onSubmit {
+                                commitICCIDMetadataMigration()
                             }
                     }
                 }
@@ -259,8 +262,25 @@ struct CardDetailView: View {
                     }
                     Toggle("到期前本地提醒", isOn: $card.autoRenewReminderEnabled)
                         .onChange(of: card.autoRenewReminderEnabled) { _, _ in
-                            Task { await container.reminderScheduler.scheduleReminder(for: card) }
+                            Task {
+                                await container.reminderScheduler.scheduleReminder(for: card)
+                                notificationsDenied = container.reminderScheduler.isPermissionDenied
+                            }
                         }
+                    if card.autoRenewReminderEnabled && notificationsDenied {
+                        HStack(spacing: 8) {
+                            Label("系统通知权限已关闭，保号提醒无法送达", systemImage: "bell.slash.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("前往设置") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
                     LabeledContent("提前提醒（天）") {
                         TextField("天数", text: $leadDaysText)
                             .keyboardType(.numberPad)
@@ -275,7 +295,9 @@ struct CardDetailView: View {
                                     reminderDebounceTask = Task {
                                         try? await Task.sleep(nanoseconds: 500_000_000)
                                         guard !Task.isCancelled else { return }
+                                        reminderDebounceTask = nil
                                         await container.reminderScheduler.scheduleReminder(for: card)
+                                        notificationsDenied = container.reminderScheduler.isPermissionDenied
                                     }
                                 }
                             }
@@ -417,6 +439,11 @@ struct CardDetailView: View {
             keepAliveStore.migrateLegacyIfNeeded(for: card.id)
             cycleDaysText = String(max(1, card.renewalCycleDays))
             leadDaysText = String(max(1, card.reminderLeadDays))
+            lastSyncedICCID = card.iccid.filter(\.isNumber)
+            Task {
+                await container.reminderScheduler.refreshPermissionStatus()
+                notificationsDenied = container.reminderScheduler.isPermissionDenied
+            }
             if iconStore.iconURL(forKey: card.id.uuidString) == nil, !card.carrier.isEmpty {
                 Task {
                     await iconStore.fetchAndAssignIfNeeded(
@@ -428,8 +455,14 @@ struct CardDetailView: View {
             }
         }
         .onDisappear {
-            reminderDebounceTask?.cancel()
-            reminderDebounceTask = nil
+            commitICCIDMetadataMigration()
+            if reminderDebounceTask != nil {
+                reminderDebounceTask?.cancel()
+                reminderDebounceTask = nil
+                let scheduler = container.reminderScheduler
+                let targetCard = card
+                Task { await scheduler.scheduleReminder(for: targetCard) }
+            }
         }
         .confirmationDialog(
             "删除绑定账号记录？",
@@ -492,13 +525,31 @@ struct CardDetailView: View {
     }
 
     private func syncMetadataFromCard() {
-        let iccid = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !iccid.isEmpty else { return }
-        var existing = metadataStore.metadata(for: iccid) ?? ProfileMetadata()
+        let digits = card.iccid.filter(\.isNumber)
+        guard digits.count >= 10 else { return }
+        var existing = metadataStore.metadata(for: digits) ?? ProfileMetadata()
         existing.nickname = card.nickname
         existing.carrier = card.carrier
         existing.phoneNumber = card.phoneNumber
-        metadataStore.setMetadata(existing, for: iccid)
+        metadataStore.setMetadata(existing, for: digits)
+        lastSyncedICCID = digits
+    }
+
+    private func commitICCIDMetadataMigration() {
+        let newDigits = card.iccid.filter(\.isNumber)
+        let oldDigits = lastSyncedICCID
+        guard newDigits.count >= 10 else { return }
+        var targetMeta = metadataStore.metadata(for: newDigits)
+            ?? (oldDigits.count >= 10 ? metadataStore.metadata(for: oldDigits) : nil)
+            ?? ProfileMetadata()
+        targetMeta.nickname = card.nickname
+        targetMeta.carrier = card.carrier
+        targetMeta.phoneNumber = card.phoneNumber
+        metadataStore.setMetadata(targetMeta, for: newDigits)
+        if oldDigits.count >= 10 && oldDigits != newDigits {
+            metadataStore.clearMetadata(for: oldDigits)
+        }
+        lastSyncedICCID = newDigits
     }
 
     private var billTotalsSummary: String {
