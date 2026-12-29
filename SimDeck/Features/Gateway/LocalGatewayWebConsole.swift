@@ -11,6 +11,7 @@ enum LocalGatewayWebConsole {
 <meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#f5f6f8">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Crect x='9' y='6' width='14' height='20' rx='2' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E">
 <title>SimDeck 控制台</title>
 <style>
 :root{
@@ -633,6 +634,11 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     }catch(err){
       if(err.status === 401){
         doLogout(err.message);
+        return;
+      }
+      if(err.status === 429){
+        clearTimeout(STATE.pollTimer);
+        if(!silent) toast(err.message || '请求过于频繁，请稍后重试');
         return;
       }
       if(!silent) toast(err.message || '同步失败');

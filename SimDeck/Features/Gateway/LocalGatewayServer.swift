@@ -46,6 +46,7 @@ final class LocalGatewayServer: ObservableObject {
     @Published private(set) var autoStopAt: Date?
     @Published private(set) var requestCount = 0
     @Published private(set) var blockedAuthCount = 0
+    @Published private(set) var lockedIPCount = 0
     @Published private(set) var localAddresses: [String] = []
     @Published private(set) var accessToken: String = ""
 
@@ -100,7 +101,12 @@ final class LocalGatewayServer: ObservableObject {
         let fresh = Self.generateHighEntropyToken()
         keychain.set(fresh, for: Keys.tokenAccount)
         accessToken = fresh
+        clearAuthLockouts()
+    }
+
+    func clearAuthLockouts() {
         failureByIP.removeAll()
+        lockedIPCount = 0
     }
 
     func refreshLocalAddresses() {
@@ -121,6 +127,7 @@ final class LocalGatewayServer: ObservableObject {
         guard !isRunning && !isStarting else { return }
         restartTask?.cancel()
         restartTask = nil
+        clearAuthLockouts()
         refreshLocalAddresses()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             statusText = "无效端口 \(port)"
@@ -307,26 +314,46 @@ final class LocalGatewayServer: ObservableObject {
         }
 
         // Serve static HTML web console shell without sensitive data (browser prompts user for Bearer token)
-        if method == "GET" && (path == "/" || path == "/index.html") {
+        if (method == "GET" || method == "HEAD") && (path == "/" || path == "/index.html") {
+            let htmlBody = method == "HEAD" ? Data() : Data(LocalGatewayWebConsole.html.utf8)
             sendResponse(
                 on: connection,
                 status: "200 OK",
                 contentType: "text/html; charset=utf-8",
-                body: Data(LocalGatewayWebConsole.html.utf8),
+                body: htmlBody,
                 extraHeaders: ["Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'"]
             )
             return
         }
 
-        // Brute-force lockout check
-        let now = Date()
-        if let rec = failureByIP[remoteIP], let lockedUntil = rec.lockedUntil, lockedUntil > now {
-            let left = Int(lockedUntil.timeIntervalSince(now))
-            sendJSON(on: connection, status: "429 Too Many Requests", object: ["error": "locked", "retry_after_seconds": left])
+        // Never count browser icon/metadata probes or non-API paths toward auth failures / IP lockout!
+        if !path.hasPrefix("/api/") {
+            let lowerPath = path.lowercased()
+            if lowerPath == "/favicon.ico" || lowerPath == "/favicon.svg"
+                || lowerPath.hasPrefix("/apple-touch-icon")
+                || lowerPath == "/robots.txt"
+                || lowerPath == "/manifest.json" {
+                sendResponse(on: connection, status: "204 No Content", contentType: "text/plain", body: Data())
+            } else {
+                sendResponse(on: connection, status: "404 Not Found", contentType: "text/plain", body: Data("not_found".utf8))
+            }
             return
         }
 
-        // Strict Bearer token verification (constant-time)
+        // Brute-force lockout check (API endpoints only)
+        let now = Date()
+        if let rec = failureByIP[remoteIP], let lockedUntil = rec.lockedUntil {
+            if lockedUntil > now {
+                let left = Int(lockedUntil.timeIntervalSince(now))
+                sendJSON(on: connection, status: "429 Too Many Requests", object: ["error": "locked", "retry_after_seconds": left])
+                return
+            } else {
+                failureByIP.removeValue(forKey: remoteIP)
+                refreshLockedIPCount(now: now)
+            }
+        }
+
+        // Strict Bearer token verification (constant-time, stateless: supports unlimited concurrent devices)
         let auth = headers["authorization"] ?? ""
         let providedToken: String
         if auth.lowercased().hasPrefix("bearer ") {
@@ -337,17 +364,23 @@ final class LocalGatewayServer: ObservableObject {
         let okToken = !accessToken.isEmpty && UserspaceESPTunnel.constantTimeEqual(Data(providedToken.utf8), Data(accessToken.utf8))
         guard okToken else {
             blockedAuthCount += 1
-            var rec = failureByIP[remoteIP] ?? AuthFailureRecord(count: 0, lockedUntil: nil)
-            rec.count += 1
-            if rec.count >= 5 {
-                rec.lockedUntil = now.addingTimeInterval(600)
-                rec.count = 0
+            // Only count brute-force attempts when a non-empty wrong token was actually submitted
+            if !providedToken.isEmpty {
+                var rec = failureByIP[remoteIP] ?? AuthFailureRecord(count: 0, lockedUntil: nil)
+                rec.count += 1
+                if rec.count >= 8 {
+                    rec.lockedUntil = now.addingTimeInterval(120)
+                    rec.count = 0
+                }
+                failureByIP[remoteIP] = rec
+                refreshLockedIPCount(now: now)
             }
-            failureByIP[remoteIP] = rec
             sendJSON(on: connection, status: "401 Unauthorized", object: ["error": "unauthorized"])
             return
         }
-        failureByIP.removeValue(forKey: remoteIP)
+        if failureByIP.removeValue(forKey: remoteIP) != nil {
+            refreshLockedIPCount(now: now)
+        }
         requestCount += 1
 
         switch (method, path) {
@@ -989,6 +1022,10 @@ final class LocalGatewayServer: ObservableObject {
         return ["vowifi": voLogs, "reader": readerLogs]
     }
 
+    private func refreshLockedIPCount(now: Date = Date()) {
+        lockedIPCount = failureByIP.values.filter { ($0.lockedUntil ?? .distantPast) > now }.count
+    }
+
     private func sendJSON(on conn: NWConnection, status: String, object: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         sendResponse(on: conn, status: status, contentType: "application/json; charset=utf-8", body: data)
@@ -1015,13 +1052,22 @@ final class LocalGatewayServer: ObservableObject {
         headers.append("")
         var resp = Data(headers.joined(separator: "\r\n").utf8)
         resp.append(body)
-        // Send graceful TLS close_notify + TCP FIN instead of abrupt conn.cancel() TCP RST
-        // (critical for high-latency 5G / Tailscale / DERP connections).
+        // Flush body first, then send TLS close_notify + TCP FIN, and wait for client EOF (or 3s cap)
+        // so larger HTML/WAV payloads never get truncated with ERR_CONNECTION_CLOSED over TLS / Tailscale.
         let q = netQueue
-        conn.send(content: resp, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-            q.asyncAfter(deadline: .now() + 0.35) {
+        conn.send(content: resp, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { sendErr in
+            if sendErr != nil {
                 conn.cancel()
+                return
             }
+            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 16) { _, _, _, _ in
+                    conn.cancel()
+                }
+                q.asyncAfter(deadline: .now() + 3.0) {
+                    conn.cancel()
+                }
+            })
         })
     }
 
@@ -1065,6 +1111,10 @@ final class LocalGatewayServer: ObservableObject {
             if parts.count == 4, let second = Int(parts[1]), (64...127).contains(second) {
                 return true
             }
+        }
+        // RFC 2544 local TUN/VPN virtual interface (198.18.0.0/15, e.g. Shadowrocket/Clash) & RFC 3927 link-local
+        if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") || ip.hasPrefix("169.254.") {
+            return true
         }
         // IPv6 ULA (fc00::/7) or link-local (fe80::/10)
         if ip.hasPrefix("fc") || ip.hasPrefix("fd") || ip.hasPrefix("fe80:") {

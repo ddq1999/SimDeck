@@ -109,6 +109,14 @@ struct GatewayView: View {
                                     Text("已拦截未授权：\(localServer.blockedAuthCount)")
                                         .foregroundStyle(.orange)
                                 }
+                                if localServer.lockedIPCount > 0 {
+                                    Button("解除 IP 锁定 (\(localServer.lockedIPCount))") {
+                                        localServer.clearAuthLockouts()
+                                        copiedBanner = "已解除全部 IP 登录锁定"
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                                 if let stopAt = localServer.autoStopAt {
                                     Text("将于 \(stopAt.formatted(date: .omitted, time: .shortened)) 自动关闭")
                                 }
@@ -127,7 +135,7 @@ struct GatewayView: View {
                 } header: {
                     Text("本机软网关服务（安全模式）")
                 } footer: {
-                    Text("默认关闭（零开放端口）。开启后仅允许私网/Tailscale IP 访问，强制 256-bit Bearer Token 常量时间校验，错 5 次锁定 10 分钟，默认只读。建议仅在自家私网或 Tailscale 隧道内开启。")
+                    Text("默认关闭（零开放端口）。开启后仅允许私网/Tailscale IP 访问，支持多端同时登录；强制 256-bit Bearer Token 常量时间校验，连续错 8 次锁定 2 分钟，默认只读。")
                 }
 
                 Section("局域网发现 (Bonjour)") {
