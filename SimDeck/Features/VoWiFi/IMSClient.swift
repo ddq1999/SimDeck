@@ -160,6 +160,7 @@ final class IMSClient: @unchecked Sendable {
     private var onIncomingSMS: (@Sendable (String, String) -> Void)?
     private var onCallStateChanged: (@Sendable (VoWiFiCallState) -> Void)?
     private let rxStateLock = NSLock()
+    private var ipv4FragBuffers: [String: (header: Data, parts: [Int: Data], totalLen: Int?, createdAt: Date)] = [:]
     private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?, createdAt: Date)] = [:]
     private var recentSMSFingerprints: [String: Date] = [:]
     private let concatAssembler = SMSConcatAssembler()
@@ -1037,6 +1038,7 @@ final class IMSClient: @unchecked Sendable {
         session.setIncomingESPHandler(nil)
         concatAssembler.clear()
         rxStateLock.lock()
+        ipv4FragBuffers.removeAll()
         ipv6FragBuffers.removeAll()
         recentSMSFingerprints.removeAll()
         let pendingFlush = Array(concatFlushTasks.values)
@@ -1764,6 +1766,69 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
+    private func reassembleIPv4IfNeeded(_ ipPacket: Data) -> Data? {
+        guard ipPacket.count >= 20, (ipPacket[0] >> 4) == 4 else { return ipPacket }
+        let ihl = Int(ipPacket[0] & 0x0F) * 4
+        guard ihl >= 20, ipPacket.count >= ihl else { return nil }
+        let totalLenField = Int((UInt16(ipPacket[2]) << 8) | UInt16(ipPacket[3]))
+        let packetEnd = (totalLenField >= ihl && totalLenField <= ipPacket.count) ? totalLenField : ipPacket.count
+        let flagsAndOffset = (UInt16(ipPacket[6]) << 8) | UInt16(ipPacket[7])
+        let moreFrags = (flagsAndOffset & 0x2000) != 0
+        let fragOffset = Int(flagsAndOffset & 0x1FFF) * 8
+        guard moreFrags || fragOffset != 0 else {
+            return packetEnd == ipPacket.count ? ipPacket : ipPacket.subdata(in: 0..<packetEnd)
+        }
+
+        let chunk = ipPacket.subdata(in: ihl..<packetEnd)
+        guard !chunk.isEmpty, fragOffset + chunk.count <= 65_535 else { return nil }
+        let ipID = (UInt16(ipPacket[4]) << 8) | UInt16(ipPacket[5])
+        let proto = ipPacket[9]
+        let key = "\(ipPacket[12]).\(ipPacket[13]).\(ipPacket[14]).\(ipPacket[15])-\(ipPacket[16]).\(ipPacket[17]).\(ipPacket[18]).\(ipPacket[19])-\(proto)-\(ipID)"
+        let now = Date()
+
+        rxStateLock.lock()
+        defer { rxStateLock.unlock() }
+        if ipv4FragBuffers.count >= 32 {
+            ipv4FragBuffers = ipv4FragBuffers.filter { now.timeIntervalSince($0.value.createdAt) < 15 }
+            if ipv4FragBuffers.count >= 32,
+               let oldest = ipv4FragBuffers.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                ipv4FragBuffers.removeValue(forKey: oldest)
+            }
+        }
+        var entry = ipv4FragBuffers[key] ?? (header: ipPacket.subdata(in: 0..<20), parts: [:], totalLen: nil, createdAt: now)
+        if fragOffset == 0 {
+            entry.header = ipPacket.subdata(in: 0..<20)
+        }
+        entry.parts[fragOffset] = chunk
+        if !moreFrags {
+            entry.totalLen = fragOffset + chunk.count
+        }
+        ipv4FragBuffers[key] = entry
+
+        guard let totalPayloadLen = entry.totalLen, totalPayloadLen > 0, 20 + totalPayloadLen <= 65_535 else { return nil }
+        var combined = Data(count: totalPayloadLen)
+        var cursor = 0
+        while cursor < totalPayloadLen {
+            guard let part = entry.parts[cursor], !part.isEmpty else { return nil }
+            guard cursor + part.count <= totalPayloadLen else {
+                ipv4FragBuffers.removeValue(forKey: key)
+                return nil
+            }
+            combined.replaceSubrange(cursor..<(cursor + part.count), with: part)
+            cursor += part.count
+        }
+        ipv4FragBuffers.removeValue(forKey: key)
+
+        var hdr = entry.header
+        hdr[0] = 0x45 // IHL = 5 (20 bytes)
+        let newTotal = UInt16(20 + totalPayloadLen)
+        hdr[2] = UInt8(newTotal >> 8)
+        hdr[3] = UInt8(newTotal & 0xFF)
+        hdr[6] = 0x00
+        hdr[7] = 0x00
+        return hdr + combined
+    }
+
     private func reassembleIPv6IfNeeded(_ p6: (nextHeader: UInt8, payload: Data)) -> (nextHeader: UInt8, payload: Data)? {
         guard p6.nextHeader == 44, p6.payload.count >= 8 else { return p6 }
         let b = [UInt8](p6.payload)
@@ -1843,22 +1908,28 @@ final class IMSClient: @unchecked Sendable {
                 log("   [IMS RX] 未处理的 IPv6 nextHeader=\(p6.nextHeader) (\(p6.payload.count)B)")
                 rawSIP = nil
             }
-        } else if let raw = IPv4UDPPacket.parseRawIPv4(innerIP), raw.proto == 50, let gm = snapshotActiveGm(),
-                  let innerUDP = try? gm.unwrapESP(espPacket: raw.payload), innerUDP.count > 8 {
-            rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
-        } else if let udp = IPv4UDPPacket.parse(innerIP) {
-            if localRTP != 0 && udp.dstPort == localRTP {
-                let rxCount = withCallLock { () -> Int in
-                    rtpRxCount += 1
-                    return rtpRxCount
+        } else if !activeUseIPv6 {
+            guard let reassembled4 = reassembleIPv4IfNeeded(innerIP) else { return }
+            if let raw = IPv4UDPPacket.parseRawIPv4(reassembled4), raw.proto == 50, let gm = snapshotActiveGm(),
+               let innerUDP = try? gm.unwrapESP(espPacket: raw.payload), innerUDP.count > 8 {
+                rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
+            } else if let udp = IPv4UDPPacket.parse(reassembled4) {
+                if localRTP != 0 && udp.dstPort == localRTP {
+                    let rxCount = withCallLock { () -> Int in
+                        rtpRxCount += 1
+                        return rtpRxCount
+                    }
+                    if rxCount == 1 {
+                        log("   [RTP RX] 首包已收 [IPv4] :\(udp.dstPort) (\(udp.payload.count)B)")
+                    }
+                    rtpEngine.playInboundRTP(udp.payload)
+                    return
                 }
-                if rxCount == 1 {
-                    log("   [RTP RX] 首包已收 [IPv4] :\(udp.dstPort) (\(udp.payload.count)B)")
-                }
-                rtpEngine.playInboundRTP(udp.payload)
-                return
+                rawSIP = udp.payload
+            } else {
+                log("   [IMS RX] 未识别的内层包 (\(reassembled4.count)B, nh=\(decapped.nextHeader))")
+                rawSIP = nil
             }
-            rawSIP = udp.payload
         } else {
             log("   [IMS RX] 未识别的内层包 (\(innerIP.count)B, nh=\(decapped.nextHeader))")
             rawSIP = nil
@@ -1974,14 +2045,24 @@ final class IMSClient: @unchecked Sendable {
         }
 
         if firstLine.hasPrefix("MESSAGE ") {
-            sendSimple200OK(headers: headers)
             let contentType = headers["content-type"]?.lowercased() ?? ""
             if contentType.contains("vnd.3gpp.sms"), let rp = SMSPDU.parseRP(bodyData) {
                 switch rp.mti {
                 case 0x01:
+                    // Send SIP 200 OK first, then RP-ACK sequentially (3GPP TS 24.341 §5.3.1.2.3)
+                    // so the SMSC immediately releases subsequent concatenated SMS segments.
+                    let incomingHeaders = headers
+                    let msgRef = rp.msgRef
+                    Task { [weak self] in
+                        await self?.sendStatusResponseNow(code: 200, reason: "OK", headers: incomingHeaders)
+                        try? await Task.sleep(nanoseconds: 40_000_000)
+                        await self?.sendRPAckNow(msgRef: msgRef, incomingHeaders: incomingHeaders)
+                    }
                     if let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
                         let concatTag = sms.concat.map { "\($0.ref):\($0.part)/\($0.total)" } ?? "single"
-                        let fp = "\(rp.msgRef)|\(sms.sender)|\(concatTag)|\(sms.text)"
+                        // Include TPDU header (which contains 7-byte TP-SCTS timestamp) so back-to-back OTPs with identical Part-1 text are never deduplicated
+                        let tpduHeaderHex = rp.tpdu.prefix(28).map { String(format: "%02X", $0) }.joined()
+                        let fp = "\(rp.msgRef)|\(tpduHeaderHex)|\(sms.sender)|\(concatTag)|\(sms.text)"
                         let now = Date()
                         rxStateLock.lock()
                         if recentSMSFingerprints.count >= 200 {
@@ -2025,13 +2106,15 @@ final class IMSClient: @unchecked Sendable {
                         } else {
                             log("ℹ️ 忽略重复推送的短信 (msgRef=\(rp.msgRef), \(sms.sender))")
                         }
-                        sendRPAck(msgRef: rp.msgRef, replyToHeader: headers["from"], callIDHeader: headers["call-id"])
                     } else {
-                        log("⚠️ 收到 RP-DATA (msgRef=\(rp.msgRef)) 但 SMS-DELIVER 解码失败 (\(rp.tpdu.count)B)")
+                        let rawHex = rp.tpdu.prefix(64).map { String(format: "%02X", $0) }.joined()
+                        log("⚠️ 收到 RP-DATA (msgRef=\(rp.msgRef)) 但 SMS-DELIVER 解码失败 (\(rp.tpdu.count)B, head=\(rawHex))")
                     }
                 case 0x03:
+                    sendSimple200OK(headers: headers)
                     log("✅ 短信已送达 SMSC (RP-ACK msgRef=\(rp.msgRef))")
                 case 0x05:
+                    sendSimple200OK(headers: headers)
                     let c = rp.cause
                     let desc = c.map { "\($0) \(SMSPDU.rpCauseDescription($0))" } ?? "unknown"
                     let hexBody = bodyData.map { String(format: "%02X", $0) }.joined()
@@ -2039,13 +2122,20 @@ final class IMSClient: @unchecked Sendable {
                     log("❌ 短信被 SMSC 拒绝 (RP-ERROR msgRef=\(rp.msgRef), cause=\(desc))")
                     log("   [RP-ERROR] from=\(fromH) raw=\(hexBody)")
                 default:
+                    sendSimple200OK(headers: headers)
                     log("ℹ️ 收到 3GPP SMS 控制帧 mti=0x\(String(format: "%02X", rp.mti)) ref=\(rp.msgRef) (\(bodyData.count)B)")
                 }
+            } else if contentType.contains("vnd.3gpp.sms") {
+                sendSimple200OK(headers: headers)
+                let hexBody = bodyData.prefix(64).map { String(format: "%02X", $0) }.joined()
+                log("⚠️ 收到 3GPP SMS 但 RP 层解析失败 (len=\(bodyData.count)B, head=\(hexBody))")
             } else if contentType.contains("text/plain"), let text = String(data: bodyData, encoding: .utf8), !text.isEmpty {
+                sendSimple200OK(headers: headers)
                 let from = extractSIPUser(headers["from"]) ?? "未知号码"
                 log("📩 收到文本消息来自 \(from)：\(text)")
                 onIncomingSMS?(from, text)
             } else {
+                sendSimple200OK(headers: headers)
                 log("ℹ️ 收到未识别 MESSAGE ct=\(contentType) len=\(bodyData.count)B")
             }
         }
@@ -2266,18 +2356,44 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func sendStatusResponse(code: Int, reason: String, headers: [String: String]) {
+    private func buildStatusResponseData(code: Int, reason: String, headers: [String: String]) -> Data {
         var lines = ["SIP/2.0 \(code) \(reason)"]
-        for key in ["via", "from", "to", "call-id", "cseq"] {
-            if let val = headers[key] {
-                let title = key.split(separator: "-").map { $0.capitalized }.joined(separator: "-")
-                lines.append("\(title): \(val)")
+        if let via = headers["via"] {
+            for hop in via.split(separator: ",") {
+                let trimmed = hop.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty {
+                    lines.append("Via: \(trimmed)")
+                }
             }
+        }
+        if let from = headers["from"] {
+            lines.append("From: \(from)")
+        }
+        if var to = headers["to"] {
+            if code >= 200 && !to.lowercased().contains("tag=") {
+                to += ";tag=\(String(UUID().uuidString.prefix(8)).lowercased())"
+            }
+            lines.append("To: \(to)")
+        }
+        if let callID = headers["call-id"] {
+            lines.append("Call-ID: \(callID)")
+        }
+        if let cseq = headers["cseq"] {
+            lines.append("CSeq: \(cseq)")
         }
         lines.append("Content-Length: 0")
         lines.append("")
         lines.append("")
-        let data = Data(lines.joined(separator: "\r\n").utf8)
+        return Data(lines.joined(separator: "\r\n").utf8)
+    }
+
+    private func sendStatusResponseNow(code: Int, reason: String, headers: [String: String]) async {
+        let data = buildStatusResponseData(code: code, reason: reason, headers: headers)
+        try? await sendSIPDatagram(data, label: "SIP \(code) \(reason)")
+    }
+
+    private func sendStatusResponse(code: Int, reason: String, headers: [String: String]) {
+        let data = buildStatusResponseData(code: code, reason: reason, headers: headers)
         Task {
             try? await sendSIPDatagram(data, label: "SIP \(code) \(reason)")
         }
@@ -2287,32 +2403,70 @@ final class IMSClient: @unchecked Sendable {
         sendStatusResponse(code: 200, reason: "OK", headers: headers)
     }
 
-    private func sendRPAck(msgRef: UInt8, replyToHeader: String?, callIDHeader: String?) {
+    /// Selects the IP-SM-GW Request-URI for MT SMS RP-ACK per 3GPP TS 24.341 §5.3.1.2.3:
+    /// prefers a `sip:` URI from `P-Asserted-Identity`, then `sip:` from `From`, then any URI, then home domain.
+    static func resolveRPAckTargetURI(pAssertedIdentity: String?, fromHeader: String?, fallbackDomain: String) -> String {
+        func extractURIs(from header: String?) -> [String] {
+            guard let header, !header.isEmpty else { return [] }
+            var uris: [String] = []
+            for part in header.split(separator: ",") {
+                let s = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let l = s.firstIndex(of: "<"), let r = s.firstIndex(of: ">"), l < r {
+                    let uri = String(s[s.index(after: l)..<r]).trimmingCharacters(in: .whitespaces)
+                    if !uri.isEmpty { uris.append(uri) }
+                } else {
+                    let token = String(s.prefix(while: { $0 != ";" && $0 != " " }))
+                    let lower = token.lowercased()
+                    if lower.hasPrefix("sip:") || lower.hasPrefix("sips:") || lower.hasPrefix("tel:") {
+                        uris.append(token)
+                    }
+                }
+            }
+            return uris
+        }
+
+        let paiURIs = extractURIs(from: pAssertedIdentity)
+        if let sip = paiURIs.first(where: { $0.lowercased().hasPrefix("sip:") || $0.lowercased().hasPrefix("sips:") }) {
+            return sip
+        }
+        let fromURIs = extractURIs(from: fromHeader)
+        if let sip = fromURIs.first(where: { $0.lowercased().hasPrefix("sip:") || $0.lowercased().hasPrefix("sips:") }) {
+            return sip
+        }
+        if let anyPAI = paiURIs.first { return anyPAI }
+        if let anyFrom = fromURIs.first { return anyFrom }
+        return "sip:\(fallbackDomain)"
+    }
+
+    private func sendRPAckNow(msgRef: UInt8, incomingHeaders: [String: String]) async {
         let ack = SMSPDU.buildRPAckMS2Net(msgRef: msgRef)
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
         let viaPort = currentViaPort()
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
-        let prefURI = preferredIdentityURI()
-        let reqURI: String
-        if let from = replyToHeader, let l = from.firstIndex(of: "<"), let r = from.firstIndex(of: ">"), l < r {
-            reqURI = String(from[from.index(after: l)..<r])
-        } else {
-            reqURI = "sip:\(activeHomeDomain)"
-        }
+        let prefURI = preferredSMSIdentityURI()
+        let reqURI = Self.resolveRPAckTargetURI(
+            pAssertedIdentity: incomingHeaders["p-asserted-identity"],
+            fromHeader: incomingHeaders["from"],
+            fallbackDomain: activeHomeDomain
+        )
+        let newCallID = UUID().uuidString.lowercased()
+        let incomingCallID = incomingHeaders["call-id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
         var headerLines = [
             "MESSAGE \(reqURI) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
             "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
             "To: <\(reqURI)>",
-            "Call-ID: \(callIDHeader ?? UUID().uuidString.lowercased())",
+            "Call-ID: \(newCallID)",
             "CSeq: 1 MESSAGE",
             "P-Preferred-Identity: <\(prefURI)>",
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
-            "Request-Disposition: no-fork",
-            "Content-Type: application/vnd.3gpp.sms",
-            "Content-Length: \(ack.count)"
+            "Request-Disposition: no-fork"
         ]
+        if let incomingCallID, !incomingCallID.isEmpty {
+            headerLines.append("In-Reply-To: \(incomingCallID)")
+        }
         if let sr = activeServiceRoute, !sr.isEmpty {
             headerLines.append("Route: \(sr)")
         }
@@ -2321,12 +2475,17 @@ final class IMSClient: @unchecked Sendable {
             headerLines.append("Proxy-Require: sec-agree")
             headerLines.append("Security-Verify: \(sv)")
         }
+        headerLines.append("Content-Type: application/vnd.3gpp.sms")
+        headerLines.append("Content-Length: \(ack.count)")
         headerLines.append("")
         headerLines.append("")
         var packet = Data(headerLines.joined(separator: "\r\n").utf8)
         packet.append(ack)
-        Task {
-            try? await sendSIPDatagram(packet, label: "SIP MESSAGE (RP-ACK)")
+        do {
+            try await sendSIPDatagram(packet, label: "SIP MESSAGE (RP-ACK)")
+            log("→ 发送 RP-ACK (msgRef=\(msgRef)) → \(reqURI)")
+        } catch {
+            log("⚠️ 发送 RP-ACK (msgRef=\(msgRef)) 失败：\(error.localizedDescription)")
         }
     }
 

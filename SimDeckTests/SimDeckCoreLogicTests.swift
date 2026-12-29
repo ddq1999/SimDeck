@@ -367,5 +367,13 @@ final class SimDeckCoreLogicTests: XCTestCase {
         ])
         let decodedUCS2 = SMSPDU.decodeDeliver(tpdu: ucs2TPDU)
         XCTAssertEqual(decodedUCS2?.text, "Hi")
+
+        // Verify 3GPP TS 24.341 §5.3.1.2.3 RP-ACK target prefers P-Asserted-Identity SIP URI over From
+        let ackTarget = IMSClient.resolveRPAckTargetURI(
+            pAssertedIdentity: "<tel:+639910000000>, <sip:ipsmgw@ims.mnc066.mcc515.3gppnetwork.org>",
+            fromHeader: "<sip:Maya@ims.mnc066.mcc515.3gppnetwork.org>;tag=abc",
+            fallbackDomain: "ims.mnc066.mcc515.3gppnetwork.org"
+        )
+        XCTAssertEqual(ackTarget, "sip:ipsmgw@ims.mnc066.mcc515.3gppnetwork.org")
     }
 }
