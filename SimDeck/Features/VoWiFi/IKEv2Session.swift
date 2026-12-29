@@ -1107,8 +1107,9 @@ final class IKEv2Session {
         ni.append(nonceI)
 
         // RFC 7296 §2.23 NAT_DETECTION_SOURCE_IP (16388) & NAT_DETECTION_DESTINATION_IP (16389)
-        let natSrcHash = Data(Insecure.SHA1.hash(data: spiI + Data(repeating: 0, count: 8) + Data([10, 0, 0, 1, UInt8(port >> 8), UInt8(port & 0xFF)])))
-        let natDstHash = Data(Insecure.SHA1.hash(data: spiI + Data(repeating: 0, count: 8) + Data([1, 1, 1, 1, UInt8(port >> 8), UInt8(port & 0xFF)])))
+        let natPort = currentPort()
+        let natSrcHash = Data(Insecure.SHA1.hash(data: spiI + Data(repeating: 0, count: 8) + Data([10, 0, 0, 1, UInt8(natPort >> 8), UInt8(natPort & 0xFF)])))
+        let natDstHash = Data(Insecure.SHA1.hash(data: spiI + Data(repeating: 0, count: 8) + Data([1, 1, 1, 1, UInt8(natPort >> 8), UInt8(natPort & 0xFF)])))
         let natSrcLen = 8 + natSrcHash.count
         var natSrc = Data([41, 0x00, UInt8((natSrcLen >> 8) & 0xFF), UInt8(natSrcLen & 0xFF), 0x00, 0x00, 0x40, 0x04])
         natSrc.append(natSrcHash)

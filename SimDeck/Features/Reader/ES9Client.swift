@@ -280,7 +280,7 @@ final class ES9Client {
         let subject = sd?["subjectCode"] as? String ?? "?"
         let reason = sd?["reasonCode"] as? String ?? "?"
         let message = sd?["message"] as? String ?? "handleNotification 失败"
-        throw ES9Error.serverFailed(subject: subject, reason: reason, message: message)
+        throw ES9Error.serverStatusError("\(subject)/\(reason)", message)
     }
 
     static func cleanHost(_ raw: String) -> String {
