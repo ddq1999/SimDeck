@@ -102,7 +102,7 @@ final class VoWiFiManager: ObservableObject {
     private var lastIdentity: USIMIdentity?
     private var lastUSIMAuth: ((_ rand: Data, _ autn: Data) async throws -> USIMAuthResult)?
     private let maxLogEntries = 800
-    private var currentPLMN: String = ""
+    @Published private(set) var currentPLMN: String = ""
     private var currentIMSI: String = ""
     private var pendingCallNumber: String = ""
     private var pendingCallDirection: VoWiFiCallRecord.Direction = .outgoing

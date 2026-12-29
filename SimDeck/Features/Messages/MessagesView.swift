@@ -82,123 +82,7 @@ struct MessagesView: View {
                         .listRowBackground(Color.clear)
                     } else {
                         ForEach(filteredConversations) { conv in
-                            let lineBadge = metadataStore.lineBadge(
-                                forPhoneNumber: conv.recipient,
-                                plmn: conv.plmn,
-                                fallbackDisplay: conv.recipientDisplay
-                            )
-                            NavigationLink {
-                                SMSThreadView(
-                                    peer: conv.peer,
-                                    recipient: conv.recipient,
-                                    plmn: conv.plmn,
-                                    recipientDisplay: lineBadge.isEmpty ? conv.recipientDisplay : lineBadge,
-                                    voWiFiManager: voWiFiManager,
-                                    smsStore: smsStore
-                                )
-                            } label: {
-                                HStack(alignment: .top, spacing: 12) {
-                                    ZStack {
-                                        Circle()
-                                            .fill(Color.accentColor.opacity(0.12))
-                                            .frame(width: 42, height: 42)
-                                        Text(metadataStore.metadata(matchingPhoneNumber: conv.recipient)?.flag.isEmpty == false
-                                             ? metadataStore.metadata(matchingPhoneNumber: conv.recipient)!.flag
-                                             : SMSMessage.flagFor(plmn: conv.plmn, number: conv.recipient))
-                                            .font(.title3)
-                                    }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            let contactName = privacyManager.isPrivacyMaskEnabled ? nil : contacts.displayName(forPhoneNumber: conv.peer)
-                                            let displayPeer = privacyManager.isPrivacyMaskEnabled
-                                                ? privacyManager.maskIdentifier(conv.peer, keepPrefix: 2, keepSuffix: 2)
-                                                : (contactName.map { "\($0) (\(conv.peer))" } ?? conv.peer)
-                                            Text(displayPeer)
-                                                .font(.headline)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text(conv.latest.timestamp, style: .time)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        if !lineBadge.isEmpty {
-                                            Text(lineBadge)
-                                                .font(.caption2.weight(.medium))
-                                                .foregroundStyle(.blue)
-                                                .lineLimit(1)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
-                                                .background(Color.blue.opacity(0.10))
-                                                .clipShape(Capsule())
-                                        }
-                                        HStack(alignment: .bottom, spacing: 8) {
-                                            Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskSMSPreview(conv.latest.body) : conv.latest.body)
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
-                                            Spacer(minLength: 4)
-                                            Button {
-                                                quickReplyText = ""
-                                                quickReplyConv = conv
-                                            } label: {
-                                                Image(systemName: "arrowshape.turn.up.left.fill")
-                                                    .font(.caption)
-                                                    .foregroundStyle(isVoWiFiReady ? Color.accentColor : Color.secondary.opacity(0.5))
-                                                    .padding(7)
-                                                    .background(Color(.tertiarySystemFill))
-                                                    .clipShape(Circle())
-                                            }
-                                            .buttonStyle(.borderless)
-                                            .disabled(!isVoWiFiReady)
-                                            .accessibilityLabel("快捷回复")
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    smsStore.deleteConversation(id: conv.id)
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                            .swipeActions(edge: .leading) {
-                                Button {
-                                    quickReplyText = ""
-                                    quickReplyConv = conv
-                                } label: {
-                                    Label("回复", systemImage: "arrowshape.turn.up.left")
-                                }
-                                .tint(.blue)
-                                .disabled(!isVoWiFiReady)
-                            }
-                            .contextMenu {
-                                Button {
-                                    UIPasteboard.general.string = conv.peer
-                                } label: {
-                                    Label("复制号码", systemImage: "doc.on.doc")
-                                }
-                                Button {
-                                    container.openDialer(number: conv.peer)
-                                } label: {
-                                    Label("拨打电话", systemImage: "phone")
-                                }
-                                if isVoWiFiReady {
-                                    Button {
-                                        quickReplyText = ""
-                                        quickReplyConv = conv
-                                    } label: {
-                                        Label("快捷回复", systemImage: "arrowshape.turn.up.left")
-                                    }
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    smsStore.deleteConversation(id: conv.id)
-                                } label: {
-                                    Label("删除会话", systemImage: "trash")
-                                }
-                            }
+                            conversationRow(for: conv)
                         }
                     }
                 } header: {
@@ -280,77 +164,7 @@ struct MessagesView: View {
                 SMSTemplateManagerSheet()
             }
             .sheet(item: $quickReplyConv) { conv in
-                let activeLineBadge = metadataStore.lineBadge(
-                    forPhoneNumber: voWiFiManager.currentPhoneNumber,
-                    plmn: voWiFiManager.currentPLMN,
-                    fallbackDisplay: voWiFiManager.currentPhoneNumber
-                )
-                let origLineBadge = metadataStore.lineBadge(
-                    forPhoneNumber: conv.recipient,
-                    plmn: conv.plmn,
-                    fallbackDisplay: conv.recipientDisplay
-                )
-                let lineMismatched = Self.isLineMismatched(
-                    convRecipient: conv.recipient,
-                    convPLMN: conv.plmn,
-                    activePhone: voWiFiManager.currentPhoneNumber,
-                    activePLMN: voWiFiManager.currentPLMN
-                )
-                NavigationStack {
-                    Form {
-                        Section("快捷回复") {
-                            LabeledContent("收件人", value: conv.peer)
-                            if !activeLineBadge.isEmpty {
-                                LabeledContent("当前发信线路", value: activeLineBadge)
-                            } else if !origLineBadge.isEmpty {
-                                LabeledContent("会话原线路", value: origLineBadge)
-                            }
-                            if lineMismatched {
-                                Label("当前在线 VoWiFi 卡与该会话原卡不同，发送将使用当前在线卡。", systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                            TextEditor(text: $quickReplyText)
-                                .frame(minHeight: 110)
-                            if !templateStore.templates.isEmpty {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(templateStore.templates) { tpl in
-                                            Button(tpl.title) {
-                                                quickReplyText = tpl.body
-                                            }
-                                            .font(.caption.weight(.medium))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(Color.accentColor.opacity(0.10))
-                                            .clipShape(Capsule())
-                                        }
-                                    }
-                                    .padding(.vertical, 2)
-                                }
-                            }
-                        }
-                    }
-                    .navigationTitle("快捷回复")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { quickReplyConv = nil }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("发送") {
-                                let to = conv.peer
-                                let text = quickReplyText
-                                quickReplyConv = nil
-                                Task {
-                                    await voWiFiManager.sendSMS(to: to, text: text)
-                                }
-                            }
-                            .disabled(quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isVoWiFiReady)
-                        }
-                    }
-                }
-                .presentationDetents([.medium])
+                quickReplySheet(for: conv)
             }
             .sheet(isPresented: $showingCompose) {
                 NavigationStack {
@@ -421,6 +235,203 @@ struct MessagesView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func conversationRow(for conv: SMSConversation) -> some View {
+        let lineBadge = metadataStore.lineBadge(
+            forPhoneNumber: conv.recipient,
+            plmn: conv.plmn,
+            fallbackDisplay: conv.recipientDisplay
+        )
+        let savedFlag = metadataStore.metadata(matchingPhoneNumber: conv.recipient)?.flag ?? ""
+        let avatarFlag = savedFlag.isEmpty ? SMSMessage.flagFor(plmn: conv.plmn, number: conv.recipient) : savedFlag
+        let contactName = privacyManager.isPrivacyMaskEnabled ? nil : contacts.displayName(forPhoneNumber: conv.peer)
+        let displayPeer = privacyManager.isPrivacyMaskEnabled
+            ? privacyManager.maskIdentifier(conv.peer, keepPrefix: 2, keepSuffix: 2)
+            : (contactName.map { "\($0) (\(conv.peer))" } ?? conv.peer)
+
+        NavigationLink {
+            SMSThreadView(
+                peer: conv.peer,
+                recipient: conv.recipient,
+                plmn: conv.plmn,
+                recipientDisplay: lineBadge.isEmpty ? conv.recipientDisplay : lineBadge,
+                voWiFiManager: voWiFiManager,
+                smsStore: smsStore
+            )
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.12))
+                        .frame(width: 42, height: 42)
+                    Text(avatarFlag)
+                        .font(.title3)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(displayPeer)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(conv.latest.timestamp, style: .time)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !lineBadge.isEmpty {
+                        Text(lineBadge)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.10))
+                            .clipShape(Capsule())
+                    }
+                    HStack(alignment: .bottom, spacing: 8) {
+                        Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskSMSPreview(conv.latest.body) : conv.latest.body)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            quickReplyText = ""
+                            quickReplyConv = conv
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left.fill")
+                                .font(.caption)
+                                .foregroundStyle(isVoWiFiReady ? Color.accentColor : Color.secondary.opacity(0.5))
+                                .padding(7)
+                                .background(Color(.tertiarySystemFill))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!isVoWiFiReady)
+                        .accessibilityLabel("快捷回复")
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                smsStore.deleteConversation(id: conv.id)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                quickReplyText = ""
+                quickReplyConv = conv
+            } label: {
+                Label("回复", systemImage: "arrowshape.turn.up.left")
+            }
+            .tint(.blue)
+            .disabled(!isVoWiFiReady)
+        }
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = conv.peer
+            } label: {
+                Label("复制号码", systemImage: "doc.on.doc")
+            }
+            Button {
+                container.openDialer(number: conv.peer)
+            } label: {
+                Label("拨打电话", systemImage: "phone")
+            }
+            if isVoWiFiReady {
+                Button {
+                    quickReplyText = ""
+                    quickReplyConv = conv
+                } label: {
+                    Label("快捷回复", systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            Divider()
+            Button(role: .destructive) {
+                smsStore.deleteConversation(id: conv.id)
+            } label: {
+                Label("删除会话", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quickReplySheet(for conv: SMSConversation) -> some View {
+        let activeLineBadge = metadataStore.lineBadge(
+            forPhoneNumber: voWiFiManager.currentPhoneNumber,
+            plmn: voWiFiManager.currentPLMN,
+            fallbackDisplay: voWiFiManager.currentPhoneNumber
+        )
+        let origLineBadge = metadataStore.lineBadge(
+            forPhoneNumber: conv.recipient,
+            plmn: conv.plmn,
+            fallbackDisplay: conv.recipientDisplay
+        )
+        let lineMismatched = Self.isLineMismatched(
+            convRecipient: conv.recipient,
+            convPLMN: conv.plmn,
+            activePhone: voWiFiManager.currentPhoneNumber,
+            activePLMN: voWiFiManager.currentPLMN
+        )
+        NavigationStack {
+            Form {
+                Section("快捷回复") {
+                    LabeledContent("收件人", value: conv.peer)
+                    if !activeLineBadge.isEmpty {
+                        LabeledContent("当前发信线路", value: activeLineBadge)
+                    } else if !origLineBadge.isEmpty {
+                        LabeledContent("会话原线路", value: origLineBadge)
+                    }
+                    if lineMismatched {
+                        Label("当前在线 VoWiFi 卡与该会话原卡不同，发送将使用当前在线卡。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    TextEditor(text: $quickReplyText)
+                        .frame(minHeight: 110)
+                    if !templateStore.templates.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(templateStore.templates) { tpl in
+                                    Button(tpl.title) {
+                                        quickReplyText = tpl.body
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.accentColor.opacity(0.10))
+                                    .clipShape(Capsule())
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("快捷回复")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { quickReplyConv = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送") {
+                        let to = conv.peer
+                        let text = quickReplyText
+                        quickReplyConv = nil
+                        Task {
+                            await voWiFiManager.sendSMS(to: to, text: text)
+                        }
+                    }
+                    .disabled(quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isVoWiFiReady)
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private func consumePendingRecipient() {

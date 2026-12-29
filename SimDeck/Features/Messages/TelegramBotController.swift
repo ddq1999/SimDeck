@@ -1239,9 +1239,7 @@ final class TelegramBotController: ObservableObject {
         guard let reader = usbReader, let manager = voWiFiManager else { return }
         let activeICCID = reader.profiles.first(where: \.isEnabled)?.iccid ?? reader.fallbackICCID
         manager.loadPolicy(iccid: activeICCID, identity: reader.usimIdentity)
-        if let id = reader.usimIdentity {
-            manager.loadCachedRealEPDGIP(forPLMN: id.plmn)
-        }
+        manager.loadCachedRealEPDGIP(for: reader.usimIdentity)
     }
 
     private func runSwitchReaderSlot(index: Int, group: MergedBotPollingGroup, chatID: String) async {

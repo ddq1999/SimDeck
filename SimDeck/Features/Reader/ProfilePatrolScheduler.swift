@@ -308,7 +308,7 @@ final class ProfilePatrolScheduler: ObservableObject {
 
             // Load per-card policy & cached ePDG IP synchronously before handshaking
             manager.loadPolicy(iccid: profile.iccid, identity: identity)
-            manager.loadCachedRealEPDGIP(forPLMN: identity.plmn)
+            manager.loadCachedRealEPDGIP(for: identity)
 
             let existingSMSIDs = Set(manager.smsStore.messages.map(\.id))
             currentStepText = "[\(idx + 1)/\(targets.count)] 正在为 \(title) 拉起 VoWiFi…"
@@ -395,7 +395,7 @@ final class ProfilePatrolScheduler: ObservableObject {
                 if reader.profiles.first(where: \.isEnabled)?.iccid == primary.iccid,
                    let primaryID = reader.usimIdentity {
                     manager.loadPolicy(iccid: primary.iccid, identity: primaryID)
-                    manager.loadCachedRealEPDGIP(forPLMN: primaryID.plmn)
+                    manager.loadCachedRealEPDGIP(for: primaryID)
                     if wasVoWiFiOnline {
                         await manager.startHandshake(
                             identity: primaryID,
