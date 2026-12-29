@@ -50,6 +50,7 @@ final class AppContainer: ObservableObject {
         ProfilePatrolScheduler.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
         SMSRuleEngine.shared.attach(voWiFiManager: voWiFiManager)
         LocalGatewayServer.shared.attach(usbReader: usbReader, voWiFiManager: voWiFiManager)
+        CloudflareACMEClient.shared.startAutoRenewMonitorIfNeeded()
     }
 
     func retryPersistence() {

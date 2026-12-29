@@ -144,16 +144,19 @@ final class LocalGatewayServer: ObservableObject {
                         self.isStarting = false
                         self.isRunning = true
                         self.statusText = "运行中（\(protoTag) · \(self.allowWriteActions ? "读写模式" : "仅只读模式")）"
+                        BackgroundKeepAlive.shared.start()
                     case .failed(let err):
                         self.isStarting = false
                         self.isRunning = false
                         self.statusText = "监听失败：\(err.localizedDescription)"
                         self.listener?.cancel()
                         self.listener = nil
+                        self.stopKeepAliveIfIdle()
                     case .cancelled:
                         self.isStarting = false
                         self.isRunning = false
                         self.statusText = "已关闭（零开放端口）"
+                        self.stopKeepAliveIfIdle()
                     default:
                         break
                     }
@@ -200,6 +203,14 @@ final class LocalGatewayServer: ObservableObject {
         isStarting = false
         isRunning = false
         statusText = "已关闭（零开放端口）"
+        stopKeepAliveIfIdle()
+    }
+
+    private func stopKeepAliveIfIdle() {
+        let voActive = (voWiFiManager?.imsRegistration != nil) || (voWiFiManager?.isRunning == true) || (voWiFiManager?.isAutoReconnecting == true)
+        if !voActive && !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling {
+            BackgroundKeepAlive.shared.stop()
+        }
     }
 
     private func scheduleAutoStopIfNeeded() {
@@ -335,116 +346,32 @@ final class LocalGatewayServer: ObservableObject {
         requestCount += 1
 
         switch (method, path) {
-        case ("GET", "/api/status"):
-            UIDevice.current.isBatteryMonitoringEnabled = true
-            let battery = UIDevice.current.batteryLevel >= 0 ? Int(UIDevice.current.batteryLevel * 100) : -1
-            let activeProfile = usbReader?.profiles.first(where: \.isEnabled)
-            let slotName = usbReader?.connectedSlotName ?? ""
-            let slotDisplay = slotName.isEmpty ? "" : (usbReader?.displaySlotName(slotName) ?? slotName)
-            let tunnel = voWiFiManager?.espTunnel
-            let tunnelIP = tunnel.map { $0.innerIPv4.isEmpty ? $0.innerIPv6 : $0.innerIPv4 } ?? ""
-            let tunnelSuite = tunnel?.espSuiteSummary ?? ""
-            let patrol = ProfilePatrolScheduler.shared
-            let autoStopLeft = autoStopAt.map { max(0, Int($0.timeIntervalSinceNow)) } ?? 0
-            let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        case ("GET", "/api/snapshot"):
+            let prof = buildProfilesPayload()
             let payload: [String: Any] = [
-                "reader_connected": usbReader?.connectedSlotName != nil,
-                "slot_name": slotName,
-                "slot_display_name": slotDisplay,
-                "slots_count": usbReader?.slots.count ?? 0,
-                "plmn": usbReader?.usimIdentity?.plmn ?? "",
-                "active_profile": activeProfile.map { ProfileMetadataStore.shared.displayTitle(for: $0) } ?? "",
-                "active_iccid": activeProfile?.iccid ?? "",
-                "vowifi_online": voWiFiManager?.imsRegistration != nil,
-                "vowifi_running": voWiFiManager?.isRunning ?? false,
-                "vowifi_reconnecting": voWiFiManager?.isAutoReconnecting ?? false,
-                "vowifi_status": voWiFiManager?.statusSummary ?? "未启动",
-                "tunnel_ip": tunnelIP,
-                "tunnel_suite": tunnelSuite,
-                "phone_number": voWiFiManager?.currentPhoneNumber ?? "",
-                "allow_write": allowWriteActions,
-                "patrolling": patrol.isPatrolling,
-                "patrol_progress": patrol.isPatrolling ? "\(patrol.currentIndex)/\(patrol.totalCount)" : "",
-                "battery_percent": battery,
-                "unread_sms": voWiFiManager?.smsStore.unreadCount ?? 0,
-                "total_sms": voWiFiManager?.smsStore.messages.count ?? 0,
-                "total_calls": voWiFiManager?.callHistory.count ?? 0,
-                "auto_stop_in_seconds": autoStopLeft,
-                "app_version": appVer,
-                "tls_mode": LocalTLSManager.shared.mode.shortBadge
+                "status": buildStatusPayload(),
+                "profiles": prof["profiles"] ?? [],
+                "slots": prof["slots"] ?? [],
+                "messages": buildSMSPayload()["messages"] ?? [],
+                "calls": buildCallsPayload()["calls"] ?? [],
+                "logs": buildLogsPayload()
             ]
             sendJSON(on: connection, status: "200 OK", object: payload)
 
+        case ("GET", "/api/status"):
+            sendJSON(on: connection, status: "200 OK", object: buildStatusPayload())
+
         case ("GET", "/api/profiles"):
-            let metaStore = ProfileMetadataStore.shared
-            let list: [[String: Any]] = (usbReader?.profiles ?? []).enumerated().map { idx, p in
-                let meta = metaStore.metadata(for: p.iccid)
-                return [
-                    "index": idx + 1,
-                    "iccid": p.iccid,
-                    "title": metaStore.displayTitle(for: p),
-                    "provider": p.serviceProviderName,
-                    "flag": metaStore.displayFlag(for: p),
-                    "phone": meta?.phoneNumber ?? "",
-                    "note": meta?.planNote ?? "",
-                    "country": CountryLookup.countryName(forICCID: p.iccid),
-                    "enabled": p.isEnabled
-                ]
-            }
-            let slotItems: [[String: Any]] = (usbReader?.slots ?? []).map { sl in
-                let sum = usbReader?.slotSummaries[sl.name]
-                return [
-                    "name": sl.name,
-                    "display_name": usbReader?.displaySlotName(sl.name) ?? sl.name,
-                    "connected": usbReader?.connectedSlotName == sl.name,
-                    "active_title": sum?.activeProfileTitle ?? ""
-                ]
-            }
-            sendJSON(on: connection, status: "200 OK", object: ["profiles": list, "slots": slotItems])
+            sendJSON(on: connection, status: "200 OK", object: buildProfilesPayload())
 
         case ("GET", "/api/sms"):
-            let fmt = ISO8601DateFormatter()
-            let unreadSet = voWiFiManager?.smsStore.unreadIDs ?? []
-            let contacts = ContactLookupStore.shared
-            let recentSMS = Array((voWiFiManager?.smsStore.messages ?? []).suffix(100).reversed())
-            let items: [[String: Any]] = recentSMS.map { m in
-                [
-                    "id": m.id.uuidString,
-                    "peer": m.peer,
-                    "contact_name": contacts.displayName(forPhoneNumber: m.peer) ?? "",
-                    "body": m.body,
-                    "direction": m.direction.rawValue,
-                    "status": m.status,
-                    "plmn": m.plmn,
-                    "recipient": m.recipient,
-                    "recipient_display": m.recipientDisplay,
-                    "unread": unreadSet.contains(m.id),
-                    "timestamp": fmt.string(from: m.timestamp)
-                ]
-            }
-            sendJSON(on: connection, status: "200 OK", object: ["messages": items])
+            sendJSON(on: connection, status: "200 OK", object: buildSMSPayload())
 
         case ("GET", "/api/calls"):
-            let fmt = ISO8601DateFormatter()
-            let contacts = ContactLookupStore.shared
-            let recentCalls = Array((voWiFiManager?.callHistory ?? []).prefix(50))
-            let items: [[String: Any]] = recentCalls.map { c in
-                [
-                    "id": c.id.uuidString,
-                    "number": c.number,
-                    "contact_name": contacts.displayName(forPhoneNumber: c.number) ?? "",
-                    "direction": c.direction.rawValue,
-                    "duration_seconds": c.durationSeconds,
-                    "local_line": c.localLine,
-                    "timestamp": fmt.string(from: c.timestamp)
-                ]
-            }
-            sendJSON(on: connection, status: "200 OK", object: ["calls": items])
+            sendJSON(on: connection, status: "200 OK", object: buildCallsPayload())
 
         case ("GET", "/api/logs"):
-            let voLogs = Array((voWiFiManager?.logs ?? []).suffix(120))
-            let readerLogs = Array((usbReader?.debugLogs ?? []).suffix(80))
-            sendJSON(on: connection, status: "200 OK", object: ["vowifi": voLogs, "reader": readerLogs])
+            sendJSON(on: connection, status: "200 OK", object: buildLogsPayload())
 
         case ("POST", "/api/sms/mark-read"):
             guard allowWriteActions else {
@@ -562,6 +489,121 @@ final class LocalGatewayServer: ObservableObject {
         }
     }
 
+    private func buildStatusPayload() -> [String: Any] {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let battery = UIDevice.current.batteryLevel >= 0 ? Int(UIDevice.current.batteryLevel * 100) : -1
+        let activeProfile = usbReader?.profiles.first(where: \.isEnabled)
+        let slotName = usbReader?.connectedSlotName ?? ""
+        let slotDisplay = slotName.isEmpty ? "" : (usbReader?.displaySlotName(slotName) ?? slotName)
+        let tunnel = voWiFiManager?.espTunnel
+        let tunnelIP = tunnel.map { $0.innerIPv4.isEmpty ? $0.innerIPv6 : $0.innerIPv4 } ?? ""
+        let tunnelSuite = tunnel?.espSuiteSummary ?? ""
+        let patrol = ProfilePatrolScheduler.shared
+        let autoStopLeft = autoStopAt.map { max(0, Int($0.timeIntervalSinceNow)) } ?? 0
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        return [
+            "reader_connected": usbReader?.connectedSlotName != nil,
+            "slot_name": slotName,
+            "slot_display_name": slotDisplay,
+            "slots_count": usbReader?.slots.count ?? 0,
+            "plmn": usbReader?.usimIdentity?.plmn ?? "",
+            "active_profile": activeProfile.map { ProfileMetadataStore.shared.displayTitle(for: $0) } ?? "",
+            "active_iccid": activeProfile?.iccid ?? "",
+            "vowifi_online": voWiFiManager?.imsRegistration != nil,
+            "vowifi_running": voWiFiManager?.isRunning ?? false,
+            "vowifi_reconnecting": voWiFiManager?.isAutoReconnecting ?? false,
+            "vowifi_status": voWiFiManager?.statusSummary ?? "未启动",
+            "tunnel_ip": tunnelIP,
+            "tunnel_suite": tunnelSuite,
+            "phone_number": voWiFiManager?.currentPhoneNumber ?? "",
+            "allow_write": allowWriteActions,
+            "patrolling": patrol.isPatrolling,
+            "patrol_progress": patrol.isPatrolling ? "\(patrol.currentIndex)/\(patrol.totalCount)" : "",
+            "battery_percent": battery,
+            "unread_sms": voWiFiManager?.smsStore.unreadCount ?? 0,
+            "total_sms": voWiFiManager?.smsStore.messages.count ?? 0,
+            "total_calls": voWiFiManager?.callHistory.count ?? 0,
+            "auto_stop_in_seconds": autoStopLeft,
+            "app_version": appVer,
+            "tls_mode": LocalTLSManager.shared.mode.shortBadge
+        ]
+    }
+
+    private func buildProfilesPayload() -> [String: Any] {
+        let metaStore = ProfileMetadataStore.shared
+        let list: [[String: Any]] = (usbReader?.profiles ?? []).enumerated().map { idx, p in
+            let meta = metaStore.metadata(for: p.iccid)
+            return [
+                "index": idx + 1,
+                "iccid": p.iccid,
+                "title": metaStore.displayTitle(for: p),
+                "provider": p.serviceProviderName,
+                "flag": metaStore.displayFlag(for: p),
+                "phone": meta?.phoneNumber ?? "",
+                "note": meta?.planNote ?? "",
+                "country": CountryLookup.countryName(forICCID: p.iccid),
+                "enabled": p.isEnabled
+            ]
+        }
+        let slotItems: [[String: Any]] = (usbReader?.slots ?? []).map { sl in
+            let sum = usbReader?.slotSummaries[sl.name]
+            return [
+                "name": sl.name,
+                "display_name": usbReader?.displaySlotName(sl.name) ?? sl.name,
+                "connected": usbReader?.connectedSlotName == sl.name,
+                "active_title": sum?.activeProfileTitle ?? ""
+            ]
+        }
+        return ["profiles": list, "slots": slotItems]
+    }
+
+    private func buildSMSPayload() -> [String: Any] {
+        let fmt = ISO8601DateFormatter()
+        let unreadSet = voWiFiManager?.smsStore.unreadIDs ?? []
+        let contacts = ContactLookupStore.shared
+        let recentSMS = Array((voWiFiManager?.smsStore.messages ?? []).suffix(100).reversed())
+        let items: [[String: Any]] = recentSMS.map { m in
+            [
+                "id": m.id.uuidString,
+                "peer": m.peer,
+                "contact_name": contacts.displayName(forPhoneNumber: m.peer) ?? "",
+                "body": m.body,
+                "direction": m.direction.rawValue,
+                "status": m.status,
+                "plmn": m.plmn,
+                "recipient": m.recipient,
+                "recipient_display": m.recipientDisplay,
+                "unread": unreadSet.contains(m.id),
+                "timestamp": fmt.string(from: m.timestamp)
+            ]
+        }
+        return ["messages": items]
+    }
+
+    private func buildCallsPayload() -> [String: Any] {
+        let fmt = ISO8601DateFormatter()
+        let contacts = ContactLookupStore.shared
+        let recentCalls = Array((voWiFiManager?.callHistory ?? []).prefix(50))
+        let items: [[String: Any]] = recentCalls.map { c in
+            [
+                "id": c.id.uuidString,
+                "number": c.number,
+                "contact_name": contacts.displayName(forPhoneNumber: c.number) ?? "",
+                "direction": c.direction.rawValue,
+                "duration_seconds": c.durationSeconds,
+                "local_line": c.localLine,
+                "timestamp": fmt.string(from: c.timestamp)
+            ]
+        }
+        return ["calls": items]
+    }
+
+    private func buildLogsPayload() -> [String: Any] {
+        let voLogs = Array((voWiFiManager?.logs ?? []).suffix(120))
+        let readerLogs = Array((usbReader?.debugLogs ?? []).suffix(80))
+        return ["vowifi": voLogs, "reader": readerLogs]
+    }
+
     private func sendJSON(on conn: NWConnection, status: String, object: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         sendResponse(on: conn, status: status, contentType: "application/json; charset=utf-8", body: data)
@@ -588,8 +630,13 @@ final class LocalGatewayServer: ObservableObject {
         headers.append("")
         var resp = Data(headers.joined(separator: "\r\n").utf8)
         resp.append(body)
-        conn.send(content: resp, completion: .contentProcessed { _ in
-            conn.cancel()
+        // Send graceful TLS close_notify + TCP FIN instead of abrupt conn.cancel() TCP RST
+        // (critical for high-latency 5G / Tailscale / DERP connections).
+        let q = netQueue
+        conn.send(content: resp, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            q.asyncAfter(deadline: .now() + 0.35) {
+                conn.cancel()
+            }
         })
     }
 

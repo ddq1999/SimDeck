@@ -575,23 +575,43 @@ enum LocalGatewayWebConsole {
     return `${n} 字 · ${isAscii ? 'GSM-7' : 'UCS-2'} · ${segs} 段`;
   }
 
-  async function api(path, opt = {}) {
-    const r = await fetch(path, {
-      ...opt,
-      headers: {
-        'Authorization': 'Bearer ' + state.token,
-        'Content-Type': 'application/json',
-        ...(opt.headers || {})
+  async function api(path, opt = {}, retries = 1) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const r = await fetch(path, {
+          ...opt,
+          cache: 'no-store',
+          headers: {
+            'Authorization': 'Bearer ' + state.token,
+            'Content-Type': 'application/json',
+            ...(opt.headers || {})
+          }
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const err = new Error(
+            r.status === 401 ? 'Token 无效或已重置，请重新粘贴'
+              : r.status === 429 ? `认证失败次数过多，请 ${j.retry_after_seconds || 600}s 后重试`
+              : r.status === 403 ? '当前为只读模式，请在 iPad「网关」开启允许写操作'
+              : (j.error || ('HTTP ' + r.status))
+          );
+          err.status = r.status;
+          throw err;
+        }
+        return j;
+      } catch (e) {
+        lastErr = e;
+        // Only retry transient network/TLS hiccups on idempotent GET calls
+        const isGet = !opt.method || opt.method.toUpperCase() === 'GET';
+        if (isGet && !e.status && attempt < retries) {
+          await new Promise(res => setTimeout(res, 600));
+          continue;
+        }
+        throw e;
       }
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      if (r.status === 401) throw new Error('Token 无效或已重置，请重新粘贴');
-      if (r.status === 429) throw new Error(`认证失败次数过多，请 ${j.retry_after_seconds || 600}s 后重试`);
-      if (r.status === 403) throw new Error('当前为只读模式，请在 iPad「网关」开启允许写操作');
-      throw new Error(j.error || ('HTTP ' + r.status));
     }
-    return j;
+    throw lastErr;
   }
 
   function showApp(loggedIn) {
@@ -619,29 +639,28 @@ enum LocalGatewayWebConsole {
   async function refreshAll(silent = false) {
     if (!state.token) return;
     try {
-      const [st, pr, sm, ca, lg] = await Promise.all([
-        api('/api/status'),
-        api('/api/profiles'),
-        api('/api/sms'),
-        api('/api/calls'),
-        api('/api/logs')
-      ]);
-      state.status = st;
-      state.profiles = pr.profiles || [];
-      state.slots = pr.slots || [];
-      state.messages = sm.messages || [];
-      state.calls = ca.calls || [];
-      state.logs = { vowifi: lg.vowifi || [], reader: lg.reader || [] };
+      const snap = await api('/api/snapshot', {}, 1);
+      state.status = snap.status || null;
+      state.profiles = snap.profiles || [];
+      state.slots = snap.slots || [];
+      state.messages = snap.messages || [];
+      state.calls = snap.calls || [];
+      state.logs = {
+        vowifi: (snap.logs && snap.logs.vowifi) || [],
+        reader: (snap.logs && snap.logs.reader) || []
+      };
       renderAll();
       if (!silent) showToast('状态已刷新');
     } catch (e) {
-      if (!silent) showToast('❌ ' + e.message);
-      if (e.message.includes('Token')) {
+      if (e.status === 401) {
         sessionStorage.removeItem('sd_tok');
         state.token = '';
         showApp(false);
         $('authErr').textContent = e.message;
+        return;
       }
+      if (!silent) showToast('⚠️ 网络波动：' + e.message);
+      else $('topSub').textContent = `${location.host} · 连接波动，稍后自动重试…`;
     }
   }
 
@@ -928,10 +947,19 @@ enum LocalGatewayWebConsole {
     $('btnConnect').textContent = '连接中…';
     state.token = t;
     try {
-      await api('/api/status');
+      const snap = await api('/api/snapshot', {}, 1);
       sessionStorage.setItem('sd_tok', t);
+      state.status = snap.status || null;
+      state.profiles = snap.profiles || [];
+      state.slots = snap.slots || [];
+      state.messages = snap.messages || [];
+      state.calls = snap.calls || [];
+      state.logs = {
+        vowifi: (snap.logs && snap.logs.vowifi) || [],
+        reader: (snap.logs && snap.logs.reader) || []
+      };
       showApp(true);
-      await refreshAll(true);
+      renderAll();
       resetAutoRefresh();
       showToast('✅ 已连接到 SimDeck');
     } catch (e) {

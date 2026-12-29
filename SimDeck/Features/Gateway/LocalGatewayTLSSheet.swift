@@ -136,6 +136,15 @@ struct LocalGatewayTLSSheet: View {
                     Toggle("使用 Let's Encrypt 测试环境 (Staging)", isOn: $acmeClient.useStaging)
                         .font(.caption)
 
+                    Toggle("到期前 25 天自动续签证书", isOn: $acmeClient.autoRenewEnabled)
+                        .font(.caption)
+
+                    if !acmeClient.lastAutoRenewSummary.isEmpty {
+                        Text(acmeClient.lastAutoRenewSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
                     if let ip = server.localAddresses.first {
                         Button {
                             Task {

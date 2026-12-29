@@ -178,7 +178,7 @@ final class TelegramBotController: ObservableObject {
             statusText = "正在监听 \(pollTasks.count) 个 Bot"
         } else {
             statusText = "未启用"
-            if voWiFiManager?.imsRegistration == nil && voWiFiManager?.isRunning != true {
+            if voWiFiManager?.imsRegistration == nil && voWiFiManager?.isRunning != true && !LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.stop()
             }
         }

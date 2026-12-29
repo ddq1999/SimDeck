@@ -247,7 +247,7 @@ final class ProfilePatrolScheduler: ObservableObject {
             isPatrolling = false
             currentStepText = ""
             patrolTask = nil
-            if manager.imsRegistration == nil && !manager.isRunning && !TelegramBotController.shared.isRemoteControlEnabled {
+            if manager.imsRegistration == nil && !manager.isRunning && !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.stop()
             }
         }

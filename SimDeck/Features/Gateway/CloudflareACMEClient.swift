@@ -32,15 +32,33 @@ final class CloudflareACMEClient: ObservableObject {
     @Published var useStaging: Bool {
         didSet { UserDefaults.standard.set(useStaging, forKey: Keys.staging) }
     }
+    @Published var autoRenewEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoRenewEnabled, forKey: Keys.autoRenew)
+            if autoRenewEnabled {
+                startAutoRenewMonitorIfNeeded()
+            } else {
+                autoRenewTask?.cancel()
+                autoRenewTask = nil
+                autoRenewTaskID = nil
+            }
+        }
+    }
     @Published private(set) var isWorking = false
     @Published private(set) var logs: [String] = []
     @Published private(set) var lastStatus: String = ""
+    @Published private(set) var lastAutoRenewSummary: String = ""
 
     private let keychain = KeychainStore(service: "com.example.simdeck.cfacme")
+    private var autoRenewTask: Task<Void, Never>?
+    private var autoRenewTaskID: UUID?
 
     private enum Keys {
         static let domain = "simdeck.cfacme.domain.v1"
         static let staging = "simdeck.cfacme.staging.v1"
+        static let autoRenew = "simdeck.cfacme.auto_renew.v1"
+        static let lastAutoRenewAttempt = "simdeck.cfacme.last_auto_attempt.v1"
+        static let lastAutoRenewSummary = "simdeck.cfacme.last_auto_summary.v1"
         static let cfToken = "cloudflare.api.token.v1"
         static let acctKeyProd = "acme.account.key.prod.v1"
         static let acctKeyStaging = "acme.account.key.staging.v1"
@@ -49,7 +67,56 @@ final class CloudflareACMEClient: ObservableObject {
     private init() {
         domain = UserDefaults.standard.string(forKey: Keys.domain) ?? ""
         useStaging = UserDefaults.standard.bool(forKey: Keys.staging)
+        autoRenewEnabled = UserDefaults.standard.bool(forKey: Keys.autoRenew)
+        lastAutoRenewSummary = UserDefaults.standard.string(forKey: Keys.lastAutoRenewSummary) ?? ""
         apiToken = keychain.get(for: Keys.cfToken) ?? ""
+    }
+
+    /// Starts a lightweight 6-hour background check when `autoRenewEnabled` is turned on.
+    func startAutoRenewMonitorIfNeeded() {
+        guard autoRenewEnabled, autoRenewTask == nil else { return }
+        let taskID = UUID()
+        autoRenewTaskID = taskID
+        autoRenewTask = Task { [weak self] in
+            defer {
+                if let self, self.autoRenewTaskID == taskID {
+                    self.autoRenewTask = nil
+                    self.autoRenewTaskID = nil
+                }
+            }
+            // Short boot delay so network & Keychain settle
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            while !Task.isCancelled {
+                guard let self, self.autoRenewEnabled, self.autoRenewTaskID == taskID else { break }
+                await self.checkAndAutoRenewIfNeeded()
+                try? await Task.sleep(nanoseconds: 6 * 3600 * 1_000_000_000)
+            }
+        }
+    }
+
+    /// Automatically renews the Let's Encrypt certificate when within 25 days of expiry (12h retry cooldown).
+    func checkAndAutoRenewIfNeeded() async {
+        guard autoRenewEnabled, !isWorking else { return }
+        let tls = LocalTLSManager.shared
+        guard tls.mode == .cloudflareACME, tls.hasACMECert, tls.acmeNeedsRenewalSoon else { return }
+        let cleanDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDomain.isEmpty, !cleanToken.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970
+        let lastAttempt = UserDefaults.standard.double(forKey: Keys.lastAutoRenewAttempt)
+        guard now - lastAttempt >= 12 * 3600 else { return }
+        UserDefaults.standard.set(now, forKey: Keys.lastAutoRenewAttempt)
+
+        let ok = await issueCertificate()
+        let stamp = Date().formatted(date: .abbreviated, time: .shortened)
+        if ok {
+            LocalGatewayServer.shared.restartIfRunning()
+            lastAutoRenewSummary = "✅ 自动续签成功（\(stamp)）"
+        } else {
+            lastAutoRenewSummary = "⚠️ 自动续签失败（\(stamp)），12 小时后重试"
+        }
+        UserDefaults.standard.set(lastAutoRenewSummary, forKey: Keys.lastAutoRenewSummary)
     }
 
     private func saveToken(_ val: String) {

@@ -741,7 +741,7 @@ final class VoWiFiManager: ObservableObject {
             pendingCallStartDate = nil
             isCallMuted = false
             isCallSpeaker = false
-            if (isEnabled && enableBackgroundKeepAlive) || TelegramBotController.shared.isRemoteControlEnabled {
+            if (isEnabled && enableBackgroundKeepAlive) || TelegramBotController.shared.isRemoteControlEnabled || LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.start()
             }
             scheduleCallIdleReset()
@@ -887,7 +887,7 @@ final class VoWiFiManager: ObservableObject {
         activeStage = nil
         failedStage = .tunnel
         let willAutoReconnect = wasActive && autoReconnectEnabled && lastIdentity != nil && lastUSIMAuth != nil
-        if !willAutoReconnect && !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling {
+        if !willAutoReconnect && !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling && !LocalGatewayServer.shared.isToggleOn {
             BackgroundKeepAlive.shared.stop()
         }
         statusSummary = "连接已断开：\(reason)"
@@ -947,7 +947,7 @@ final class VoWiFiManager: ObservableObject {
                 }
             }
             guard !Task.isCancelled, let self else { return }
-            if !TelegramBotController.shared.isRemoteControlEnabled {
+            if !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.stop()
             }
             self.statusSummary = "连接已断开（已自动重连 \(maxAttempts) 次失败）"
@@ -992,7 +992,7 @@ final class VoWiFiManager: ObservableObject {
         keepaliveTask = nil
         reRegisterTask?.cancel()
         reRegisterTask = nil
-        if !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling {
+        if !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling && !LocalGatewayServer.shared.isToggleOn {
             BackgroundKeepAlive.shared.stop()
         }
         activeIMSClient?.stopIncomingListener()
