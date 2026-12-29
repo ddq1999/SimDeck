@@ -1,4 +1,17 @@
 import SwiftUI
+import UIKit
+
+/// Unified Bézier & spring motion tokens shared across SimDeck iOS/iPadOS (aligned with Web Console).
+enum SimDeckMotion {
+    /// Fast launch, long smooth deceleration (NumberFlow, progress fills, panel reveals).
+    static let outExpo = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.38)
+    /// Crisp overshoot spring (switches, copy-to-checkmark morph, badge pops).
+    static let spring = Animation.spring(response: 0.32, dampingFraction: 0.68)
+    /// Restrained spring (sliding tab capsules, grid reflow, expanding cards).
+    static let springSoft = Animation.spring(response: 0.36, dampingFraction: 0.80)
+    /// Immediate tactile feedback (button press / release).
+    static let press = Animation.timingCurve(0.2, 0.0, 0.0, 1.0, duration: 0.14)
+}
 
 struct SimDeckCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
@@ -22,6 +35,102 @@ struct SimDeckCardModifier: ViewModifier {
     }
 }
 
+/// Liquid Glass inspired floating surface: ultra-thin translucent material + specular rim gradient.
+struct SimDeckGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var cornerRadius: CGFloat = 20
+
+    func body(content: Content) -> some View {
+        let rimGradient = LinearGradient(
+            colors: colorScheme == .dark
+                ? [Color.white.opacity(0.24), Color.white.opacity(0.05), Color.white.opacity(0.12)]
+                : [Color.white.opacity(0.92), Color.white.opacity(0.32), Color.black.opacity(0.07)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        content
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(rimGradient, lineWidth: 1)
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.12),
+                radius: 14,
+                x: 0,
+                y: 6
+            )
+    }
+}
+
+/// Subtle Magic UI shimmer sweep for progress bars and active indicators.
+struct SimDeckShimmerModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var active: Bool = true
+    @State private var phase: CGFloat = -1.2
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if active && !reduceMotion {
+                    GeometryReader { geo in
+                        let w = max(geo.size.width, 40)
+                        LinearGradient(
+                            colors: [.clear, Color.white.opacity(0.38), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: w * 0.55)
+                        .offset(x: phase * w)
+                        .onAppear {
+                            phase = -0.8
+                            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: false)) {
+                                phase = 1.4
+                            }
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .clipped()
+                }
+            }
+    }
+}
+
+/// Native iOS 17 NumberFlow rolling numeric transition respecting Reduce Motion.
+struct SimDeckNumericFlowModifier<V: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let value: V
+
+    func body(content: Content) -> some View {
+        content
+            .monospacedDigit()
+            .contentTransition(.numericText())
+            .animation(reduceMotion ? nil : SimDeckMotion.outExpo, value: value)
+    }
+}
+
+/// Expanding sonar pulse ring for active handshake steps and live status indicators.
+struct SimDeckSonarRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let color: Color
+    var size: CGFloat = 18
+    @State private var pulsing = false
+
+    var body: some View {
+        Circle()
+            .stroke(color.opacity(pulsing ? 0.0 : 0.55), lineWidth: 2)
+            .frame(width: size, height: size)
+            .scaleEffect(pulsing ? 1.65 : 0.92)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 1.5).repeatForever(autoreverses: false)) {
+                    pulsing = true
+                }
+            }
+            .allowsHitTesting(false)
+    }
+}
+
 extension View {
     func simDeckCard(
         cornerRadius: CGFloat = 18,
@@ -29,6 +138,18 @@ extension View {
         borderWidth: CGFloat = 0.75
     ) -> some View {
         modifier(SimDeckCardModifier(cornerRadius: cornerRadius, borderColor: borderColor, borderWidth: borderWidth))
+    }
+
+    func simDeckGlass(cornerRadius: CGFloat = 20) -> some View {
+        modifier(SimDeckGlassModifier(cornerRadius: cornerRadius))
+    }
+
+    func simDeckShimmer(active: Bool = true) -> some View {
+        modifier(SimDeckShimmerModifier(active: active))
+    }
+
+    func simDeckNumericFlow<V: Equatable>(value: V) -> some View {
+        modifier(SimDeckNumericFlowModifier(value: value))
     }
 }
 
@@ -38,8 +159,58 @@ struct SimDeckPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? scale : 1.0)
-            .opacity(configuration.isPressed ? 0.85 : 1.0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.86 : 1.0)
+            .animation(SimDeckMotion.spring, value: configuration.isPressed)
+    }
+}
+
+/// Magic UI / Animate UI inspired copy button that morphs from copy icon to green checkmark in-place.
+struct SimDeckCopyButton: View {
+    let textToCopy: String
+    var label: String? = nil
+    var copiedLabel: String = "已复制"
+    var onCopied: (() -> Void)? = nil
+
+    @State private var isCopied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = textToCopy
+            let haptic = UIImpactFeedbackGenerator(style: .light)
+            haptic.impactOccurred()
+            withAnimation(SimDeckMotion.spring) {
+                isCopied = true
+            }
+            onCopied?()
+            resetTask?.cancel()
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(SimDeckMotion.springSoft) {
+                    isCopied = false
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+                    .contentTransition(.symbolEffect(.replace))
+                if let label {
+                    Text(isCopied ? copiedLabel : label)
+                        .font(.caption.weight(.medium))
+                }
+            }
+            .foregroundStyle(isCopied ? Color.green : Color.accentColor)
+            .padding(.horizontal, label != nil ? 9 : 6)
+            .padding(.vertical, 4)
+            .background(
+                (isCopied ? Color.green.opacity(0.14) : Color(.tertiarySystemFill)),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(SimDeckPressButtonStyle(scale: 0.93))
+        .onDisappear { resetTask?.cancel() }
     }
 }
 
@@ -71,13 +242,20 @@ struct SimDeckStatusPill: View {
     let title: String
     let color: Color
     var showDot: Bool = true
+    var isPulsing: Bool = false
 
     var body: some View {
         HStack(spacing: 5) {
             if showDot {
-                Circle()
-                    .fill(color)
-                    .frame(width: 6, height: 6)
+                ZStack {
+                    if isPulsing {
+                        SimDeckSonarRing(color: color, size: 7)
+                    }
+                    Circle()
+                        .fill(color)
+                        .frame(width: 6, height: 6)
+                }
+                .frame(width: 8, height: 8)
             }
             Text(title)
                 .font(.caption2.weight(.semibold))
@@ -87,6 +265,7 @@ struct SimDeckStatusPill: View {
         .padding(.vertical, 4)
         .background(color.opacity(0.12))
         .clipShape(Capsule())
+        .animation(SimDeckMotion.outExpo, value: title)
     }
 }
 

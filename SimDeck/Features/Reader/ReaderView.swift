@@ -96,18 +96,24 @@ struct ReaderView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("读卡器")
         .overlay(alignment: .top) {
-            if let toast = cardSyncToast {
-                Text(toast)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
+            ZStack {
+                if let toast = cardSyncToast {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                        Text(toast)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.82))
-                    .clipShape(Capsule())
+                    .simDeckGlass(cornerRadius: 999)
                     .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .animation(.spring(response: 0.25, dampingFraction: 0.8), value: cardSyncToast)
+                    .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
+                }
             }
+            .animation(SimDeckMotion.springSoft, value: cardSyncToast)
         }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -322,19 +328,24 @@ struct ReaderView: View {
                     }
 
                     if !usbReader.euiccInfo.eid.isEmpty {
-                        Button {
-                            showFullEID.toggle()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("EID \(showFullEID ? usbReader.euiccInfo.eid : usbReader.euiccInfo.maskedEID)")
-                                    .font(.caption.monospaced())
-                                    .lineLimit(showFullEID ? 2 : 1)
-                                Image(systemName: showFullEID ? "eye.slash" : "eye")
-                                    .font(.caption2)
+                        HStack(spacing: 6) {
+                            Button {
+                                withAnimation(SimDeckMotion.springSoft) {
+                                    showFullEID.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("EID \(showFullEID ? usbReader.euiccInfo.eid : usbReader.euiccInfo.maskedEID)")
+                                        .font(.caption.monospaced())
+                                        .lineLimit(showFullEID ? 2 : 1)
+                                    Image(systemName: showFullEID ? "eye.slash" : "eye")
+                                        .font(.caption2)
+                                }
+                                .foregroundStyle(.secondary)
                             }
-                            .foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                            SimDeckCopyButton(textToCopy: usbReader.euiccInfo.eid)
                         }
-                        .buttonStyle(.plain)
                     } else if let fallback = usbReader.fallbackICCID, !fallback.isEmpty {
                         Text("ICCID \(fallback)")
                             .font(.caption.monospaced())
@@ -381,7 +392,8 @@ struct ReaderView: View {
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 4)
                         Text(usbReader.euiccInfo.formattedFreeSpace)
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .font(.subheadline.weight(.semibold))
+                            .simDeckNumericFlow(value: usbReader.euiccInfo.formattedFreeSpace)
                     }
                     .frame(maxWidth: .infinity)
 
@@ -398,7 +410,8 @@ struct ReaderView: View {
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 4)
                         Text(usbReader.euiccInfo.formattedRAM)
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .font(.subheadline.weight(.semibold))
+                            .simDeckNumericFlow(value: usbReader.euiccInfo.formattedRAM)
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -426,6 +439,9 @@ struct ReaderView: View {
                                 Capsule()
                                     .fill(barColor.gradient)
                                     .frame(width: geo.size.width * freeRatio)
+                                    .simDeckShimmer(active: true)
+                                    .clipShape(Capsule())
+                                    .animation(SimDeckMotion.outExpo, value: freeRatio)
                             }
                         }
                         .frame(height: 6)
@@ -525,7 +541,11 @@ struct ReaderView: View {
                     HStack(spacing: 6) {
                         Text("Wi-Fi 通话")
                             .font(.subheadline.weight(.semibold))
-                        SimDeckStatusPill(title: pillTitle, color: pillColor)
+                        SimDeckStatusPill(
+                            title: pillTitle,
+                            color: pillColor,
+                            isPulsing: isRunning || isAutoReconnecting
+                        )
                     }
                     if let identity = usbReader.usimIdentity {
                         Text("PLMN \(identity.plmn) · \(voWiFiManager.effectiveEPDGHost(for: identity))")
@@ -645,6 +665,7 @@ struct ReaderView: View {
                                         .font(.system(size: 9, weight: .bold))
                                         .foregroundStyle(.white)
                                 } else if isStageActive {
+                                    SimDeckSonarRing(color: Color.accentColor, size: 18)
                                     Circle()
                                         .fill(Color.accentColor.opacity(0.16))
                                         .frame(width: 20, height: 20)
@@ -673,17 +694,24 @@ struct ReaderView: View {
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.completedStageIndex)
-            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.activeStage)
-            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.failedStage)
+            .animation(SimDeckMotion.spring, value: voWiFiManager.completedStageIndex)
+            .animation(SimDeckMotion.spring, value: voWiFiManager.activeStage)
+            .animation(SimDeckMotion.spring, value: voWiFiManager.failedStage)
 
             if isReady {
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    let uptime = voDiag.formattedUptime(at: ctx.date)
                     HStack(spacing: 10) {
-                        Text("Wi-Fi 接入 · 已连续注册 \(voDiag.formattedUptime(at: ctx.date)) · 重连 \(voDiag.reconnectCount) 次")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 3) {
+                            Text("Wi-Fi 接入 · 已连续注册")
+                            Text(uptime)
+                                .simDeckNumericFlow(value: uptime)
+                            Text("· 重连 \(voDiag.reconnectCount) 次")
+                                .simDeckNumericFlow(value: voDiag.reconnectCount)
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         Spacer(minLength: 4)
                         HStack(spacing: 6) {
                             Label("语音", systemImage: "phone.fill")

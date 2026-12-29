@@ -37,11 +37,19 @@ enum LocalGatewayWebConsole {
   --red:#dc2626;
   --red-soft:#fef2f2;
   --shadow:0 1px 2px rgba(15,23,42,.04);
-  --shadow-lg:0 10px 28px rgba(15,23,42,.10);
-  --glass:rgba(255,255,255,.88);
+  --shadow-lg:0 12px 32px rgba(15,23,42,.11);
+  --glass:rgba(255,255,255,.78);
+  --glass-rim-top:rgba(255,255,255,.88);
+  --glass-rim-bot:rgba(15,23,42,.06);
+  --glass-sheen:rgba(255,255,255,.55);
   --term-bg:#111318;
   --term-text:#d1d5db;
   --radius:14px;
+  --ease-out-expo:cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring:cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-spring-soft:cubic-bezier(0.22, 1.18, 0.36, 1);
+  --ease-in-out:cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-press:cubic-bezier(0.2, 0, 0, 1);
 }
 html[data-theme="dark"]{
   --bg:#0d0f14;
@@ -66,8 +74,11 @@ html[data-theme="dark"]{
   --red:#f87171;
   --red-soft:rgba(248,113,113,.13);
   --shadow:0 1px 3px rgba(0,0,0,.30);
-  --shadow-lg:0 14px 36px rgba(0,0,0,.55);
-  --glass:rgba(21,24,33,.88);
+  --shadow-lg:0 16px 40px rgba(0,0,0,.58);
+  --glass:rgba(21,24,33,.76);
+  --glass-rim-top:rgba(255,255,255,.16);
+  --glass-rim-bot:rgba(0,0,0,.35);
+  --glass-sheen:rgba(255,255,255,.13);
   --term-bg:#090b0f;
   --term-text:#cbd5e1;
 }
@@ -80,34 +91,66 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .ico-sm{width:14px;height:14px;vertical-align:-2px}
 .ico-lg{width:19px;height:19px}
 
+/* Ambient Low-Speed Background (React Bits inspired, ultra-restrained pure CSS) */
+.ambient-bg{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+.ambient-grid{position:absolute;inset:0;background-image:radial-gradient(rgba(15,23,42,.08) 1px,transparent 1px);background-size:26px 26px;opacity:.45;mask-image:radial-gradient(ellipse 85% 75% at 50% 25%,#000 35%,transparent 100%);-webkit-mask-image:radial-gradient(ellipse 85% 75% at 50% 25%,#000 35%,transparent 100%)}
+html[data-theme="dark"] .ambient-grid{background-image:radial-gradient(rgba(255,255,255,.09) 1px,transparent 1px);opacity:.30}
+.ambient-orb{position:absolute;border-radius:50%;filter:blur(72px);will-change:transform;opacity:.055}
+html[data-theme="dark"] .ambient-orb{opacity:.095}
+.orb-a{width:460px;height:460px;top:-140px;left:-80px;background:radial-gradient(circle,var(--accent) 0%,transparent 70%);animation:orbDriftA 30s var(--ease-in-out) infinite alternate}
+.orb-b{width:420px;height:420px;bottom:-150px;right:-90px;background:radial-gradient(circle,var(--green) 0%,transparent 70%);animation:orbDriftB 34s var(--ease-in-out) infinite alternate}
+@keyframes orbDriftA{0%{transform:translate3d(0,0,0) scale(1)}100%{transform:translate3d(42px,28px,0) scale(1.08)}}
+@keyframes orbDriftB{0%{transform:translate3d(0,0,0) scale(1)}100%{transform:translate3d(-38px,-24px,0) scale(1.06)}}
+
+/* Liquid Glass Floating Surface (rdev/liquid-glass-react inspired optical rim + sheen) */
+.lg-glass{position:relative;background:var(--glass);backdrop-filter:blur(24px) saturate(185%);-webkit-backdrop-filter:blur(24px) saturate(185%);box-shadow:var(--shadow-lg),inset 0 1px 0 var(--glass-rim-top),inset 0 -1px 0 var(--glass-rim-bot)}
+.lg-glass::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:radial-gradient(240px circle at var(--gx,50%) var(--gy,0%),var(--glass-sheen),transparent 70%);opacity:0;transition:opacity .35s var(--ease-out-expo);z-index:0}
+.lg-glass.lg-hover::before{opacity:.85}
+
 /* Login Screen */
-.login-wrap{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px}
-.login-card{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:28px 24px;box-shadow:var(--shadow-lg)}
-.login-logo{width:44px;height:44px;border-radius:12px;background:var(--ink);color:var(--ink-text);display:flex;align-items:center;justify-content:center;margin-bottom:14px}
+.login-wrap{position:relative;z-index:1;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:400px;border:1px solid var(--border);border-radius:22px;padding:28px 24px;animation:cardPopIn .44s var(--ease-out-expo) both}
+.login-card>*{position:relative;z-index:1}
+@keyframes cardPopIn{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:none}}
+.login-logo{width:44px;height:44px;border-radius:12px;background:var(--ink);color:var(--ink-text);display:flex;align-items:center;justify-content:center;margin-bottom:14px;box-shadow:0 6px 16px rgba(15,23,42,.15)}
 .login-title{font-size:20px;font-weight:700;letter-spacing:-.3px;margin:0 0 6px}
 .login-sub{color:var(--muted);font-size:13px;margin:0 0 20px}
 
 /* Form Controls */
 .field{margin-bottom:14px}
 .field label{display:block;font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:6px}
-.input,.select,.textarea{width:100%;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:9px 12px;outline:none;transition:border-color .15s,box-shadow .15s}
+.input,.select,.textarea{width:100%;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:9px 12px;outline:none;transition:border-color .18s var(--ease-out-expo),box-shadow .18s var(--ease-out-expo),background .18s}
 .input:focus,.select:focus,.textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);background:var(--surface)}
 .textarea{resize:vertical;min-height:76px}
 .hint{font-size:11.5px;color:var(--muted);margin-top:4px}
 .check-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;margin-bottom:10px}
 .check-row label{margin:0;font-size:13px;font-weight:500;color:var(--text);cursor:pointer}
-.switch{position:relative;width:40px;height:22px;flex:0 0 auto}
+
+/* Animate UI Tactile Spring Switch */
+.switch{position:relative;width:42px;height:24px;flex:0 0 auto}
 .switch input{opacity:0;width:0;height:0}
-.slider{position:absolute;inset:0;background:var(--border-strong);border-radius:999px;cursor:pointer;transition:.18s}
-.slider:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.18s;box-shadow:0 1px 2px rgba(0,0,0,.18)}
+.slider{position:absolute;inset:0;background:var(--border-strong);border-radius:999px;cursor:pointer;transition:background .24s var(--ease-out-expo),box-shadow .2s}
+.slider:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:999px;transition:transform .34s var(--ease-spring),width .16s var(--ease-press),left .16s var(--ease-press);box-shadow:0 1.5px 4px rgba(0,0,0,.22)}
+.switch:active .slider:before{width:23px}
 .switch input:checked+.slider{background:var(--ink)}
 .switch input:checked+.slider:before{transform:translateX(18px)}
+.switch:active input:checked+.slider:before{transform:translateX(13px)}
 
-/* Minimalist Buttons */
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:9px;padding:7px 13px;font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s,transform .08s;white-space:nowrap}
+/* Minimalist + Animate UI Stateful Buttons */
+.btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:9px;padding:7px 13px;font-size:13px;font-weight:500;cursor:pointer;transition:background .16s var(--ease-out-expo),border-color .16s var(--ease-out-expo),transform .14s var(--ease-press),box-shadow .18s var(--ease-out-expo),color .16s;white-space:nowrap}
 .btn:hover{background:var(--surface-2);border-color:var(--border-strong)}
-.btn:active{transform:scale(.98)}
-.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+.btn:active{transform:scale(.965)}
+.btn:disabled{opacity:.52;cursor:not-allowed;transform:none}
+.btn.is-loading,.btn.is-done{opacity:1;pointer-events:none}
+.btn.is-done{border-color:rgba(22,163,74,.38);background:var(--green-soft);color:var(--green-text)}
+.btn-primary.is-done{background:var(--green);border-color:var(--green);color:#fff}
+.btn-spin-wrap,.btn-done-wrap{display:inline-flex;align-items:center;justify-content:center;height:16px}
+.btn-spinner{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:btnSpin .65s linear infinite}
+@keyframes btnSpin{to{transform:rotate(360deg)}}
+.btn-check-svg{animation:checkPop .34s var(--ease-spring) both}
+.btn-check-svg polyline{stroke-dasharray:28;stroke-dashoffset:28;animation:checkDraw .28s var(--ease-out-expo) .05s forwards}
+@keyframes checkPop{from{transform:scale(.55);opacity:0}to{transform:scale(1);opacity:1}}
+@keyframes checkDraw{to{stroke-dashoffset:0}}
 .btn-primary{background:var(--ink);border-color:var(--ink);color:var(--ink-text);font-weight:600}
 .btn-primary:hover{opacity:.9;background:var(--ink);border-color:var(--ink)}
 .btn-soft{background:var(--accent-soft);border-color:transparent;color:var(--accent-text);font-weight:600}
@@ -132,7 +175,7 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .badge{min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:var(--red);color:#fff;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
 
 /* App Shell Layout */
-.shell{display:flex;min-height:100vh}
+.shell{position:relative;z-index:1;display:flex;min-height:100vh}
 .sidebar{width:244px;flex:0 0 244px;background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;position:sticky;top:0;height:100vh;padding:18px 12px}
 .brand{display:flex;align-items:center;gap:10px;padding:2px 8px 16px}
 .brand-mark{width:32px;height:32px;border-radius:9px;background:var(--ink);color:var(--ink-text);display:flex;align-items:center;justify-content:center;flex:0 0 auto}
@@ -142,32 +185,44 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .dev-box-label{font-size:11px;font-weight:600;color:var(--muted);margin-bottom:5px;display:flex;justify-content:space-between;align-items:center}
 .dev-name{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dev-meta{font-size:11.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.nav-list{display:flex;flex-direction:column;gap:2px;flex:1;overflow-y:auto}
-.nav-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;border:none;background:transparent;color:var(--text-2);font-weight:500;font-size:13.5px;cursor:pointer;text-align:left;transition:background .12s,color .12s}
+.nav-list{position:relative;display:flex;flex-direction:column;gap:2px;flex:1;overflow-y:auto}
+.nav-item{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;border:none;background:transparent;color:var(--text-2);font-weight:500;font-size:13.5px;cursor:pointer;text-align:left;transition:background .16s var(--ease-out-expo),color .16s var(--ease-out-expo),transform .12s var(--ease-press)}
 .nav-item:hover{background:var(--surface-2);color:var(--text)}
+.nav-item:active{transform:scale(.985)}
 .nav-item.active{background:var(--surface-3);color:var(--text);font-weight:600}
+.nav-list.has-ind .nav-item.active,.nav-list.has-ind .nav-item.active:hover{background:transparent}
+.nav-ind{position:absolute;top:0;left:0;border-radius:10px;background:var(--surface-3);pointer-events:none;z-index:0;opacity:0;will-change:transform,width,height;transition:transform .36s var(--ease-spring-soft),width .36s var(--ease-spring-soft),height .36s var(--ease-spring-soft),opacity .18s ease}
 .nav-left{display:flex;align-items:center;gap:9px}
 .sidebar-foot{border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px}
 .tool-row{display:flex;align-items:center;gap:6px}
 
 /* Top Bar (iPad & iPhone) */
-.topbar{display:none;position:sticky;top:0;z-index:40;background:var(--glass);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--border);padding:10px 14px}
-.topbar-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.topbar{display:none;position:sticky;top:0;z-index:40;border-bottom:1px solid var(--border);padding:10px 14px}
+.topbar-row{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ipad-poll{display:none;width:96px;padding:5px 7px;font-size:12px}
-.ipad-tabs{display:none;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
+.ipad-tabs{position:relative;z-index:1;display:none;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
 .ipad-tabs::-webkit-scrollbar{display:none}
-.tab-chip{padding:6px 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);font-size:12.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.tab-chip{position:relative;z-index:1;padding:6px 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);font-size:12.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;transition:color .2s var(--ease-out-expo),border-color .2s var(--ease-out-expo),transform .12s var(--ease-press)}
+.tab-chip:active{transform:scale(.96)}
 .tab-chip.active{background:var(--ink);border-color:var(--ink);color:var(--ink-text);font-weight:600}
+.ipad-tabs.has-ind .tab-chip.active{background:transparent;border-color:transparent}
+.chip-ind{position:absolute;top:0;left:0;border-radius:999px;background:var(--ink);pointer-events:none;z-index:0;opacity:0;will-change:transform,width,height;transition:transform .36s var(--ease-spring-soft),width .36s var(--ease-spring-soft),height .36s var(--ease-spring-soft),opacity .18s ease}
 
 /* Main Workspace */
 .main{flex:1;min-width:0;padding:22px 26px 36px;max-width:1320px;margin:0 auto;width:100%}
+.page-enter{animation:pageFadeUp .34s var(--ease-out-expo) both}
+@keyframes pageFadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.title-blur-in{animation:titleBlurIn .34s var(--ease-out-expo) both}
+@keyframes titleBlurIn{from{opacity:0;filter:blur(5px);transform:translateY(5px)}to{opacity:1;filter:blur(0);transform:none}}
 .page-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
 .page-title{font-size:19px;font-weight:700;margin:0;letter-spacing:-.3px}
 .page-sub{font-size:12.5px;color:var(--muted);margin-top:2px}
 .head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* Cards & Grids */
-.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow)}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow);transition:border-color .2s var(--ease-out-expo),box-shadow .22s var(--ease-out-expo)}
+.dl-active-card{position:relative;overflow:hidden}
+.dl-active-card::after{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,var(--accent),var(--green),transparent);background-size:200% 100%;animation:shimmerSlide 1.8s linear infinite}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
 .card-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:7px;margin:0;color:var(--text)}
 .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
@@ -180,14 +235,16 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .ims-sub{font-size:12.5px;color:var(--muted);margin-bottom:16px}
 .stepper{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;position:relative;margin:14px 0 18px}
 .step-item{display:flex;flex-direction:column;align-items:center;position:relative;z-index:1}
-.step-line{position:absolute;top:12px;left:50%;right:-50%;height:1.5px;background:var(--border-strong);z-index:0}
+.step-line{position:absolute;top:12px;left:50%;right:-50%;height:1.5px;background:var(--border-strong);z-index:0;transition:background .38s var(--ease-out-expo)}
 .step-item:last-child .step-line{display:none}
 .step-item.done .step-line{background:var(--green)}
-.step-dot{width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;background:var(--surface-3);color:var(--muted);border:1.5px solid var(--border-strong);position:relative;z-index:1}
+.step-dot{width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;background:var(--surface-3);color:var(--muted);border:1.5px solid var(--border-strong);position:relative;z-index:1;transition:background .28s var(--ease-out-expo),border-color .28s var(--ease-out-expo),color .2s,transform .32s var(--ease-spring)}
 .step-item.done .step-dot{background:var(--green);border-color:var(--green);color:#fff}
 .step-item.active .step-dot{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 0 0 4px var(--accent-soft)}
+.step-item.active .step-dot::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:2px solid var(--accent);opacity:0;animation:stepSonar 1.7s var(--ease-out-expo) infinite}
+@keyframes stepSonar{0%{transform:scale(.85);opacity:.65}100%{transform:scale(1.55);opacity:0}}
 .step-item.fail .step-dot{background:var(--red);border-color:var(--red);color:#fff}
-.step-lbl{font-size:11px;font-weight:500;color:var(--muted);margin-top:6px;text-align:center}
+.step-lbl{font-size:11px;font-weight:500;color:var(--muted);margin-top:6px;text-align:center;transition:color .22s}
 .step-item.done .step-lbl,.step-item.active .step-lbl{color:var(--text)}
 .step-item.fail .step-lbl{color:var(--red)}
 .cap-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:12px;border-top:1px solid var(--border);flex-wrap:wrap}
@@ -195,13 +252,22 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .cap-ok{color:var(--green-text);font-weight:600}
 .cap-no{color:var(--muted)}
 
-/* KV Rows & Storage Bar */
+/* NumberFlow Rolling Digits */
+.nf{display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;line-height:1.15;vertical-align:baseline}
+.nf-col{display:inline-block;height:1.15em;overflow:hidden;position:relative}
+.nf-strip{display:flex;flex-direction:column;will-change:transform;transition:transform .5s var(--ease-out-expo)}
+.nf-strip>span{display:block;height:1.15em;line-height:1.15em;text-align:center}
+.nf-char{display:inline-block;height:1.15em;line-height:1.15em;white-space:pre}
+
+/* KV Rows & Shimmer Storage Bar */
 .kv{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7.5px 0;border-bottom:1px solid var(--border);font-size:13px}
 .kv:last-child{border-bottom:none}
 .kv-k{color:var(--muted);flex:0 0 auto}
 .kv-v{font-weight:500;text-align:right;word-break:break-all;display:flex;align-items:center;gap:5px}
 .bar-track{height:6px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:6px}
-.bar-fill{height:100%;border-radius:999px;background:var(--ink)}
+.bar-fill{position:relative;height:100%;border-radius:999px;background:var(--ink);overflow:hidden;transition:width .65s var(--ease-out-expo)}
+.bar-fill::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent);background-size:200% 100%;animation:shimmerSlide 2.6s ease-in-out infinite}
+@keyframes shimmerSlide{0%{background-position:200% 0}100%{background-position:-200% 0}}
 
 /* Diagnostics KPI & Timeline */
 .kpi{background:var(--surface-2);border:1px solid var(--border);border-radius:11px;padding:12px 13px}
@@ -219,27 +285,42 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 .tl-events{margin-top:10px;display:flex;flex-direction:column;gap:5px}
 .tl-evt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:9px;background:var(--surface-2);font-size:12px}
 
-/* eSIM Profile List */
+/* eSIM Profile List + dnd kit Pointer Sorting */
 .profile-list{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;background:var(--surface);box-shadow:var(--shadow)}
-.prof-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 15px;border-bottom:1px solid var(--border);transition:background .12s}
+.profile-list.is-dragging-list{user-select:none;-webkit-user-select:none}
+.profile-list.is-dragging-list .prof-row:hover{background:var(--surface)}
+.prof-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 15px;border-bottom:1px solid var(--border);background:var(--surface);transition:background .15s,opacity .18s}
 .prof-row:last-child{border-bottom:none}
 .prof-row:hover{background:var(--surface-2)}
-.prof-row.enabled{background:linear-gradient(90deg,rgba(22,163,74,.04),transparent 50%)}
+.prof-row.enabled{background:linear-gradient(90deg,rgba(22,163,74,.045),transparent 52%)}
+.prof-row.is-drag-ghost{opacity:.24;background:var(--surface-2)}
+.prof-lead{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.drag-handle{display:inline-flex;align-items:center;justify-content:center;width:24px;height:30px;border-radius:7px;color:var(--muted);cursor:grab;touch-action:none;flex:0 0 auto;opacity:.58;transition:opacity .16s,background .16s,color .16s}
+.drag-handle:hover{opacity:1;background:var(--surface-3);color:var(--text)}
+.drag-handle:active{cursor:grabbing}
+.drag-overlay{position:fixed;z-index:160;pointer-events:none;border-radius:12px!important;border:1px solid var(--border-strong)!important;background:var(--surface)!important;box-shadow:0 18px 42px rgba(15,23,42,.18),0 2px 8px rgba(15,23,42,.08)!important;will-change:transform}
+html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0 0 1px rgba(255,255,255,.08)!important}
 .prof-info{min-width:0;flex:1}
 .prof-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .prof-name{font-size:14px;font-weight:600}
 .prof-meta{font-size:12px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .prof-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-.copy-btn{border:none;background:transparent;color:var(--muted);cursor:pointer;padding:2px 4px;border-radius:6px;display:inline-flex;align-items:center}
+.copy-btn{border:none;background:transparent;color:var(--muted);cursor:pointer;padding:2px 5px;border-radius:6px;display:inline-flex;align-items:center;gap:3px;transition:background .15s,color .18s,transform .14s var(--ease-press)}
 .copy-btn:hover{background:var(--surface-3);color:var(--text)}
+.copy-btn:active{transform:scale(.92)}
+.copy-btn.copied{color:var(--green-text);background:var(--green-soft)}
+.copy-btn.copied svg,.btn.copied svg{animation:checkPop .32s var(--ease-spring) both}
+.btn.copied{border-color:rgba(22,163,74,.38);background:var(--green-soft);color:var(--green-text)}
 
 /* SMS Dual Pane */
 .sms-shell{display:grid;grid-template-columns:310px minmax(0,1fr);border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);overflow:hidden;height:min(74vh,680px);min-height:460px;box-shadow:var(--shadow)}
 .sms-left{border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
 .sms-left-top{padding:11px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
-.seg-tabs{display:flex;background:var(--surface-3);padding:3px;border-radius:9px;gap:2px}
-.seg-btn{flex:1;border:none;background:transparent;border-radius:7px;padding:5px 8px;font-size:12px;font-weight:500;color:var(--text-2);cursor:pointer}
+.seg-tabs{position:relative;display:flex;background:var(--surface-3);padding:3px;border-radius:9px;gap:2px}
+.seg-btn{position:relative;z-index:1;flex:1;border:none;background:transparent;border-radius:7px;padding:5px 8px;font-size:12px;font-weight:500;color:var(--text-2);cursor:pointer;transition:color .2s var(--ease-out-expo)}
 .seg-btn.active{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.07)}
+.seg-tabs.has-ind .seg-btn.active{background:transparent;box-shadow:none}
+.seg-ind{position:absolute;top:0;left:0;border-radius:7px;background:var(--surface);box-shadow:0 1px 3px rgba(0,0,0,.09);pointer-events:none;z-index:0;opacity:0;will-change:transform,width,height;transition:transform .34s var(--ease-spring-soft),width .34s var(--ease-spring-soft),height .34s var(--ease-spring-soft),opacity .18s ease}
 .conv-list{flex:1;overflow-y:auto}
 .conv-item{padding:11px 14px;border-bottom:1px solid var(--border);cursor:pointer;transition:background .12s}
 .conv-item:hover{background:var(--surface-2)}
@@ -272,22 +353,28 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 /* Logs Terminal */
 .terminal{background:var(--term-bg);color:var(--term-text);border-radius:11px;padding:13px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.55;max-height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 
-/* Modal */
-.modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.42);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px}
-.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:20px;box-shadow:var(--shadow-lg)}
+/* Modal (Motion Spring Enter/Exit + Liquid Glass Surface) */
+.modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.38);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;opacity:0;transition:opacity .22s var(--ease-out-expo)}
+.modal-backdrop.open{opacity:1}
+.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;border:1px solid var(--border);border-radius:20px;padding:20px;transform:translateY(14px) scale(.96);opacity:0;transition:transform .34s var(--ease-out-expo),opacity .22s var(--ease-out-expo)}
+.modal>*{position:relative;z-index:1}
+.modal-backdrop.open .modal{transform:none;opacity:1}
 .modal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
 .modal-title{font-size:15.5px;font-weight:700;margin:0}
 .modal-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 
-/* Mobile Floating Bottom Tab Bar */
-.mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;background:var(--glass);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:999px;padding:5px 6px;box-shadow:var(--shadow-lg);gap:2px;max-width:calc(100vw - 20px)}
-.mnav-btn{border:none;background:transparent;color:var(--muted);border-radius:999px;padding:6px 12px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:600;cursor:pointer;position:relative;min-width:58px;transition:background .12s,color .12s}
+/* Mobile Floating Bottom Tab Bar (Liquid Glass + Sliding Pill) */
+.mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;border:1px solid var(--border);border-radius:999px;padding:5px 6px;gap:2px;max-width:calc(100vw - 20px)}
+.mnav-btn{position:relative;z-index:1;border:none;background:transparent;color:var(--muted);border-radius:999px;padding:6px 12px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:600;cursor:pointer;min-width:58px;transition:color .2s var(--ease-out-expo),transform .14s var(--ease-press)}
+.mnav-btn:active{transform:scale(.93)}
 .mnav-btn.active{background:var(--surface-3);color:var(--text)}
+.mobile-nav.has-ind .mnav-btn.active{background:transparent}
+.mnav-ind{position:absolute;top:0;left:0;border-radius:999px;background:var(--surface-3);box-shadow:inset 0 1px 0 var(--glass-rim-top);pointer-events:none;z-index:0;opacity:0;will-change:transform,width,height;transition:transform .36s var(--ease-spring-soft),width .36s var(--ease-spring-soft),height .36s var(--ease-spring-soft),opacity .18s ease}
 .mnav-dot{position:absolute;top:5px;right:13px;width:6px;height:6px;border-radius:50%;background:var(--red)}
 
 /* Toast */
-.toast{position:fixed;top:16px;left:50%;transform:translateX(-50%) translateY(-14px);opacity:0;pointer-events:none;z-index:200;background:var(--ink);color:var(--ink-text);padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-lg);transition:all .18s}
-.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast{position:fixed;top:16px;left:50%;transform:translateX(-50%) translateY(-14px) scale(.96);opacity:0;pointer-events:none;z-index:200;background:var(--ink);color:var(--ink-text);padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-lg);transition:transform .32s var(--ease-spring-soft),opacity .2s var(--ease-out-expo)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}
 
 .empty{text-align:center;color:var(--muted);padding:34px 16px;font-size:13px}
 
@@ -318,20 +405,29 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
   .sms-shell:not(.thread-open) .sms-right{display:none}
   .sms-back{display:inline-flex}
   .modal-backdrop{align-items:flex-end;padding:0}
-  .modal{border-radius:20px 20px 0 0;max-height:85vh;padding-bottom:calc(20px + env(safe-area-inset-bottom))}
+  .modal{border-radius:22px 22px 0 0;max-height:85vh;padding-bottom:calc(20px + env(safe-area-inset-bottom));transform:translateY(34px);opacity:0}
+}
+@media (prefers-reduced-motion:reduce){
+  .ambient-orb,.step-item.active .step-dot::after,.bar-fill::after,.dl-active-card::after,.page-enter,.title-blur-in,.login-card{animation:none!important}
+  .nf-strip,.nav-ind,.chip-ind,.mnav-ind,.seg-ind,.slider:before,.modal,.modal-backdrop,.toast{transition-duration:.01ms!important}
 }
 </style>
 </head>
 <body class="notranslate" translate="no">
+<div class="ambient-bg" aria-hidden="true">
+  <div class="ambient-grid"></div>
+  <div class="ambient-orb orb-a"></div>
+  <div class="ambient-orb orb-b"></div>
+</div>
 <div id="toast" class="toast"></div>
 
 <!-- Login Screen -->
 <div id="loginView" class="login-wrap">
-  <div class="login-card">
+  <div class="login-card lg-glass">
     <div class="login-logo">
       <svg class="ico ico-lg" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M9 7h6M9 12h6M9 17h3"/></svg>
     </div>
-    <h1 class="login-title">SimDeck 控制台</h1>
+    <h1 class="login-title title-blur-in">SimDeck 控制台</h1>
     <p class="login-sub">请输入 iPad 端「局域网安全网关」中的 256 位访问令牌登录。</p>
     <div class="field">
       <label for="tokenInput">访问令牌</label>
@@ -401,7 +497,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
   </aside>
 
   <!-- iPad & iPhone Top Bar -->
-  <header class="topbar">
+  <header class="topbar lg-glass">
     <div class="topbar-row">
       <div style="display:flex;align-items:center;gap:9px;min-width:0">
         <div class="brand-mark" style="width:30px;height:30px;border-radius:8px">
@@ -444,7 +540,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 </div>
 
 <!-- iPhone Floating Bottom Pill Navigation -->
-<nav id="mobileNav" class="mobile-nav hidden" translate="no">
+<nav id="mobileNav" class="mobile-nav lg-glass hidden" translate="no">
   <button class="mnav-btn active" data-tab="overview">
     <svg class="ico ico-lg" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
     <span>设备</span>
@@ -471,7 +567,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 
 <!-- Reusable Modal Container -->
 <div id="modalBackdrop" class="modal-backdrop hidden" data-action="close-modal-backdrop">
-  <div class="modal" id="modalBody"></div>
+  <div class="modal lg-glass" id="modalBody"></div>
 </div>
 
 <script>
@@ -496,12 +592,21 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     download: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
     lock: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
     check: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
-    close: '<svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+    close: '<svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    grip: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>'
   };
+
+  function loadSavedOrder(){
+    try{
+      const raw = JSON.parse(localStorage.getItem('simdeck.esimOrder') || '[]');
+      return Array.isArray(raw) ? raw.map(String) : [];
+    }catch(_){ return []; }
+  }
 
   const STATE = {
     token: '',
     tab: 'overview',
+    lastRenderedTab: '',
     theme: localStorage.getItem('simdeck.theme') || 'light',
     mask: localStorage.getItem('simdeck.mask') === '1',
     pollMs: parseInt(localStorage.getItem('simdeck.poll') || '10000', 10),
@@ -527,9 +632,14 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     composing: false,
     activeModal: '',
     backdropMouseDown: false,
+    modalCloseTimer: null,
     notifFilter: 'all',
     notifConfirmClearAll: false,
-    notifBusyText: ''
+    notifBusyText: '',
+    nfCache: {},
+    esimOrder: loadSavedOrder(),
+    isDragging: false,
+    segFrom: {}
   };
 
   const $ = (id) => document.getElementById(id);
@@ -595,6 +705,251 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     el.classList.add('show');
     clearTimeout(el._t);
     el._t = setTimeout(() => el.classList.remove('show'), 2400);
+  }
+
+  // ==================== MOTION & MICRO-INTERACTION ENGINE ====================
+  const prefersReducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  // 8. Bézier Easing (gre/bezier-easing Newton-Raphson solver)
+  function cubicBezier(x1, y1, x2, y2){
+    const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
+    const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
+    const sx = t => ((ax * t + bx) * t + cx) * t;
+    const sy = t => ((ay * t + by) * t + cy) * t;
+    const dx = t => (3 * ax * t + 2 * bx) * t + cx;
+    return function(x){
+      if(x <= 0) return 0;
+      if(x >= 1) return 1;
+      let t = x;
+      for(let i = 0; i < 6; i++){
+        const err = sx(t) - x;
+        if(Math.abs(err) < 1e-5) break;
+        const d = dx(t);
+        if(Math.abs(d) < 1e-6) break;
+        t -= err / d;
+      }
+      t = Math.max(0, Math.min(1, t));
+      return sy(t);
+    };
+  }
+  const EASE_SPRING_SOFT = cubicBezier(0.22, 1.18, 0.36, 1);
+
+  // 3. NumberFlow (barvian/number-flow zero-dep rolling digits)
+  const NF_DIGITS = '<span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span>';
+  function nfPattern(str){
+    return String(str).replace(/[0-9]/g, 'D');
+  }
+  function nfBuildInner(str){
+    let out = '';
+    const s = String(str);
+    for(let i = 0; i < s.length; i++){
+      const ch = s[i];
+      if(ch >= '0' && ch <= '9'){
+        const d = ch.charCodeAt(0) - 48;
+        out += '<span class="nf-col"><span class="nf-strip" data-d="' + d + '" style="transform:translateY(-' + (d * 10) + '%)">' + NF_DIGITS + '</span></span>';
+      } else {
+        out += '<span class="nf-char">' + esc(ch) + '</span>';
+      }
+    }
+    return out;
+  }
+  function nfHTML(str, key, elemId){
+    const next = String(str == null ? '' : str);
+    const prev = key ? STATE.nfCache[key] : null;
+    if(key) STATE.nfCache[key] = next;
+    const shouldRoll = !prefersReducedMotion() && prev != null && prev !== next && nfPattern(prev) === nfPattern(next);
+    const initial = shouldRoll ? prev : next;
+    return '<span' + (elemId ? ' id="' + elemId + '"' : '') + ' class="nf" data-nf-val="' + esc(initial) + '"' +
+      (key ? ' data-nf-key="' + esc(key) + '"' : '') +
+      (shouldRoll ? ' data-nf-target="' + esc(next) + '"' : '') + '>' +
+      nfBuildInner(initial) + '</span>';
+  }
+  function nfUpdate(el, nextStr){
+    if(!el) return;
+    const next = String(nextStr == null ? '' : nextStr);
+    const prev = el.getAttribute('data-nf-val') || '';
+    const key = el.getAttribute('data-nf-key');
+    if(key) STATE.nfCache[key] = next;
+    if(prev === next) return;
+    el.setAttribute('data-nf-val', next);
+    if(nfPattern(prev) === nfPattern(next)){
+      const strips = el.querySelectorAll('.nf-strip');
+      let idx = 0;
+      for(let i = 0; i < next.length; i++){
+        const ch = next[i];
+        if(ch >= '0' && ch <= '9'){
+          const strip = strips[idx++];
+          if(strip){
+            const d = ch.charCodeAt(0) - 48;
+            if(strip.getAttribute('data-d') !== String(d)){
+              strip.setAttribute('data-d', String(d));
+              strip.style.transform = 'translateY(-' + (d * 10) + '%)';
+            }
+          }
+        }
+      }
+    } else {
+      el.innerHTML = nfBuildInner(next);
+    }
+  }
+  function flushNumberFlow(){
+    const nodes = document.querySelectorAll('#mainContent [data-nf-target]');
+    if(!nodes.length) return;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        nodes.forEach(el => {
+          const target = el.getAttribute('data-nf-target');
+          el.removeAttribute('data-nf-target');
+          if(target != null) nfUpdate(el, target);
+        });
+      });
+    });
+  }
+
+  // 2. Motion Shared-Layout Sliding Indicators & FLIP Engine
+  function syncIndicator(container, activeSel, indClass, instant, fromRect){
+    if(!container) return;
+    let ind = container.querySelector(':scope > .' + indClass);
+    if(!ind){
+      ind = document.createElement('span');
+      ind.className = indClass;
+      ind.setAttribute('aria-hidden', 'true');
+      container.insertBefore(ind, container.firstChild);
+    }
+    container.classList.add('has-ind');
+    const active = container.querySelector(activeSel);
+    if(!active || active.offsetWidth === 0 || active.offsetHeight === 0){
+      ind.style.opacity = '0';
+      return;
+    }
+    const targetX = active.offsetLeft;
+    const targetY = active.offsetTop;
+    const targetW = active.offsetWidth;
+    const targetH = active.offsetHeight;
+
+    if(fromRect && !prefersReducedMotion()){
+      ind.style.transition = 'none';
+      ind.style.opacity = '1';
+      ind.style.width = fromRect.w + 'px';
+      ind.style.height = fromRect.h + 'px';
+      ind.style.transform = 'translate3d(' + fromRect.x + 'px,' + fromRect.y + 'px,0)';
+      void ind.offsetWidth;
+      ind.style.transition = '';
+      ind.dataset.ready = '1';
+      ind.style.width = targetW + 'px';
+      ind.style.height = targetH + 'px';
+      ind.style.transform = 'translate3d(' + targetX + 'px,' + targetY + 'px,0)';
+      return;
+    }
+
+    const snap = instant || !ind.dataset.ready || prefersReducedMotion();
+    if(snap) ind.style.transition = 'none';
+    ind.style.opacity = '1';
+    ind.style.width = targetW + 'px';
+    ind.style.height = targetH + 'px';
+    ind.style.transform = 'translate3d(' + targetX + 'px,' + targetY + 'px,0)';
+    if(snap){
+      void ind.offsetWidth;
+      ind.style.transition = '';
+      ind.dataset.ready = '1';
+    }
+  }
+  function captureSegRect(segId){
+    const container = document.querySelector('.seg-tabs[data-seg-id="' + segId + '"]');
+    if(!container) return;
+    const active = container.querySelector('.seg-btn.active');
+    if(!active || !active.offsetWidth) return;
+    STATE.segFrom[segId] = { x: active.offsetLeft, y: active.offsetTop, w: active.offsetWidth, h: active.offsetHeight };
+  }
+  function syncAllIndicators(instant){
+    syncIndicator($('pcNav'), '.nav-item.active', 'nav-ind', instant);
+    syncIndicator($('ipadNav'), '.tab-chip.active', 'chip-ind', instant);
+    syncIndicator($('mobileNav'), '.mnav-btn.active', 'mnav-ind', instant);
+    document.querySelectorAll('#mainContent .seg-tabs').forEach(seg => {
+      const id = seg.getAttribute('data-seg-id') || '';
+      const from = id ? STATE.segFrom[id] : null;
+      if(id && from) delete STATE.segFrom[id];
+      syncIndicator(seg, '.seg-btn.active', 'seg-ind', instant && !from, from);
+    });
+  }
+  function flipCapture(elements){
+    const map = new Map();
+    elements.forEach(el => map.set(el, el.getBoundingClientRect()));
+    return map;
+  }
+  function flipPlay(beforeMap, durationMs, easing){
+    if(prefersReducedMotion()) return;
+    beforeMap.forEach((first, el) => {
+      const last = el.getBoundingClientRect();
+      const dx = first.left - last.left;
+      const dy = first.top - last.top;
+      if(Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+      el.style.transition = 'none';
+      el.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0)';
+      void el.offsetWidth;
+      el.style.transition = 'transform ' + (durationMs || 260) + 'ms ' + (easing || 'var(--ease-spring-soft)');
+      el.style.transform = '';
+      clearTimeout(el._flipT);
+      el._flipT = setTimeout(() => { el.style.transition = ''; }, (durationMs || 260) + 40);
+    });
+  }
+
+  // 5. Animate UI Stateful Buttons + 7. Magic UI Copy Morph
+  function setBtnLoading(btn){
+    if(!btn || btn.tagName !== 'BUTTON') return;
+    clearTimeout(btn._stateT);
+    if(btn._origHTML === undefined) btn._origHTML = btn.innerHTML;
+    btn.style.minWidth = btn.offsetWidth + 'px';
+    btn.disabled = true;
+    btn.classList.remove('is-done');
+    btn.classList.add('is-loading');
+    btn.innerHTML = '<span class="btn-spin-wrap"><span class="btn-spinner"></span></span>';
+  }
+  function setBtnDone(btn){
+    if(!btn || btn.tagName !== 'BUTTON' || !document.body.contains(btn)) return;
+    clearTimeout(btn._stateT);
+    btn.classList.remove('is-loading');
+    btn.classList.add('is-done');
+    btn.innerHTML = '<span class="btn-done-wrap"><svg class="ico ico-sm btn-check-svg" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></span>';
+    btn._stateT = setTimeout(() => resetBtn(btn), 850);
+  }
+  function resetBtn(btn){
+    if(!btn || btn.tagName !== 'BUTTON') return;
+    clearTimeout(btn._stateT);
+    btn.classList.remove('is-loading', 'is-done');
+    if(btn._origHTML !== undefined){
+      btn.innerHTML = btn._origHTML;
+      delete btn._origHTML;
+    }
+    btn.style.minWidth = '';
+    btn.disabled = false;
+  }
+  function flashCopyBtn(btn){
+    if(!btn) return;
+    clearTimeout(btn._copyT);
+    if(btn._copyOrig === undefined) btn._copyOrig = btn.innerHTML;
+    const hasLabel = (btn.textContent || '').trim().length > 0;
+    btn.classList.add('copied');
+    btn.innerHTML = ICONS.check + (hasLabel ? '<span>已复制</span>' : '');
+    btn._copyT = setTimeout(() => {
+      btn.classList.remove('copied');
+      if(btn._copyOrig !== undefined){
+        btn.innerHTML = btn._copyOrig;
+        delete btn._copyOrig;
+      }
+    }, 1500);
+  }
+
+  // 4. dnd kit Order Persistence
+  function applySavedProfileOrder(profiles){
+    if(!STATE.esimOrder.length || profiles.length <= 1) return profiles;
+    const rank = new Map();
+    STATE.esimOrder.forEach((id, i) => rank.set(String(id), i));
+    return profiles.slice().sort((a, b) => {
+      const ra = rank.has(String(a.iccid)) ? rank.get(String(a.iccid)) : 9999;
+      const rb = rank.has(String(b.iccid)) ? rank.get(String(b.iccid)) : 9999;
+      return ra - rb;
+    });
   }
 
   function fmtTime(iso){
@@ -705,7 +1060,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       updateChrome();
       const skipConfig = STATE.tab === 'config' && STATE.configDirty;
       const skipAudio = STATE.tab === 'calls' && STATE.callsSubTab === 'recordings' && isAudioPlaying();
-      if(!skipConfig && !skipAudio){
+      if(!skipConfig && !skipAudio && !STATE.isDragging){
         renderTab(true);
       }
       scheduleNextPoll();
@@ -751,7 +1106,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       if(upEl && st.vowifi_online && diag.connected_since){
         const since = new Date(diag.connected_since).getTime();
         if(!isNaN(since)){
-          upEl.textContent = fmtHMS((Date.now() - since) / 1000);
+          nfUpdate(upEl, fmtHMS((Date.now() - since) / 1000));
         }
       }
       const syncEl = $('liveSyncAgo');
@@ -805,6 +1160,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     if($('mMoreBtn')){
       $('mMoreBtn').classList.toggle('active', tab === 'config' || tab === 'automation');
     }
+    syncAllIndicators(false);
     renderTab(false);
   }
 
@@ -836,6 +1192,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     }
     if($('dialNumberInput')) STATE.dialDraft = $('dialNumberInput').value;
 
+    const tabChanged = !isBackgroundRefresh && STATE.lastRenderedTab !== STATE.tab;
+
     switch(STATE.tab){
       case 'overview': renderOverview(); break;
       case 'esim': renderESIM(); break;
@@ -845,6 +1203,20 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       case 'automation': renderAutomation(isBackgroundRefresh); break;
       default: renderOverview();
     }
+
+    STATE.lastRenderedTab = STATE.tab;
+
+    if(tabChanged && !prefersReducedMotion()){
+      const mc = $('mainContent');
+      mc.classList.remove('page-enter');
+      void mc.offsetWidth;
+      mc.classList.add('page-enter');
+      const pt = mc.querySelector('.page-title');
+      if(pt) pt.classList.add('title-blur-in');
+    }
+
+    flushNumberFlow();
+    syncAllIndicators(isBackgroundRefresh || tabChanged);
 
     if($('smsReplyInput') && STATE.selectedPeer){
       const draft = STATE.smsDrafts[STATE.selectedPeer] || '';
@@ -952,7 +1324,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
             '<div class="card-head"><h2 class="card-title">IMS / VoWiFi</h2>' + imsPill + '</div>' +
             '<div class="ims-title">' + esc(maskTitle(st.active_profile || '未激活卡片') + ' VoWiFi') + '</div>' +
             '<div class="ims-sub">' + (st.vowifi_online
-              ? ('Wi-Fi 接入 · 已连续注册 <strong id="liveUptimeText" class="mono">' + esc(uptimeStr) + '</strong> · 重连 ' + (diag.reconnect_count || 0) + ' 次')
+              ? ('Wi-Fi 接入 · 已连续注册 <strong class="mono">' + nfHTML(uptimeStr, 'uptime', 'liveUptimeText') + '</strong> · 重连 ' + (diag.reconnect_count || 0) + ' 次')
               : esc(st.vowifi_status || '未启动')) + '</div>' +
             '<div class="stepper">' + stepHtml + '</div>' +
             '<div class="cap-row">' +
@@ -975,7 +1347,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
             '<div class="kv"><span class="kv-k">读卡器</span><span class="kv-v">' + esc(st.slot_display_name || '未检测到 USB CCID') + '</span></div>' +
             '<div class="kv"><span class="kv-k">eUICC EID</span><span class="kv-v mono">' + esc(eidDisplay) + (st.eid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.eid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
             '<div class="kv"><span class="kv-k">待上报通知</span><span class="kv-v">' + (st.pending_notifications > 0 ? '<span class="pill amber">' + st.pending_notifications + ' 条待处理</span>' : '0 条') + '</span></div>' +
-            (nvKB != null ? '<div style="margin-top:8px"><div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--muted)">芯片可用空间</span><strong class="mono">' + nvKB + ' KB' + (st.free_ram_kb >= 0 ? ' · RAM ' + st.free_ram_kb + ' KB' : '') + '</strong></div><div class="bar-track"><div class="bar-fill" style="width:' + nvPct + '%"></div></div></div>' : '') +
+            (nvKB != null ? '<div style="margin-top:8px"><div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--muted)">芯片可用空间</span><strong class="mono">' + nfHTML(nvKB + ' KB', 'nvKB') + (st.free_ram_kb >= 0 ? ' · RAM ' + st.free_ram_kb + ' KB' : '') + '</strong></div><div class="bar-track"><div class="bar-fill" style="width:' + nvPct + '%"></div></div></div>' : '') +
             slotPills +
           '</section>' +
         '</div>' +
@@ -986,10 +1358,10 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
             '<button class="btn btn-xs" data-action="diag-reset"' + (!st.allow_write ? ' disabled' : '') + '>重置统计</button>' +
           '</div>' +
           '<div class="grid-4">' +
-            '<div class="kpi"><div class="kpi-val" style="color:var(--green-text)">' + esc(String(diag.success_rate_percent ?? 0)) + '%</div><div class="kpi-lbl">连接成功率 (' + (diag.successful_attempts || 0) + '/' + (diag.total_attempts || 0) + ')</div></div>' +
-            '<div class="kpi"><div class="kpi-val">' + esc(fmtLatency(diag.avg_registration_seconds)) + '</div><div class="kpi-lbl">平均注册耗时</div></div>' +
-            '<div class="kpi"><div class="kpi-val" style="color:' + ((diag.disconnect_count || 0) > 0 ? 'var(--amber)' : 'var(--text)') + '">' + (diag.disconnect_count || 0) + ' 次</div><div class="kpi-lbl">异常断线次数</div></div>' +
-            '<div class="kpi"><div class="kpi-val">' + esc(String(diag.ims_uptime_percent ?? 0)) + '%</div><div class="kpi-lbl">24h IMS 在线率</div></div>' +
+            '<div class="kpi"><div class="kpi-val" style="color:var(--green-text)">' + nfHTML(String(diag.success_rate_percent ?? 0) + '%', 'kpiSuccess') + '</div><div class="kpi-lbl">连接成功率 (' + (diag.successful_attempts || 0) + '/' + (diag.total_attempts || 0) + ')</div></div>' +
+            '<div class="kpi"><div class="kpi-val">' + nfHTML(fmtLatency(diag.avg_registration_seconds), 'kpiLatency') + '</div><div class="kpi-lbl">平均注册耗时</div></div>' +
+            '<div class="kpi"><div class="kpi-val" style="color:' + ((diag.disconnect_count || 0) > 0 ? 'var(--amber)' : 'var(--text)') + '">' + nfHTML((diag.disconnect_count || 0) + ' 次', 'kpiDisconnect') + '</div><div class="kpi-lbl">异常断线次数</div></div>' +
+            '<div class="kpi"><div class="kpi-val">' + nfHTML(String(diag.ims_uptime_percent ?? 0) + '%', 'kpiUptime') + '</div><div class="kpi-lbl">24h IMS 在线率</div></div>' +
           '</div>' +
           '<div class="timeline-bar">' + tlBars + '</div>' +
           '<div class="tl-legend"><span><span class="dot" style="color:var(--green)"></span> 已注册</span><span><span class="dot" style="color:var(--amber)"></span> 握手中</span><span><span class="dot" style="color:var(--red)"></span> 断线</span><span><span class="dot" style="color:#94a3b8"></span> 未启用</span></div>' +
@@ -1001,7 +1373,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
   // ==================== TAB 2: eSIM MANAGER ====================
   function renderESIM(){
     const st = STATE.snap.status || {};
-    const profiles = STATE.snap.profiles || [];
+    const profiles = applySavedProfileOrder(STATE.snap.profiles || []);
     const dl = STATE.snap.download || {};
     const pendingNotif = st.pending_notifications || 0;
     const totalNotif = st.total_notifications || ((STATE.snap.notifications || []).length);
@@ -1010,7 +1382,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 
     const showDlBanner = dl.is_downloading || Boolean(dl.error) || (dl.success && dl.logs && dl.logs.length > 0);
     const dlBanner = showDlBanner
-      ? '<section class="card" style="margin-bottom:14px;border-color:' + (dl.is_downloading ? 'var(--accent)' : (dl.error ? 'var(--red)' : 'var(--green)')) + '">' +
+      ? '<section class="card' + (dl.is_downloading ? ' dl-active-card' : '') + '" style="margin-bottom:14px;border-color:' + (dl.is_downloading ? 'var(--accent)' : (dl.error ? 'var(--red)' : 'var(--green)')) + '">' +
           '<div class="card-head" style="margin-bottom:8px">' +
             '<h3 class="card-title">' + (dl.is_downloading ? '正在写入 eSIM Profile…' : (dl.error ? '写卡失败：' + esc(dl.error) : '最近 eSIM 写卡成功')) + '</h3>' +
             (dl.is_downloading ? '<span class="pill blue">实时日志</span>' : '') +
@@ -1020,7 +1392,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       : '';
 
     const rows = profiles.length
-      ? '<div class="profile-list">' + profiles.map(p => {
+      ? '<div class="profile-list" id="esimProfileList">' + profiles.map(p => {
           const disabledAttr = ro ? ' disabled' : '';
           const acts = p.enabled
             ? '<button class="btn btn-xs" data-action="prof-disable" data-iccid="' + esc(p.iccid) + '"' + disabledAttr + '>停用</button>' +
@@ -1032,17 +1404,23 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           const titleClean = (p.title || '').replace(/\s+/g, '');
           const phoneClean = (p.phone || '').replace(/\s+/g, '');
           const showPhone = phoneClean && !titleClean.includes(phoneClean);
-          return '<div class="prof-row ' + (p.enabled ? 'enabled' : '') + '">' +
-            '<div class="prof-info">' +
-              '<div class="prof-top">' +
-                '<span class="prof-name">' + esc((p.flag ? p.flag + ' ' : '') + maskTitle(p.title)) + '</span>' +
-                (p.enabled ? '<span class="pill green">' + ICONS.check + '已启用</span>' : '<span class="pill">已禁用</span>') +
-                (p.provider && p.provider !== p.title ? '<span style="font-size:12px;color:var(--muted)">' + esc(p.provider) + '</span>' : '') +
-              '</div>' +
-              '<div class="prof-meta">' +
-                '<span class="mono">' + esc(maskStr(p.iccid, 4, 4)) + '<button class="copy-btn" data-action="copy" data-val="' + esc(p.iccid) + '" title="复制 ICCID">' + ICONS.copy + '</button></span>' +
-                (showPhone ? '<span class="mono">' + esc(maskStr(p.phone, 4, 4)) + '</span>' : '') +
-                (p.note ? '<span>' + esc(p.note) + '</span>' : '') +
+          const gripHtml = profiles.length > 1
+            ? '<span class="drag-handle" title="按住拖拽调整顺序" aria-label="拖拽排序">' + ICONS.grip + '</span>'
+            : '';
+          return '<div class="prof-row ' + (p.enabled ? 'enabled' : '') + '" data-iccid="' + esc(p.iccid) + '">' +
+            '<div class="prof-lead">' +
+              gripHtml +
+              '<div class="prof-info">' +
+                '<div class="prof-top">' +
+                  '<span class="prof-name">' + esc((p.flag ? p.flag + ' ' : '') + maskTitle(p.title)) + '</span>' +
+                  (p.enabled ? '<span class="pill green">' + ICONS.check + '已启用</span>' : '<span class="pill">已禁用</span>') +
+                  (p.provider && p.provider !== p.title ? '<span style="font-size:12px;color:var(--muted)">' + esc(p.provider) + '</span>' : '') +
+                '</div>' +
+                '<div class="prof-meta">' +
+                  '<span class="mono">' + esc(maskStr(p.iccid, 4, 4)) + '<button class="copy-btn" data-action="copy" data-val="' + esc(p.iccid) + '" title="复制 ICCID">' + ICONS.copy + '</button></span>' +
+                  (showPhone ? '<span class="mono">' + esc(maskStr(p.phone, 4, 4)) + '</span>' : '') +
+                  (p.note ? '<span>' + esc(p.note) + '</span>' : '') +
+                '</div>' +
               '</div>' +
             '</div>' +
             '<div class="prof-acts">' + acts + '</div>' +
@@ -1057,6 +1435,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           profiles.length + ' 个 Profile' +
           (st.free_nv_kb >= 0 ? ' · 可用 ' + st.free_nv_kb + ' KB' : '') +
           (st.eid ? ' · EID ' + maskStr(st.eid, 4, 4) : '') +
+          (profiles.length > 1 ? ' · 按住左侧把手可拖拽排序' : '') +
         '</div></div>' +
         '<div class="head-actions">' +
           '<button class="btn btn-primary btn-sm" data-action="open-download"' + (ro || !st.reader_connected ? ' disabled' : '') + '>' + ICONS.plus + '<span>远程写卡</span></button>' +
@@ -1183,7 +1562,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         '<div class="sms-left">' +
           '<div class="sms-left-top">' +
             '<input id="smsSearchInput" class="input" style="padding:8px 10px" placeholder="搜索号码或短信内容…" value="' + esc(STATE.smsSearch) + '">' +
-            '<div class="seg-tabs">' +
+            '<div class="seg-tabs" data-seg-id="sms">' +
               '<button class="seg-btn ' + (STATE.smsFilter === 'all' ? 'active' : '') + '" data-action="sms-filter" data-val="all">全部</button>' +
               '<button class="seg-btn ' + (STATE.smsFilter === 'unread' ? 'active' : '') + '" data-action="sms-filter" data-val="unread">未读 (' + (st.unread_sms || 0) + ')</button>' +
             '</div>' +
@@ -1257,7 +1636,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     $('mainContent').innerHTML =
       '<div class="page-head">' +
         '<div><h1 class="page-title">通话与本地录音</h1><div class="page-sub">' + calls.length + ' 条通话记录 · ' + recs.length + ' 份本地 WAV 录音</div></div>' +
-        '<div class="seg-tabs" style="width:220px">' +
+        '<div class="seg-tabs" data-seg-id="calls" style="width:220px">' +
           '<button class="seg-btn ' + (STATE.callsSubTab === 'history' ? 'active' : '') + '" data-action="calls-subtab" data-val="history">通话记录 (' + calls.length + ')</button>' +
           '<button class="seg-btn ' + (STATE.callsSubTab === 'recordings' ? 'active' : '') + '" data-action="calls-subtab" data-val="recordings">本地录音 (' + recs.length + ')</button>' +
         '</div>' +
@@ -1379,7 +1758,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           '<div class="card-head">' +
             '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
               '<h2 class="card-title">实时协议日志</h2>' +
-              '<div class="seg-tabs" style="width:210px">' +
+              '<div class="seg-tabs" data-seg-id="logs" style="width:210px">' +
                 '<button class="seg-btn ' + (STATE.logSource === 'vowifi' ? 'active' : '') + '" data-action="log-src" data-val="vowifi">VoWiFi (' + (logs.vowifi || []).length + ')</button>' +
                 '<button class="seg-btn ' + (STATE.logSource === 'reader' ? 'active' : '') + '" data-action="log-src" data-val="reader">APDU (' + (logs.reader || []).length + ')</button>' +
               '</div>' +
@@ -1401,16 +1780,41 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 
   // ==================== MODALS ====================
   function openModal(html, name){
+    clearTimeout(STATE.modalCloseTimer);
+    const backdrop = $('modalBackdrop');
+    const body = $('modalBody');
+    const wasOpen = !backdrop.classList.contains('hidden') && STATE.activeModal === (name || 'modal');
+    let prevScroll = 0;
+    if(wasOpen){
+      const scroller = body.querySelector('[data-modal-scroll]');
+      if(scroller) prevScroll = scroller.scrollTop;
+    }
     STATE.activeModal = name || 'modal';
-    $('modalBody').innerHTML = html;
-    $('modalBackdrop').classList.remove('hidden');
+    body.innerHTML = html;
+    if(wasOpen){
+      const scroller = body.querySelector('[data-modal-scroll]');
+      if(scroller) scroller.scrollTop = prevScroll;
+      backdrop.classList.add('open');
+      return;
+    }
+    backdrop.classList.remove('hidden');
+    requestAnimationFrame(() => backdrop.classList.add('open'));
   }
   function closeModal(){
+    clearTimeout(STATE.modalCloseTimer);
     STATE.activeModal = '';
     STATE.notifConfirmClearAll = false;
     STATE.notifBusyText = '';
-    $('modalBackdrop').classList.add('hidden');
-    $('modalBody').innerHTML = '';
+    const backdrop = $('modalBackdrop');
+    backdrop.classList.remove('open');
+    const finish = () => {
+      if(!STATE.activeModal){
+        backdrop.classList.add('hidden');
+        $('modalBody').innerHTML = '';
+      }
+    };
+    if(prefersReducedMotion()){ finish(); return; }
+    STATE.modalCloseTimer = setTimeout(finish, 230);
   }
 
   function openDownloadModal(){
@@ -1595,7 +1999,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     openModal(
       '<div class="modal-head"><h3 class="modal-title">eUICC 通知队列' + subtitle + '</h3><div style="display:flex;gap:6px"><button class="btn btn-xs" data-action="notif-refresh"' + (ro || busy ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div></div>' +
       roBanner + busyBanner + confirmBanner + toolbar +
-      '<div style="max-height:58vh;overflow-y:auto;padding-right:2px">' + body + '</div>' +
+      '<div data-modal-scroll="1" style="max-height:58vh;overflow-y:auto;padding-right:2px">' + body + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">关闭</button></div>',
       'notifications'
     );
@@ -1631,12 +2035,12 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 
   // ==================== ACTIONS & EVENTS ====================
   async function doLogin(){
-    if($('loginBtn').disabled) return;
+    const loginBtn = $('loginBtn');
+    if(loginBtn.disabled) return;
     const tok = ($('tokenInput').value || '').trim();
     if(!tok){ $('loginErr').textContent = '请输入访问令牌'; return; }
     $('loginErr').textContent = '';
-    $('loginBtn').disabled = true;
-    $('loginBtn').textContent = '正在验证…';
+    setBtnLoading(loginBtn);
     STATE.token = tok;
     try{
       const data = await api('GET', '/api/snapshot');
@@ -1645,11 +2049,14 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       sessionStorage.setItem('simdeck.token', tok);
       if($('rememberToken').checked) localStorage.setItem('simdeck.token', tok);
       else localStorage.removeItem('simdeck.token');
+      resetBtn(loginBtn);
       $('loginView').classList.add('hidden');
       $('appShell').classList.remove('hidden');
       $('mobileNav').classList.remove('hidden');
+      STATE.lastRenderedTab = '';
       updateChrome();
       renderTab(false);
+      requestAnimationFrame(() => syncAllIndicators(true));
       startUptimeTicker();
       scheduleNextPoll();
     }catch(err){
@@ -1658,10 +2065,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         sessionStorage.removeItem('simdeck.token');
         localStorage.removeItem('simdeck.token');
       }
+      resetBtn(loginBtn);
       $('loginErr').textContent = err.message || '连接失败';
-    }finally{
-      $('loginBtn').disabled = false;
-      $('loginBtn').textContent = '安全连接';
     }
   }
 
@@ -1684,6 +2089,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 
   async function runAction(btn, action){
     const origHTML = (btn && btn.tagName === 'BUTTON') ? btn.innerHTML : null;
+    let managedBtn = false;
     try{
       switch(action){
         case 'login': await doLogin(); break;
@@ -1703,12 +2109,16 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           }
           break;
         case 'refresh-now':
+          managedBtn = true;
+          setBtnLoading(btn);
           await fetchSnapshot(false);
+          setBtnDone(btn);
           toast('已刷新最新状态');
           break;
         case 'copy': {
           const val = btn.getAttribute('data-val') || '';
           const ok = await copyText(val);
+          if(ok) flashCopyBtn(btn);
           toast(ok ? '已复制到剪贴板' : '复制失败，请手动长按选择复制');
           break;
         }
@@ -1723,57 +2133,73 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           break;
 
         case 'vowifi-start':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/vowifi/start');
+          setBtnDone(btn);
           toast('已触发 VoWiFi 握手');
           setTimeout(() => fetchSnapshot(true), 600);
           break;
         case 'vowifi-stop':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/vowifi/stop');
+          setBtnDone(btn);
           toast('已断开 VoWiFi');
           setTimeout(() => fetchSnapshot(true), 500);
           break;
         case 'reader-refresh':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/reader/refresh');
+          setBtnDone(btn);
           toast('正在重新读取读卡器…');
           setTimeout(() => fetchSnapshot(true), 1200);
           break;
         case 'switch-slot':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/slots/switch', { slot_name: btn.getAttribute('data-slot') });
+          setBtnDone(btn);
           toast('已切换读卡器卡槽');
           await fetchSnapshot(true);
           break;
         case 'diag-reset':
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/diagnostics/reset');
+          setBtnDone(btn);
           toast('已重置诊断统计');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
 
         case 'prof-switch': {
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           const iccid = btn.getAttribute('data-iccid');
           const autoVo = btn.getAttribute('data-vo') === '1';
           toast(autoVo ? '正在切卡并拉起 VoWiFi…' : '正在切换 eSIM…');
           await api('POST', '/api/profiles/switch', { iccid, auto_vowifi: autoVo });
+          setBtnDone(btn);
           toast('切卡完成');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
         }
         case 'prof-disable':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/profiles/disable', { iccid: btn.getAttribute('data-iccid') });
+          setBtnDone(btn);
           toast('已停用该 Profile');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
         case 'open-download': openDownloadModal(); break;
         case 'submit-download': {
           const lpa = ($('lpaInput').value || '').trim();
           const cc = ($('lpaCC').value || '').trim();
           if(!lpa){ toast('请先输入 LPA 激活码'); return; }
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/profiles/download', { lpa, confirmation_code: cc });
           closeModal();
           toast('已开始写入 eSIM，实时同步日志中…');
@@ -1786,7 +2212,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         case 'submit-rename': {
           const nickname = ($('renameInput').value || '').trim();
           if(!nickname){ toast('名称不能为空'); return; }
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/profiles/rename', { iccid: btn.getAttribute('data-iccid'), nickname });
           closeModal();
           toast('重命名成功');
@@ -1797,7 +2224,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           openDeleteModal(btn.getAttribute('data-iccid'), btn.getAttribute('data-title'));
           break;
         case 'submit-delete':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/profiles/delete', { iccid: btn.getAttribute('data-iccid') });
           closeModal();
           toast('已永久删除 Profile');
@@ -1948,8 +2376,10 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           break;
 
         case 'sms-filter':
+          captureSegRect('sms');
           STATE.smsFilter = btn.getAttribute('data-val') || 'all';
           renderSMS(false);
+          syncAllIndicators(false);
           break;
         case 'select-peer':
           if($('smsReplyInput') && STATE.selectedPeer){
@@ -1958,6 +2388,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           STATE.selectedPeer = btn.getAttribute('data-peer') || '';
           STATE.mobileThreadOpen = true;
           renderSMS(false);
+          syncAllIndicators(true);
           if($('smsReplyInput')){
             const d = STATE.smsDrafts[STATE.selectedPeer] || '';
             $('smsReplyInput').value = d;
@@ -1967,23 +2398,29 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         case 'sms-back':
           STATE.mobileThreadOpen = false;
           renderSMS(false);
+          syncAllIndicators(true);
           break;
         case 'sms-mark-read':
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/sms/mark-read');
+          setBtnDone(btn);
           toast('已全部标为已读');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
         case 'send-reply': {
           const inp = $('smsReplyInput');
           const text = (inp && inp.value || '').trim();
           const to = btn.getAttribute('data-peer');
           if(!text){ toast('请输入短信内容'); return; }
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/sms/send', { to, text });
           inp.value = '';
           delete STATE.smsDrafts[to];
+          setBtnDone(btn);
           toast('短信已提交发送');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
         }
         case 'open-new-sms': openNewSMSModal(); break;
@@ -1991,7 +2428,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           const to = ($('newSmsTo').value || '').trim();
           const text = ($('newSmsBody').value || '').trim();
           if(!to || !text){ toast('请填写收件人与短信内容'); return; }
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/sms/send', { to, text });
           closeModal();
           STATE.selectedPeer = to;
@@ -2001,31 +2439,39 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         }
 
         case 'calls-subtab':
+          captureSegRect('calls');
           releaseAudioPlayer();
           STATE.callsSubTab = btn.getAttribute('data-val') || 'history';
           renderCalls();
+          syncAllIndicators(false);
           break;
         case 'call-dial': {
           const num = ($('dialNumberInput').value || '').trim();
           if(!num){ toast('请输入拨号号码'); return; }
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/calls/dial', { number: num });
           STATE.dialDraft = '';
+          setBtnDone(btn);
           toast('正在发起 VoWiFi 呼叫…');
           setTimeout(() => fetchSnapshot(true), 800);
           break;
         }
         case 'redial': {
           const num = btn.getAttribute('data-num');
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/calls/dial', { number: num });
+          setBtnDone(btn);
           toast('正在回拨 ' + maskStr(num, 4, 4));
           setTimeout(() => fetchSnapshot(true), 800);
           break;
         }
         case 'call-hangup':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/calls/hangup');
+          setBtnDone(btn);
           toast('已挂断通话');
           setTimeout(() => fetchSnapshot(true), 500);
           break;
@@ -2072,7 +2518,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         }
 
         case 'save-config': {
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           const clearPwdEl = $('cfgS5ClearPwd');
           const payload = {
             expected_policy_key: STATE.editingPolicyKey,
@@ -2097,16 +2544,17 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           if(pwd) payload.socks5_password = pwd;
           await api('POST', '/api/config', payload);
           STATE.configDirty = false;
+          setBtnDone(btn);
           toast('当前卡策略已保存');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 450);
           break;
         }
 
         case 'test-socks5': {
           const host = ($('cfgS5Host') && $('cfgS5Host').value || '').trim();
           if(!host){ toast('请先填写 SOCKS5 代理地址'); return; }
-          btn.disabled = true;
-          btn.textContent = '测试中…';
+          managedBtn = true;
+          setBtnLoading(btn);
           const clearPwdEl = $('cfgS5ClearPwd');
           const res = await api('POST', '/api/config/test-socks5', {
             socks5_host: host,
@@ -2120,39 +2568,49 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
             out.textContent = res.summary || (res.ok ? '连通成功' : '连通失败');
             out.style.color = res.ok ? 'var(--green-text)' : 'var(--red)';
           }
+          if(res.ok) setBtnDone(btn);
+          else resetBtn(btn);
           toast(res.ok ? 'SOCKS5 UDP 连通成功' : 'SOCKS5 UDP 测试失败');
           break;
         }
 
         case 'patrol-start': {
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           const res = await api('POST', '/api/patrol/start');
+          setBtnDone(btn);
           toast(res.message || '已启动多卡巡检');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
         }
         case 'patrol-stop':
-          btn.disabled = true;
+          managedBtn = true;
+          setBtnLoading(btn);
           await api('POST', '/api/patrol/stop');
+          setBtnDone(btn);
           toast('已停止巡检');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 320);
           break;
         case 'log-src':
+          captureSegRect('logs');
           STATE.logSource = btn.getAttribute('data-val') || 'vowifi';
           renderAutomation(false);
+          syncAllIndicators(false);
           break;
         case 'copy-logs': {
           const term = $('logTerm');
           const ok = await copyText(term ? (term.textContent || '') : '');
+          if(ok) flashCopyBtn(btn);
           toast(ok ? '日志已复制' : '复制失败，请手动选择复制');
           break;
         }
       }
     }catch(err){
+      if(managedBtn) resetBtn(btn);
       toast(err.message || '操作失败');
     }finally{
-      if(btn && btn.tagName === 'BUTTON' && document.body.contains(btn)){
-        if(origHTML !== null && (action === 'rec-play' || action === 'test-socks5')){
+      if(!managedBtn && btn && btn.tagName === 'BUTTON' && document.body.contains(btn)){
+        if(origHTML !== null && action === 'rec-play'){
           btn.innerHTML = origHTML;
         }
         if(action !== 'login'){
@@ -2161,6 +2619,129 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       }
     }
   }
+
+  // ==================== LIQUID GLASS SHEEN & DND-KIT POINTER SORT ====================
+  let activeGlassEl = null;
+  document.addEventListener('pointermove', (e) => {
+    const g = e.target && e.target.closest ? e.target.closest('.lg-glass') : null;
+    if(activeGlassEl && activeGlassEl !== g){
+      activeGlassEl.classList.remove('lg-hover');
+      activeGlassEl = null;
+    }
+    if(g && !prefersReducedMotion()){
+      activeGlassEl = g;
+      const r = g.getBoundingClientRect();
+      g.style.setProperty('--gx', (e.clientX - r.left).toFixed(1) + 'px');
+      g.style.setProperty('--gy', (e.clientY - r.top).toFixed(1) + 'px');
+      g.classList.add('lg-hover');
+    }
+  }, { passive: true });
+  document.addEventListener('pointercancel', () => {
+    if(activeGlassEl){ activeGlassEl.classList.remove('lg-hover'); activeGlassEl = null; }
+  });
+
+  // dnd kit inspired vertical pointer sortable with DragOverlay + closestCenter + FLIP settle
+  document.addEventListener('pointerdown', (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest('.drag-handle') : null;
+    if(!handle) return;
+    if(e.pointerType === 'mouse' && e.button !== 0) return;
+    const row = handle.closest('.prof-row');
+    const list = row && row.closest('#esimProfileList');
+    if(!row || !list) return;
+    const allRows = Array.from(list.querySelectorAll('.prof-row'));
+    if(allRows.length <= 1) return;
+
+    e.preventDefault();
+    try{ handle.setPointerCapture(e.pointerId); }catch(_){}
+    STATE.isDragging = true;
+    const startOrder = allRows.map(el => el.getAttribute('data-iccid') || '').join(',');
+    const originRect = row.getBoundingClientRect();
+    const startY = e.clientY;
+    let curDY = 0;
+
+    const overlay = row.cloneNode(true);
+    overlay.classList.add('drag-overlay');
+    overlay.style.left = originRect.left + 'px';
+    overlay.style.top = originRect.top + 'px';
+    overlay.style.width = originRect.width + 'px';
+    overlay.style.transform = 'translate3d(0,0,0) scale(1.018)';
+    document.body.appendChild(overlay);
+
+    list.classList.add('is-dragging-list');
+    row.classList.add('is-drag-ghost');
+
+    const onMove = (ev) => {
+      ev.preventDefault();
+      curDY = ev.clientY - startY;
+      overlay.style.transform = 'translate3d(0,' + curDY.toFixed(1) + 'px,0) scale(1.018)';
+
+      const overlayMid = originRect.top + curDY + originRect.height / 2;
+      const siblings = Array.from(list.querySelectorAll('.prof-row')).filter(el => el !== row);
+      let insertBeforeEl = null;
+      for(const sib of siblings){
+        const r = sib.getBoundingClientRect();
+        if(overlayMid < r.top + r.height / 2){
+          insertBeforeEl = sib;
+          break;
+        }
+      }
+      const needsMove = insertBeforeEl ? (row.nextElementSibling !== insertBeforeEl) : (list.lastElementChild !== row);
+      if(needsMove){
+        const before = flipCapture(siblings);
+        if(insertBeforeEl) list.insertBefore(row, insertBeforeEl);
+        else list.appendChild(row);
+        flipPlay(before, 260, 'var(--ease-spring-soft)');
+      }
+    };
+
+    const finishDrag = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+
+      const finalRect = row.getBoundingClientRect();
+      const targetDY = finalRect.top - originRect.top;
+      const fromDY = curDY;
+
+      const commit = () => {
+        overlay.remove();
+        row.classList.remove('is-drag-ghost');
+        list.classList.remove('is-dragging-list');
+        STATE.isDragging = false;
+        const nextOrder = Array.from(list.querySelectorAll('.prof-row'))
+          .map(el => el.getAttribute('data-iccid') || '')
+          .filter(Boolean);
+        if(nextOrder.join(',') !== startOrder){
+          STATE.esimOrder = nextOrder;
+          try{ localStorage.setItem('simdeck.esimOrder', JSON.stringify(nextOrder)); }catch(_){}
+          toast('已保存卡片排序');
+        }
+      };
+
+      if(prefersReducedMotion()){
+        commit();
+        return;
+      }
+      const startTime = performance.now();
+      const dur = 230;
+      const step = (now) => {
+        const p = Math.min(1, (now - startTime) / dur);
+        const eased = EASE_SPRING_SOFT(p);
+        const y = fromDY + (targetDY - fromDY) * eased;
+        const sc = 1.018 - 0.018 * eased;
+        overlay.style.transform = 'translate3d(0,' + y.toFixed(2) + 'px,0) scale(' + sc.toFixed(4) + ')';
+        if(p < 1) requestAnimationFrame(step);
+        else commit();
+      };
+      requestAnimationFrame(step);
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+  });
+
+  window.addEventListener('resize', () => syncAllIndicators(true));
 
   document.addEventListener('mousedown', (e) => {
     STATE.backdropMouseDown = (e.target === $('modalBackdrop'));

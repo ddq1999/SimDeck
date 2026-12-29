@@ -26,6 +26,7 @@ struct CardsListView: View {
     @State private var activeGroup: String = ""
     @State private var sortOption: CardSortOption = .expirySoonest
     @State private var copiedToast: String?
+    @Namespace private var groupPillNS
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var iconStore = CarrierIconStore.shared
     @ObservedObject private var visualStore = CardVisualStore.shared
@@ -288,6 +289,9 @@ struct CardsListView: View {
                                     .contextMenu { cardContextMenu(for: card) }
                                 }
                             }
+                            .animation(SimDeckMotion.springSoft, value: activeFilter)
+                            .animation(SimDeckMotion.springSoft, value: activeGroup)
+                            .animation(SimDeckMotion.springSoft, value: sortOption)
                         }
 
                         recentActivityCard
@@ -302,10 +306,11 @@ struct CardsListView: View {
         HStack {
             Text(activeFilter == .all ? "全部卡片 (\(visibleCount))" : "筛选结果 (\(visibleCount))")
                 .font(.subheadline.weight(.semibold))
+                .simDeckNumericFlow(value: visibleCount)
                 .foregroundStyle(.secondary)
             if activeFilter != .all || !activeGroup.isEmpty {
                 Button("清除筛选") {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(SimDeckMotion.springSoft) {
                         activeFilter = .all
                         activeGroup = ""
                     }
@@ -316,7 +321,7 @@ struct CardsListView: View {
             Menu {
                 ForEach(CardSortOption.allCases) { opt in
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withAnimation(SimDeckMotion.springSoft) {
                             sortOption = opt
                         }
                     } label: {
@@ -407,20 +412,25 @@ struct CardsListView: View {
         }
     }
 
-    @ViewBuilder
     private var copiedToastOverlay: some View {
-        if let toast = copiedToast {
-            Text(toast)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
+        ZStack {
+            if let toast = copiedToast {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                    Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Color.black.opacity(0.82))
-                .clipShape(Capsule())
+                .simDeckGlass(cornerRadius: 999)
                 .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .animation(.spring(response: 0.25, dampingFraction: 0.8), value: copiedToast)
+                .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
+            }
         }
+        .animation(SimDeckMotion.springSoft, value: copiedToast)
     }
 
     private var trailingToolbarButtons: some View {
@@ -542,7 +552,7 @@ struct CardsListView: View {
     private func groupPill(title: String, value: String) -> some View {
         let isSelected = activeGroup == value
         return Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
+            withAnimation(SimDeckMotion.springSoft) {
                 activeGroup = value
             }
         } label: {
@@ -551,10 +561,18 @@ struct CardsListView: View {
                 .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
-                .clipShape(Capsule())
+                .background {
+                    if isSelected {
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .matchedGeometryEffect(id: "activeGroupPill", in: groupPillNS)
+                    } else {
+                        Capsule()
+                            .fill(Color(.secondarySystemGroupedBackground))
+                    }
+                }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SimDeckPressButtonStyle(scale: 0.95))
     }
 
     private var summaryStrip: some View {
@@ -571,13 +589,14 @@ struct CardsListView: View {
     private func summaryMetric(title: String, value: String, color: Color, filter: CardFilter) -> some View {
         let isActive = activeFilter == filter
         return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+            withAnimation(SimDeckMotion.springSoft) {
                 activeFilter = (activeFilter == filter && filter != .all) ? .all : filter
             }
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(value)
-                    .font(.title3.weight(.bold).monospacedDigit())
+                    .font(.title3.weight(.bold))
+                    .simDeckNumericFlow(value: value)
                     .foregroundStyle(color)
                 Text(title)
                     .font(.caption2)

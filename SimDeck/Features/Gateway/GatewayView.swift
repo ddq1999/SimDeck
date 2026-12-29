@@ -72,7 +72,8 @@ struct GatewayView: View {
                             Spacer()
                             SimDeckStatusPill(
                                 title: localTLS.mode.shortBadge,
-                                color: localTLS.mode == .off ? .orange : .green
+                                color: localTLS.mode == .off ? .orange : .green,
+                                isPulsing: localServer.isRunning && localTLS.mode != .off
                             )
                         }
                     }
@@ -84,24 +85,24 @@ struct GatewayView: View {
                                     .font(.caption.monospaced())
                                     .textSelection(.enabled)
                                 Spacer()
-                                Button("复制") {
-                                    UIPasteboard.general.string = localServer.primaryURLString
+                                SimDeckCopyButton(
+                                    textToCopy: localServer.primaryURLString,
+                                    label: "复制"
+                                ) {
                                     showBanner("已复制局域网地址")
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
                             }
                             HStack {
                                 Text("Token：\(localServer.accessToken.prefix(6))••••\(localServer.accessToken.suffix(6))")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Button("复制 Token") {
-                                    UIPasteboard.general.string = localServer.accessToken
+                                SimDeckCopyButton(
+                                    textToCopy: localServer.accessToken,
+                                    label: "复制 Token"
+                                ) {
                                     showBanner("已复制 Bearer Token（请妥善保管）")
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
                                 Button("重置") {
                                     showRotateTokenConfirm = true
                                 }
@@ -110,8 +111,10 @@ struct GatewayView: View {
                             }
                             HStack(spacing: 12) {
                                 Text("已处理请求：\(localServer.requestCount)")
+                                    .simDeckNumericFlow(value: localServer.requestCount)
                                 if localServer.blockedAuthCount > 0 {
                                     Text("已拦截未授权：\(localServer.blockedAuthCount)")
+                                        .simDeckNumericFlow(value: localServer.blockedAuthCount)
                                         .foregroundStyle(.orange)
                                 }
                                 if localServer.lockedIPCount > 0 {
@@ -130,6 +133,7 @@ struct GatewayView: View {
                             .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 2)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     if let copiedBanner {
@@ -259,6 +263,7 @@ struct GatewayView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .animation(SimDeckMotion.springSoft, value: localServer.isRunning)
             .navigationTitle("网关")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

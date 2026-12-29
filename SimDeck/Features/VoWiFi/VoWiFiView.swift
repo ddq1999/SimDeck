@@ -62,6 +62,7 @@ struct VoWiFiView: View {
                                                     .frame(width: max(2, rawWidths[idx] * scale))
                                             }
                                         }
+                                        .animation(SimDeckMotion.outExpo, value: recent.count)
                                     }
                                     .frame(height: 10)
                                     .clipped()
@@ -159,6 +160,8 @@ struct VoWiFiView: View {
                             Spacer()
                         }
                         .padding(.vertical, 4)
+                        .animation(SimDeckMotion.springSoft, value: voWiFiManager.isRunning)
+                        .animation(SimDeckMotion.springSoft, value: voWiFiManager.isReady)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(voWiFiManager.isToggleOn ? .red : .accentColor)
@@ -206,10 +209,8 @@ struct VoWiFiView: View {
                         HStack {
                             Text("开启过程日志 (\(voWiFiManager.logs.count))")
                             Spacer()
-                            Button("复制") {
-                                UIPasteboard.general.string = voWiFiManager.formattedLogs()
-                            }
-                            .font(.caption)
+                            SimDeckCopyButton(textToCopy: voWiFiManager.formattedLogs(), label: "复制")
+                                .textCase(nil)
                             Button("清空") {
                                 voWiFiManager.clearLogs()
                             }
@@ -243,11 +244,13 @@ struct VoWiFiView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Text(value)
-                .font(.subheadline.weight(.bold).monospacedDigit())
+                .font(.subheadline.weight(.bold))
+                .simDeckNumericFlow(value: value)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Text(sub)
-                .font(.system(size: 10).monospacedDigit())
+                .font(.system(size: 10))
+                .simDeckNumericFlow(value: sub)
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
         }
