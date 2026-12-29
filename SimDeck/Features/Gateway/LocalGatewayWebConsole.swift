@@ -1,289 +1,294 @@
 import Foundation
 
-/// Single-page, zero-dependency, VoHive 2-inspired responsive Web Console for SimDeck Local Gateway.
+/// Single-page, zero-dependency, minimalist responsive Web Console for SimDeck Local Gateway.
 /// Adapts across PC (>=1024px sidebar), iPad (768-1023px glass header), and iPhone (<768px floating bottom pill).
 enum LocalGatewayWebConsole {
     static let html: String = #"""
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f4f6fb">
-<title>SimDeck Web 控制台</title>
+<meta name="theme-color" content="#f5f6f8">
+<title>SimDeck 控制台</title>
 <style>
 :root{
-  --bg:#f4f6fb;
+  --bg:#f5f6f8;
   --surface:#ffffff;
-  --surface-2:#f8fafd;
-  --surface-3:#eef2f9;
-  --border:#e5e9f2;
-  --border-strong:#d4dce9;
-  --text:#111827;
-  --text-2:#4b5563;
-  --muted:#7c8596;
-  --accent:#4f46e5;
-  --accent-soft:#eef2ff;
-  --accent-text:#4338ca;
+  --surface-2:#f8f9fb;
+  --surface-3:#eff1f5;
+  --border:#e8ebf0;
+  --border-strong:#d6dbe4;
+  --text:#18181b;
+  --text-2:#52525b;
+  --muted:#8a909e;
+  --ink:#18181b;
+  --ink-text:#ffffff;
+  --accent:#2563eb;
+  --accent-soft:#eff4ff;
+  --accent-text:#1d4ed8;
   --green:#16a34a;
-  --green-soft:#dcfce7;
+  --green-soft:#eefbf3;
   --green-text:#15803d;
-  --amber:#d97706;
-  --amber-soft:#fef3c7;
+  --amber:#b45309;
+  --amber-soft:#fef7e6;
   --red:#dc2626;
-  --red-soft:#fee2e2;
-  --shadow:0 2px 10px rgba(15,23,42,.04),0 1px 2px rgba(15,23,42,.03);
-  --shadow-lg:0 12px 32px rgba(15,23,42,.12);
-  --glass:rgba(255,255,255,.86);
-  --term-bg:#0f172a;
-  --term-text:#cbd5e1;
-  --radius:16px;
-  --radius-sm:10px;
+  --red-soft:#fef2f2;
+  --shadow:0 1px 2px rgba(15,23,42,.04);
+  --shadow-lg:0 10px 28px rgba(15,23,42,.10);
+  --glass:rgba(255,255,255,.88);
+  --term-bg:#111318;
+  --term-text:#d1d5db;
+  --radius:14px;
 }
 html[data-theme="dark"]{
-  --bg:#0e1015;
-  --surface:#161922;
-  --surface-2:#1c202c;
-  --surface-3:#242938;
-  --border:#252a38;
-  --border-strong:#32394c;
-  --text:#f3f4f6;
-  --text-2:#c7cdd8;
-  --muted:#8b93a7;
-  --accent:#6366f1;
-  --accent-soft:rgba(99,102,241,.16);
-  --accent-text:#a5b4fc;
+  --bg:#0d0f14;
+  --surface:#151821;
+  --surface-2:#1b1f2a;
+  --surface-3:#232836;
+  --border:#252a36;
+  --border-strong:#343b4d;
+  --text:#f4f4f5;
+  --text-2:#b4bac8;
+  --muted:#7d8596;
+  --ink:#f4f4f5;
+  --ink-text:#111318;
+  --accent:#60a5fa;
+  --accent-soft:rgba(96,165,250,.14);
+  --accent-text:#93c5fd;
   --green:#22c55e;
-  --green-soft:rgba(34,197,94,.16);
+  --green-soft:rgba(34,197,94,.13);
   --green-text:#4ade80;
   --amber:#f59e0b;
-  --amber-soft:rgba(245,158,11,.16);
+  --amber-soft:rgba(245,158,11,.14);
   --red:#f87171;
-  --red-soft:rgba(248,113,113,.16);
-  --shadow:0 2px 12px rgba(0,0,0,.28);
-  --shadow-lg:0 16px 40px rgba(0,0,0,.55);
-  --glass:rgba(22,25,34,.88);
-  --term-bg:#090b10;
+  --red-soft:rgba(248,113,113,.13);
+  --shadow:0 1px 3px rgba(0,0,0,.30);
+  --shadow-lg:0 14px 36px rgba(0,0,0,.55);
+  --glass:rgba(21,24,33,.88);
+  --term-bg:#090b0f;
   --term-text:#cbd5e1;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45;min-height:100%}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45;min-height:100%;-webkit-font-smoothing:antialiased}
 button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
 .hidden{display:none!important}
+.ico{width:16px;height:16px;display:inline-block;vertical-align:-3px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.ico-sm{width:14px;height:14px;vertical-align:-2px}
+.ico-lg{width:19px;height:19px}
 
 /* Login Screen */
 .login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
-.login-card{width:100%;max-width:420px;background:var(--surface);border:1px solid var(--border);border-radius:22px;padding:28px 24px;box-shadow:var(--shadow-lg)}
-.login-logo{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,#4f46e5,#0ea5e9);display:flex;align-items:center;justify-content:center;color:#fff;font-size:22px;font-weight:700;margin-bottom:14px}
-.login-title{font-size:22px;font-weight:700;margin:0 0 6px}
+.login-card{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:28px 24px;box-shadow:var(--shadow-lg)}
+.login-logo{width:44px;height:44px;border-radius:12px;background:var(--ink);color:var(--ink-text);display:flex;align-items:center;justify-content:center;margin-bottom:14px}
+.login-title{font-size:20px;font-weight:700;letter-spacing:-.3px;margin:0 0 6px}
 .login-sub{color:var(--muted);font-size:13px;margin:0 0 20px}
 
 /* Form Controls */
 .field{margin-bottom:14px}
 .field label{display:block;font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:6px}
-.input,.select,.textarea{width:100%;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:10px 12px;outline:none;transition:border-color .15s,box-shadow .15s}
-.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.input,.select,.textarea{width:100%;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:9px 12px;outline:none;transition:border-color .15s,box-shadow .15s}
+.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);background:var(--surface)}
 .textarea{resize:vertical;min-height:76px}
 .hint{font-size:11.5px;color:var(--muted);margin-top:4px}
 .check-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;margin-bottom:10px}
 .check-row label{margin:0;font-size:13px;font-weight:500;color:var(--text);cursor:pointer}
-.switch{position:relative;width:42px;height:24px;flex:0 0 auto}
+.switch{position:relative;width:40px;height:22px;flex:0 0 auto}
 .switch input{opacity:0;width:0;height:0}
-.slider{position:absolute;inset:0;background:var(--border-strong);border-radius:999px;cursor:pointer;transition:.2s}
-.slider:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.2)}
-.switch input:checked+.slider{background:var(--accent)}
+.slider{position:absolute;inset:0;background:var(--border-strong);border-radius:999px;cursor:pointer;transition:.18s}
+.slider:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.18s;box-shadow:0 1px 2px rgba(0,0,0,.18)}
+.switch input:checked+.slider{background:var(--ink)}
 .switch input:checked+.slider:before{transform:translateX(18px)}
 
-/* Buttons */
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:10px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;transition:all .15s;white-space:nowrap}
+/* Minimalist Buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:9px;padding:7px 13px;font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s,transform .08s;white-space:nowrap}
 .btn:hover{background:var(--surface-2);border-color:var(--border-strong)}
 .btn:active{transform:scale(.98)}
-.btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
-.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.btn-primary:hover{filter:brightness(1.06);background:var(--accent);border-color:var(--accent)}
-.btn-soft{background:var(--accent-soft);border-color:transparent;color:var(--accent-text)}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+.btn-primary{background:var(--ink);border-color:var(--ink);color:var(--ink-text);font-weight:600}
+.btn-primary:hover{opacity:.9;background:var(--ink);border-color:var(--ink)}
+.btn-soft{background:var(--accent-soft);border-color:transparent;color:var(--accent-text);font-weight:600}
 .btn-soft:hover{filter:brightness(.97)}
-.btn-green{background:var(--green);border-color:var(--green);color:#fff}
-.btn-green-soft{background:var(--green-soft);border-color:transparent;color:var(--green-text)}
-.btn-danger{background:var(--red);border-color:var(--red);color:#fff}
-.btn-danger-soft{background:var(--red-soft);border-color:transparent;color:var(--red)}
-.btn-sm{padding:6px 10px;font-size:12px;border-radius:8px}
-.btn-xs{padding:4px 8px;font-size:11.5px;border-radius:7px}
-.btn-icon{width:34px;height:34px;padding:0;border-radius:10px}
+.btn-green{background:var(--green);border-color:var(--green);color:#fff;font-weight:600}
+.btn-green-soft{background:var(--green-soft);border-color:transparent;color:var(--green-text);font-weight:600}
+.btn-danger{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
+.btn-danger-soft{background:transparent;border-color:var(--border);color:var(--red)}
+.btn-danger-soft:hover{background:var(--red-soft);border-color:transparent}
+.btn-sm{padding:6px 11px;font-size:12.5px;border-radius:8px}
+.btn-xs{padding:4px 9px;font-size:12px;border-radius:7px}
+.btn-icon{width:34px;height:34px;padding:0;border-radius:9px;color:var(--text-2)}
 .btn-block{width:100%}
 
 /* Pills & Badges */
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:var(--surface-3);color:var(--text-2);white-space:nowrap}
-.pill.green{background:var(--green-soft);color:var(--green-text)}
-.pill.amber{background:var(--amber-soft);color:var(--amber)}
-.pill.red{background:var(--red-soft);color:var(--red)}
-.pill.indigo{background:var(--accent-soft);color:var(--accent-text)}
-.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
-.badge{min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--red);color:#fff;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:500;background:var(--surface-3);color:var(--text-2);white-space:nowrap}
+.pill.green{background:var(--green-soft);color:var(--green-text);font-weight:600}
+.pill.amber{background:var(--amber-soft);color:var(--amber);font-weight:600}
+.pill.red{background:var(--red-soft);color:var(--red);font-weight:600}
+.pill.blue{background:var(--accent-soft);color:var(--accent-text);font-weight:600}
+.dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}
+.badge{min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:var(--red);color:#fff;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
 
-/* App Shell Layout: PC Sidebar / iPad Top Bar / iPhone Bottom Floating Pill */
+/* App Shell Layout */
 .shell{display:flex;min-height:100vh}
-.sidebar{width:252px;flex:0 0 252px;background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;position:sticky;top:0;height:100vh;padding:18px 14px}
-.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px}
-.brand-mark{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#4f46e5,#0ea5e9);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px}
-.brand-title{font-size:16px;font-weight:800;letter-spacing:-.2px}
+.sidebar{width:244px;flex:0 0 244px;background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;position:sticky;top:0;height:100vh;padding:18px 12px}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 16px}
+.brand-mark{width:32px;height:32px;border-radius:9px;background:var(--ink);color:var(--ink-text);display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+.brand-title{font-size:15.5px;font-weight:700;letter-spacing:-.2px}
 .brand-sub{font-size:11px;color:var(--muted)}
-.dev-box{background:var(--surface-2);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:14px}
-.dev-box-label{font-size:11px;font-weight:700;color:var(--muted);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
-.dev-name{font-size:13.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dev-meta{font-size:11.5px;color:var(--muted);margin-top:3px;display:flex;align-items:center;gap:6px}
-.nav-list{display:flex;flex-direction:column;gap:4px;flex:1;overflow-y:auto}
-.nav-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:11px;border:none;background:transparent;color:var(--text-2);font-weight:600;font-size:13.5px;cursor:pointer;text-align:left;transition:all .15s}
+.dev-box{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:11px 12px;margin-bottom:14px}
+.dev-box-label{font-size:11px;font-weight:600;color:var(--muted);margin-bottom:5px;display:flex;justify-content:space-between;align-items:center}
+.dev-name{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-meta{font-size:11.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav-list{display:flex;flex-direction:column;gap:2px;flex:1;overflow-y:auto}
+.nav-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;border:none;background:transparent;color:var(--text-2);font-weight:500;font-size:13.5px;cursor:pointer;text-align:left;transition:background .12s,color .12s}
 .nav-item:hover{background:var(--surface-2);color:var(--text)}
-.nav-item.active{background:var(--accent-soft);color:var(--accent-text)}
-.nav-left{display:flex;align-items:center;gap:10px}
-.nav-ico{font-size:16px;width:20px;text-align:center}
+.nav-item.active{background:var(--surface-3);color:var(--text);font-weight:600}
+.nav-left{display:flex;align-items:center;gap:9px}
 .sidebar-foot{border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px}
 .tool-row{display:flex;align-items:center;gap:6px}
 
 /* Top Bar (iPad & iPhone) */
-.topbar{display:none;position:sticky;top:0;z-index:40;background:var(--glass);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--border);padding:10px 16px}
+.topbar{display:none;position:sticky;top:0;z-index:40;background:var(--glass);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--border);padding:10px 14px}
 .topbar-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ipad-tabs{display:none;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
 .ipad-tabs::-webkit-scrollbar{display:none}
-.tab-chip{padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
-.tab-chip.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.tab-chip{padding:6px 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);font-size:12.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.tab-chip.active{background:var(--ink);border-color:var(--ink);color:var(--ink-text);font-weight:600}
 
 /* Main Workspace */
-.main{flex:1;min-width:0;padding:22px 24px 36px;max-width:1360px;margin:0 auto;width:100%}
+.main{flex:1;min-width:0;padding:22px 26px 36px;max-width:1320px;margin:0 auto;width:100%}
 .page-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
-.page-title-wrap{display:flex;align-items:center;gap:12px;min-width:0}
-.page-title{font-size:20px;font-weight:800;margin:0;letter-spacing:-.3px}
+.page-title{font-size:19px;font-weight:700;margin:0;letter-spacing:-.3px}
 .page-sub{font-size:12.5px;color:var(--muted);margin-top:2px}
 .head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* Cards & Grids */
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow)}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
-.card-title{font-size:14.5px;font-weight:700;display:flex;align-items:center;gap:7px;margin:0}
-.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
-.grid-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-.stack{display:flex;flex-direction:column;gap:16px}
-.ro-banner{background:var(--amber-soft);color:var(--amber);border:1px solid rgba(217,119,6,.22);border-radius:12px;padding:10px 14px;font-size:12.5px;font-weight:600;display:flex;align-items:center;gap:8px;margin-bottom:14px}
+.card-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:7px;margin:0;color:var(--text)}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.grid-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.stack{display:flex;flex-direction:column;gap:14px}
+.ro-banner{background:var(--surface);color:var(--text-2);border:1px solid var(--border);border-left:3px solid var(--amber);border-radius:10px;padding:9px 13px;font-size:12.5px;display:flex;align-items:center;gap:8px;margin-bottom:14px}
 
-/* VoHive 2 IMS Hero Stepper */
-.ims-title{font-size:22px;font-weight:800;letter-spacing:-.4px;margin:0 0 4px}
+/* IMS Hero Stepper */
+.ims-title{font-size:21px;font-weight:700;letter-spacing:-.4px;margin:0 0 4px}
 .ims-sub{font-size:12.5px;color:var(--muted);margin-bottom:16px}
 .stepper{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;position:relative;margin:14px 0 18px}
 .step-item{display:flex;flex-direction:column;align-items:center;position:relative;z-index:1}
-.step-line{position:absolute;top:13px;left:50%;right:-50%;height:2px;background:var(--border-strong);z-index:0}
+.step-line{position:absolute;top:12px;left:50%;right:-50%;height:1.5px;background:var(--border-strong);z-index:0}
 .step-item:last-child .step-line{display:none}
 .step-item.done .step-line{background:var(--green)}
-.step-dot{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;background:var(--surface-3);color:var(--muted);border:2px solid var(--border-strong);position:relative;z-index:1}
+.step-dot{width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;background:var(--surface-3);color:var(--muted);border:1.5px solid var(--border-strong);position:relative;z-index:1}
 .step-item.done .step-dot{background:var(--green);border-color:var(--green);color:#fff}
 .step-item.active .step-dot{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 0 0 4px var(--accent-soft)}
 .step-item.fail .step-dot{background:var(--red);border-color:var(--red);color:#fff}
-.step-lbl{font-size:11.5px;font-weight:600;color:var(--muted);margin-top:6px;text-align:center}
+.step-lbl{font-size:11.5px;font-weight:500;color:var(--muted);margin-top:6px;text-align:center}
 .step-item.done .step-lbl,.step-item.active .step-lbl{color:var(--text)}
 .step-item.fail .step-lbl{color:var(--red)}
 .cap-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:12px;border-top:1px solid var(--border);flex-wrap:wrap}
-.cap-item{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-2)}
-.cap-ok{color:var(--green-text);font-weight:700}
-.cap-no{color:var(--muted);font-weight:600}
+.cap-item{display:flex;align-items:center;gap:5px;font-size:12.5px;color:var(--text-2)}
+.cap-ok{color:var(--green-text);font-weight:600}
+.cap-no{color:var(--muted)}
 
 /* KV Rows & Storage Bar */
-.kv{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px}
+.kv{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7.5px 0;border-bottom:1px solid var(--border);font-size:13px}
 .kv:last-child{border-bottom:none}
 .kv-k{color:var(--muted);flex:0 0 auto}
-.kv-v{font-weight:600;text-align:right;word-break:break-all;display:flex;align-items:center;gap:6px}
-.bar-track{height:8px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:6px}
-.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),#0ea5e9)}
+.kv-v{font-weight:500;text-align:right;word-break:break-all;display:flex;align-items:center;gap:5px}
+.bar-track{height:6px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:6px}
+.bar-fill{height:100%;border-radius:999px;background:var(--ink)}
 
 /* Diagnostics KPI & Timeline */
-.kpi{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
-.kpi-val{font-size:20px;font-weight:800;letter-spacing:-.3px}
-.kpi-lbl{font-size:11.5px;color:var(--muted);margin-top:3px}
-.timeline-bar{display:flex;height:14px;border-radius:999px;overflow:hidden;background:var(--surface-3);gap:1px;margin:12px 0 8px}
+.kpi{background:var(--surface-2);border:1px solid var(--border);border-radius:11px;padding:12px 13px}
+.kpi-val{font-size:19px;font-weight:700;letter-spacing:-.3px}
+.kpi-lbl{font-size:11.5px;color:var(--muted);margin-top:2px}
+.timeline-bar{display:flex;height:11px;border-radius:999px;overflow:hidden;background:var(--surface-3);gap:1px;margin:12px 0 8px}
 .tl-seg{height:100%;min-width:4px;transition:opacity .15s}
-.tl-seg:hover{opacity:.82}
+.tl-seg:hover{opacity:.8}
 .tl-seg.registered{background:var(--green)}
 .tl-seg.connecting,.tl-seg.reconnecting{background:var(--amber)}
-.tl-seg.disconnected{background:#94a3b8}
+.tl-seg.disconnected{background:#cbd5e1}
+html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
 .tl-legend{display:flex;align-items:center;gap:14px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
-.tl-events{margin-top:12px;display:flex;flex-direction:column;gap:6px}
+.tl-events{margin-top:10px;display:flex;flex-direction:column;gap:5px}
 .tl-evt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:9px;background:var(--surface-2);font-size:12px}
 
-/* eSIM Profile List (VoHive 2 dense row style) */
-.profile-list{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:14px;overflow:hidden;background:var(--surface)}
-.prof-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border);transition:background .12s}
+/* eSIM Profile List */
+.profile-list{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;background:var(--surface);box-shadow:var(--shadow)}
+.prof-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 15px;border-bottom:1px solid var(--border);transition:background .12s}
 .prof-row:last-child{border-bottom:none}
 .prof-row:hover{background:var(--surface-2)}
-.prof-row.enabled{background:linear-gradient(90deg,rgba(22,163,74,.05),transparent 55%)}
+.prof-row.enabled{background:linear-gradient(90deg,rgba(22,163,74,.04),transparent 50%)}
 .prof-info{min-width:0;flex:1}
 .prof-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.prof-name{font-size:14px;font-weight:700}
+.prof-name{font-size:14px;font-weight:600}
 .prof-meta{font-size:12px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .prof-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-.copy-btn{border:none;background:transparent;color:var(--muted);cursor:pointer;padding:2px 5px;border-radius:6px;font-size:12px}
+.copy-btn{border:none;background:transparent;color:var(--muted);cursor:pointer;padding:2px 4px;border-radius:6px;display:inline-flex;align-items:center}
 .copy-btn:hover{background:var(--surface-3);color:var(--text)}
 
 /* SMS Dual Pane */
-.sms-shell{display:grid;grid-template-columns:320px minmax(0,1fr);border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);overflow:hidden;min-height:560px;max-height:74vh;box-shadow:var(--shadow)}
+.sms-shell{display:grid;grid-template-columns:310px minmax(0,1fr);border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);overflow:hidden;min-height:560px;max-height:74vh;box-shadow:var(--shadow)}
 .sms-left{border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
-.sms-left-top{padding:12px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
-.seg-tabs{display:flex;background:var(--surface-3);padding:3px;border-radius:9px;gap:3px}
-.seg-btn{flex:1;border:none;background:transparent;border-radius:7px;padding:6px 8px;font-size:12px;font-weight:600;color:var(--text-2);cursor:pointer}
-.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.sms-left-top{padding:11px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
+.seg-tabs{display:flex;background:var(--surface-3);padding:3px;border-radius:9px;gap:2px}
+.seg-btn{flex:1;border:none;background:transparent;border-radius:7px;padding:5px 8px;font-size:12px;font-weight:500;color:var(--text-2);cursor:pointer}
+.seg-btn.active{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.07)}
 .conv-list{flex:1;overflow-y:auto}
-.conv-item{padding:12px 14px;border-bottom:1px solid var(--border);cursor:pointer;transition:background .12s}
+.conv-item{padding:11px 14px;border-bottom:1px solid var(--border);cursor:pointer;transition:background .12s}
 .conv-item:hover{background:var(--surface-2)}
-.conv-item.active{background:var(--accent-soft)}
+.conv-item.active{background:var(--surface-3)}
 .conv-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.conv-peer{font-weight:700;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv-peer{font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .conv-time{font-size:11px;color:var(--muted);flex:0 0 auto}
-.conv-preview{font-size:12px;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv-preview{font-size:12px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sms-right{display:flex;flex-direction:column;min-height:0;background:var(--surface-2)}
-.sms-right-head{padding:12px 16px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.sms-right-head{padding:11px 16px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px}
 .sms-back{display:none}
-.msg-scroll{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg-scroll{flex:1;overflow-y:auto;padding:15px;display:flex;flex-direction:column;gap:10px}
 .bubble-row{display:flex;flex-direction:column;max-width:82%}
 .bubble-row.in{align-self:flex-start}
 .bubble-row.out{align-self:flex-end;align-items:flex-end}
-.bubble{padding:10px 13px;border-radius:14px;font-size:13.5px;line-height:1.5;word-break:break-word;white-space:pre-wrap;background:var(--surface);border:1px solid var(--border)}
-.bubble-row.out .bubble{background:var(--accent);border-color:var(--accent);color:#fff}
+.bubble{padding:10px 13px;border-radius:13px;font-size:13.5px;line-height:1.5;word-break:break-word;white-space:pre-wrap;background:var(--surface);border:1px solid var(--border)}
+.bubble-row.out .bubble{background:var(--ink);border-color:var(--ink);color:var(--ink-text)}
 .bubble-foot{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:11px;color:var(--muted)}
-.sms-compose{padding:12px;background:var(--surface);border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px}
+.sms-compose{padding:11px;background:var(--surface);border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px}
 .compose-row{display:flex;gap:8px;align-items:flex-end}
 .compose-meta{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
 
 /* Calls & Recordings */
 .dial-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.call-live{background:var(--green-soft);border:1px solid rgba(22,163,74,.28);border-radius:14px;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.rec-card{background:var(--surface-2);border:1px solid var(--border);border-radius:13px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.call-live{background:var(--green-soft);border:1px solid rgba(22,163,74,.25);border-radius:13px;padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.rec-card{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
 .rec-audio{width:100%;height:36px}
-.rec-text{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:8px 10px;font-size:12.5px;color:var(--text-2);white-space:pre-wrap}
+.rec-text{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--text-2);white-space:pre-wrap}
 
 /* Logs Terminal */
-.terminal{background:var(--term-bg);color:var(--term-text);border-radius:13px;padding:14px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;max-height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.terminal{background:var(--term-bg);color:var(--term-text);border-radius:11px;padding:13px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.55;max-height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 
 /* Modal */
-.modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.52);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px}
-.modal{width:100%;max-width:520px;max-height:88vh;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:20px;box-shadow:var(--shadow-lg)}
+.modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.42);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px}
+.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:20px;box-shadow:var(--shadow-lg)}
 .modal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
-.modal-title{font-size:16px;font-weight:800;margin:0}
+.modal-title{font-size:15.5px;font-weight:700;margin:0}
 .modal-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 
-/* Mobile Floating Bottom Tab Bar (VoHive 2 style) */
-.mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;background:var(--glass);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--border);border-radius:999px;padding:5px 7px;box-shadow:var(--shadow-lg);gap:2px;max-width:calc(100vw - 20px)}
-.mnav-btn{border:none;background:transparent;color:var(--text-2);border-radius:999px;padding:7px 12px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10.5px;font-weight:700;cursor:pointer;position:relative;min-width:58px}
-.mnav-btn.active{background:var(--accent-soft);color:var(--accent-text)}
-.mnav-ico{font-size:16px;line-height:1}
-.mnav-dot{position:absolute;top:4px;right:12px;width:7px;height:7px;border-radius:50%;background:var(--red)}
+/* Mobile Floating Bottom Tab Bar (Minimalist Glass Pill) */
+.mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;background:var(--glass);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:999px;padding:5px 6px;box-shadow:var(--shadow-lg);gap:2px;max-width:calc(100vw - 20px)}
+.mnav-btn{border:none;background:transparent;color:var(--muted);border-radius:999px;padding:6px 12px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:600;cursor:pointer;position:relative;min-width:58px;transition:background .12s,color .12s}
+.mnav-btn.active{background:var(--surface-3);color:var(--text)}
+.mnav-dot{position:absolute;top:5px;right:13px;width:6px;height:6px;border-radius:50%;background:var(--red)}
 
 /* Toast */
-.toast{position:fixed;top:18px;left:50%;transform:translateX(-50%) translateY(-16px);opacity:0;pointer-events:none;z-index:200;background:#111827;color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;font-weight:600;box-shadow:var(--shadow-lg);transition:all .2s}
+.toast{position:fixed;top:16px;left:50%;transform:translateX(-50%) translateY(-14px);opacity:0;pointer-events:none;z-index:200;background:var(--ink);color:var(--ink-text);padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-lg);transition:all .18s}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
 .empty{text-align:center;color:var(--muted);padding:34px 16px;font-size:13px}
 
-/* Responsive Breakpoints: iPad (<=1023px) & iPhone (<=767px) */
+/* Responsive Breakpoints */
 @media (max-width:1023px){
   .shell{flex-direction:column}
   .sidebar{display:none}
@@ -291,7 +296,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
   .ipad-tabs{display:flex}
   .main{padding:16px 16px 32px}
   .grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .sms-shell{grid-template-columns:270px minmax(0,1fr)}
+  .sms-shell{grid-template-columns:265px minmax(0,1fr)}
 }
 @media (max-width:767px){
   .ipad-tabs{display:none}
@@ -299,8 +304,8 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
   .main{padding:12px 12px calc(92px + env(safe-area-inset-bottom))}
   .grid-2{grid-template-columns:1fr}
   .grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .card{padding:14px;border-radius:14px}
-  .ims-title{font-size:19px}
+  .card{padding:14px}
+  .ims-title{font-size:18.5px}
   .prof-row{flex-direction:column;align-items:stretch;gap:10px}
   .prof-acts{justify-content:flex-start}
   .sms-shell{grid-template-columns:1fr;max-height:none;min-height:66vh}
@@ -312,15 +317,17 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 }
 </style>
 </head>
-<body>
+<body class="notranslate" translate="no">
 <div id="toast" class="toast"></div>
 
 <!-- Login Screen -->
 <div id="loginView" class="login-wrap">
   <div class="login-card">
-    <div class="login-logo">SD</div>
-    <h1 class="login-title">SimDeck Web 控制台</h1>
-    <p class="login-sub">请输入 iPad 端「局域网安全网关」中的 256 位访问令牌（Bearer Token）登录。</p>
+    <div class="login-logo">
+      <svg class="ico ico-lg" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M9 7h6M9 12h6M9 17h3"/></svg>
+    </div>
+    <h1 class="login-title">SimDeck 控制台</h1>
+    <p class="login-sub">请输入 iPad 端「局域网安全网关」中的 256 位访问令牌登录。</p>
     <div class="field">
       <label for="tokenInput">访问令牌</label>
       <input id="tokenInput" class="input mono" type="password" placeholder="粘贴访问令牌…" autocomplete="current-password">
@@ -339,35 +346,37 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
   <!-- PC Left Sidebar -->
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-mark">SD</div>
+      <div class="brand-mark">
+        <svg class="ico" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M9 7h6M9 12h6M9 17h3"/></svg>
+      </div>
       <div>
         <div class="brand-title">SimDeck</div>
         <div class="brand-sub" id="sbVersion">Web Console</div>
       </div>
     </div>
 
-    <div class="dev-box" id="sbDeviceBox">
+    <div class="dev-box">
       <div class="dev-box-label">
         <span>当前设备</span>
-        <span id="sbSyncBadge" class="pill green"><span class="dot"></span>实时</span>
+        <span class="pill green"><span class="dot"></span>实时</span>
       </div>
       <div class="dev-name" id="sbDeviceName">未连接读卡器</div>
       <div class="dev-meta" id="sbDeviceMeta">等待同步…</div>
     </div>
 
     <nav class="nav-list" id="pcNav">
-      <button class="nav-item active" data-tab="overview"><span class="nav-left"><span class="nav-ico">📊</span>概览与诊断</span></button>
-      <button class="nav-item" data-tab="esim"><span class="nav-left"><span class="nav-ico">🪪</span>eSIM 管理</span><span id="navNotifBadge" class="badge hidden">0</span></button>
-      <button class="nav-item" data-tab="sms"><span class="nav-left"><span class="nav-ico">💬</span>短信中心</span><span id="navSmsBadge" class="badge hidden">0</span></button>
-      <button class="nav-item" data-tab="calls"><span class="nav-left"><span class="nav-ico">📞</span>通话与录音</span></button>
-      <button class="nav-item" data-tab="config"><span class="nav-left"><span class="nav-ico">⚙️</span>配置与策略</span></button>
-      <button class="nav-item" data-tab="automation"><span class="nav-left"><span class="nav-ico">🤖</span>自动化与日志</span></button>
+      <button class="nav-item active" data-tab="overview"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>概览与诊断</span></span></button>
+      <button class="nav-item" data-tab="esim"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><path d="M6 2h8l4 4v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"/><rect x="8" y="11" width="8" height="6" rx="1"/></svg><span>eSIM 管理</span></span><span id="navNotifBadge" class="badge hidden">0</span></button>
+      <button class="nav-item" data-tab="sms"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>短信中心</span></span><span id="navSmsBadge" class="badge hidden">0</span></button>
+      <button class="nav-item" data-tab="calls"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg><span>通话与录音</span></span></button>
+      <button class="nav-item" data-tab="config"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>配置与策略</span></span></button>
+      <button class="nav-item" data-tab="automation"><span class="nav-left"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span>自动化与日志</span></span></button>
     </nav>
 
     <div class="sidebar-foot">
       <div class="tool-row">
-        <button class="btn btn-sm" style="flex:1" data-action="toggle-mask" id="pcMaskBtn" title="隐藏敏感号码/ICCID">👁 打码</button>
-        <button class="btn btn-sm" style="flex:1" data-action="toggle-theme" id="pcThemeBtn">🌙 暗色</button>
+        <button class="btn btn-sm" style="flex:1" data-action="toggle-mask" id="pcMaskBtn" title="隐藏敏感号码与卡号"></button>
+        <button class="btn btn-sm" style="flex:1" data-action="toggle-theme" id="pcThemeBtn"></button>
       </div>
       <div class="tool-row">
         <select id="pollSelect" class="select" style="padding:6px 8px;font-size:12px" aria-label="刷新间隔">
@@ -376,8 +385,12 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           <option value="30000">自动刷新 30s</option>
           <option value="0">手动刷新</option>
         </select>
-        <button class="btn btn-sm btn-icon" data-action="refresh-now" title="立即刷新">🔄</button>
-        <button class="btn btn-sm btn-icon" data-action="logout" title="退出登录">⏏️</button>
+        <button class="btn btn-sm btn-icon" data-action="refresh-now" title="立即刷新">
+          <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button class="btn btn-sm btn-icon" data-action="logout" title="退出登录">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
       </div>
     </div>
   </aside>
@@ -386,26 +399,32 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
   <header class="topbar">
     <div class="topbar-row">
       <div style="display:flex;align-items:center;gap:9px;min-width:0">
-        <div class="brand-mark" style="width:30px;height:30px;font-size:13px">SD</div>
+        <div class="brand-mark" style="width:30px;height:30px;border-radius:8px">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M9 7h6M9 12h6M9 17h3"/></svg>
+        </div>
         <div style="min-width:0">
-          <div style="font-weight:800;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="tbTitle">SimDeck</div>
-          <div style="font-size:11px;color:var(--muted)" id="tbSub">正在连接…</div>
+          <div style="font-weight:700;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="tbTitle">SimDeck</div>
+          <div style="font-size:11.5px;color:var(--muted)" id="tbSub">正在连接…</div>
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:6px">
-        <button class="btn btn-icon btn-sm" data-action="toggle-mask" id="tbMaskBtn" title="隐私打码">👁</button>
-        <button class="btn btn-icon btn-sm" data-action="toggle-theme" id="tbThemeBtn" title="切换主题">🌙</button>
-        <button class="btn btn-icon btn-sm" data-action="refresh-now" title="立即刷新">🔄</button>
-        <button class="btn btn-icon btn-sm" data-action="logout" title="退出登录">⏏️</button>
+        <button class="btn btn-icon btn-sm" data-action="toggle-mask" id="tbMaskBtn" title="隐私打码"></button>
+        <button class="btn btn-icon btn-sm" data-action="toggle-theme" id="tbThemeBtn" title="切换主题"></button>
+        <button class="btn btn-icon btn-sm" data-action="refresh-now" title="立即刷新">
+          <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button class="btn btn-icon btn-sm" data-action="logout" title="退出登录">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
       </div>
     </div>
     <div class="ipad-tabs" id="ipadNav">
-      <button class="tab-chip active" data-tab="overview">📊 概览与诊断</button>
-      <button class="tab-chip" data-tab="esim">🪪 eSIM</button>
-      <button class="tab-chip" data-tab="sms">💬 短信 <span id="ipadSmsBadge" class="badge hidden">0</span></button>
-      <button class="tab-chip" data-tab="calls">📞 通话与录音</button>
-      <button class="tab-chip" data-tab="config">⚙️ 配置与策略</button>
-      <button class="tab-chip" data-tab="automation">🤖 自动化与日志</button>
+      <button class="tab-chip active" data-tab="overview">概览</button>
+      <button class="tab-chip" data-tab="esim">eSIM</button>
+      <button class="tab-chip" data-tab="sms">短信 <span id="ipadSmsBadge" class="badge hidden">0</span></button>
+      <button class="tab-chip" data-tab="calls">通话与录音</button>
+      <button class="tab-chip" data-tab="config">配置与策略</button>
+      <button class="tab-chip" data-tab="automation">自动化与日志</button>
     </div>
   </header>
 
@@ -414,12 +433,29 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 </div>
 
 <!-- iPhone Floating Bottom Pill Navigation -->
-<nav id="mobileNav" class="mobile-nav hidden">
-  <button class="mnav-btn active" data-tab="overview"><span class="mnav-ico">📡</span><span>设备</span></button>
-  <button class="mnav-btn" data-tab="esim"><span class="mnav-ico">🪪</span><span>eSIM</span><span id="mNotifDot" class="mnav-dot hidden"></span></button>
-  <button class="mnav-btn" data-tab="sms"><span class="mnav-ico">💬</span><span>短信</span><span id="mSmsDot" class="mnav-dot hidden"></span></button>
-  <button class="mnav-btn" data-tab="calls"><span class="mnav-ico">📞</span><span>通话</span></button>
-  <button class="mnav-btn" data-action="open-more-sheet"><span class="mnav-ico">⚙️</span><span>更多</span></button>
+<nav id="mobileNav" class="mobile-nav hidden" translate="no">
+  <button class="mnav-btn active" data-tab="overview">
+    <svg class="ico ico-lg" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+    <span>设备</span>
+  </button>
+  <button class="mnav-btn" data-tab="esim">
+    <svg class="ico ico-lg" viewBox="0 0 24 24"><path d="M6 2h8l4 4v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"/><rect x="8" y="11" width="8" height="6" rx="1"/></svg>
+    <span>卡包</span>
+    <span id="mNotifDot" class="mnav-dot hidden"></span>
+  </button>
+  <button class="mnav-btn" data-tab="sms">
+    <svg class="ico ico-lg" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+    <span>短信</span>
+    <span id="mSmsDot" class="mnav-dot hidden"></span>
+  </button>
+  <button class="mnav-btn" data-tab="calls">
+    <svg class="ico ico-lg" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+    <span>通话</span>
+  </button>
+  <button class="mnav-btn" data-action="open-more-sheet">
+    <svg class="ico ico-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>
+    <span>更多</span>
+  </button>
 </nav>
 
 <!-- Reusable Modal Container -->
@@ -430,6 +466,27 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 <script>
 (function(){
   'use strict';
+
+  const ICONS = {
+    eye: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+    eyeOff: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+    sun: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    moon: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+    copy: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    plus: '<svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+    bell: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    refresh: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+    swap: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
+    zap: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    phone: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>',
+    msg: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    play: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>',
+    stop: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>',
+    download: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    lock: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+    check: '<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
+    close: '<svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+  };
 
   const STATE = {
     token: '',
@@ -442,21 +499,16 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     inFlight: false,
     lastSyncAt: 0,
     snap: null,
-    // SMS UI state
     smsFilter: 'all',
     smsSearch: '',
     selectedPeer: '',
     mobileThreadOpen: false,
-    // Calls UI state
     callsSubTab: 'history',
     activeAudioURL: null,
     playingRecId: '',
-    // Logs UI state
     logSource: 'vowifi',
     logFilter: '',
-    // Config dirty tracking
     configDirty: false,
-    // Draft preservation across background snapshot refreshes
     smsDraft: '',
     dialDraft: ''
   };
@@ -477,6 +529,16 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     if(!STATE.mask || !str) return str;
     if(str.length <= (head + tail + 2)) return '••••••';
     return str.slice(0, head) + '•••' + str.slice(-tail);
+  }
+
+  function maskTitle(s){
+    const str = String(s || '');
+    if(!STATE.mask || !str) return str;
+    return str.replace(/\+?\d[\d\s-]{6,}\d/g, m => {
+      const compact = m.replace(/\s+/g, '');
+      if(compact.length <= 7) return '••••••';
+      return compact.slice(0, 4) + '•••' + compact.slice(-4);
+    });
   }
 
   function toast(msg){
@@ -519,16 +581,15 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
   function applyTheme(){
     document.documentElement.setAttribute('data-theme', STATE.theme);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if(meta) meta.setAttribute('content', STATE.theme === 'dark' ? '#0e1015' : '#f4f6fb');
-    const lbl = STATE.theme === 'dark' ? '☀️ 亮色' : '🌙 暗色';
-    const ico = STATE.theme === 'dark' ? '☀️' : '🌙';
-    if($('pcThemeBtn')) $('pcThemeBtn').textContent = lbl;
-    if($('tbThemeBtn')) $('tbThemeBtn').textContent = ico;
+    if(meta) meta.setAttribute('content', STATE.theme === 'dark' ? '#0d0f14' : '#f5f6f8');
+    const isDark = STATE.theme === 'dark';
+    if($('pcThemeBtn')) $('pcThemeBtn').innerHTML = (isDark ? ICONS.sun : ICONS.moon) + '<span>' + (isDark ? '亮色' : '暗色') + '</span>';
+    if($('tbThemeBtn')) $('tbThemeBtn').innerHTML = isDark ? ICONS.sun : ICONS.moon;
   }
 
   function applyMaskBtn(){
-    if($('pcMaskBtn')) $('pcMaskBtn').textContent = STATE.mask ? '🙈 已打码' : '👁 打码';
-    if($('tbMaskBtn')) $('tbMaskBtn').textContent = STATE.mask ? '🙈' : '👁';
+    if($('pcMaskBtn')) $('pcMaskBtn').innerHTML = (STATE.mask ? ICONS.eyeOff : ICONS.eye) + '<span>' + (STATE.mask ? '已打码' : '打码') + '</span>';
+    if($('tbMaskBtn')) $('tbMaskBtn').innerHTML = STATE.mask ? ICONS.eyeOff : ICONS.eye;
   }
 
   async function api(method, path, body){
@@ -617,12 +678,13 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     const st = (STATE.snap && STATE.snap.status) || {};
     const ver = st.app_version ? ('v' + st.app_version + ' · ' + (st.tls_mode || 'HTTP')) : 'Web Console';
     if($('sbVersion')) $('sbVersion').textContent = ver;
-    const devName = st.reader_connected ? (st.active_flag + ' ' + (st.active_profile || st.slot_display_name || 'USB 读卡器')).trim() : '未连接读卡器';
+    const profLabel = maskTitle(st.active_profile || st.slot_display_name || 'USB 读卡器');
+    const devName = st.reader_connected ? ((st.active_flag ? st.active_flag + ' ' : '') + profLabel).trim() : '未连接读卡器';
     if($('sbDeviceName')) $('sbDeviceName').textContent = devName;
     if($('sbDeviceMeta')) $('sbDeviceMeta').textContent = st.vowifi_online
-      ? ('VoWiFi 在线 · ' + (st.battery_percent >= 0 ? st.battery_percent + '%' : ''))
+      ? ('VoWiFi 已注册' + (st.battery_percent >= 0 ? ' · 电量 ' + st.battery_percent + '%' : ''))
       : (st.vowifi_status || 'VoWiFi 未连接');
-    if($('tbTitle')) $('tbTitle').textContent = st.active_profile ? (st.active_flag + ' ' + st.active_profile).trim() : 'SimDeck';
+    if($('tbTitle')) $('tbTitle').textContent = st.active_profile ? ((st.active_flag ? st.active_flag + ' ' : '') + maskTitle(st.active_profile)).trim() : 'SimDeck';
     if($('tbSub')) $('tbSub').textContent = st.vowifi_online ? 'VoWiFi 已注册' : (st.reader_connected ? '读卡器就绪' : '未连接读卡器');
 
     const unread = st.unread_sms || 0;
@@ -743,77 +805,76 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
     const slotPills = slots.length > 1
       ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">' + slots.map(sl =>
-          '<button class="btn btn-xs ' + (sl.connected ? 'btn-primary' : '') + '" data-action="switch-slot" data-slot="' + esc(sl.name) + '"' + (!st.allow_write ? ' disabled' : '') + '>' + esc(sl.display_name) + (sl.active_title ? ' · ' + esc(sl.active_title) : '') + '</button>'
+          '<button class="btn btn-xs ' + (sl.connected ? 'btn-primary' : '') + '" data-action="switch-slot" data-slot="' + esc(sl.name) + '"' + (!st.allow_write ? ' disabled' : '') + '>' + esc(sl.display_name) + (sl.active_title ? ' · ' + esc(maskTitle(sl.active_title)) : '') + '</button>'
         ).join('') + '</div>'
       : '';
 
-    const roHtml = !st.allow_write ? '<div class="ro-banner">🔒 当前为「仅只读模式」，如需在网页端启停 VoWiFi、切卡或发短信，请在 iPad 局域网网关页开启「允许写入控制」。</div>' : '';
+    const roHtml = !st.allow_write ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，如需启停 VoWiFi、切卡或发短信，请在 iPad 网关页开启「允许写入控制」。</span></div>' : '';
 
     const voBtn = st.vowifi_online || st.vowifi_running || st.vowifi_reconnecting
-      ? '<button class="btn btn-danger-soft btn-sm" data-action="vowifi-stop"' + (!st.allow_write ? ' disabled' : '') + '>⏹ 断开 VoWiFi</button>'
-      : '<button class="btn btn-primary btn-sm" data-action="vowifi-start"' + (!st.allow_write || !st.reader_connected ? ' disabled' : '') + '>▶ 启动 VoWiFi</button>';
+      ? '<button class="btn btn-danger-soft btn-sm" data-action="vowifi-stop"' + (!st.allow_write ? ' disabled' : '') + '>' + ICONS.stop + '<span>断开 VoWiFi</span></button>'
+      : '<button class="btn btn-primary btn-sm" data-action="vowifi-start"' + (!st.allow_write || !st.reader_connected ? ' disabled' : '') + '>' + ICONS.play + '<span>启动 VoWiFi</span></button>';
+
+    const activeTitleDisplay = maskTitle(st.active_profile || st.slot_display_name || 'SimDeck 网关');
 
     $('mainContent').innerHTML = roHtml +
       '<div class="page-head">' +
-        '<div class="page-title-wrap"><div>' +
-          '<h1 class="page-title">' + esc((st.active_flag ? st.active_flag + ' ' : '') + (st.active_profile || st.slot_display_name || 'SimDeck 网关')) + '</h1>' +
-          '<div class="page-sub">' + esc((st.slot_display_name || '未插卡') + (st.plmn ? ' · PLMN ' + st.plmn : '') + ' · 策略：' + (st.policy_label || '全局默认')) + '</div>' +
-        '</div></div>' +
+        '<div>' +
+          '<h1 class="page-title">' + esc((st.active_flag ? st.active_flag + ' ' : '') + activeTitleDisplay) + '</h1>' +
+          '<div class="page-sub">' + esc((st.slot_display_name || '未插卡') + (st.plmn ? ' · PLMN ' + st.plmn : '') + ' · 策略：' + maskTitle(st.policy_label || '全局默认')) + '</div>' +
+        '</div>' +
         '<div class="head-actions">' +
           '<span class="pill green"><span class="dot"></span><span id="liveSyncAgo">刚刚同步</span></span>' +
-          (st.battery_percent >= 0 ? '<span class="pill">🔋 ' + st.battery_percent + '%</span>' : '') +
-          (st.auto_stop_in_seconds > 0 ? '<span class="pill">⏱ ' + fmtDur(st.auto_stop_in_seconds) + '后关停</span>' : '') +
+          (st.battery_percent >= 0 ? '<span class="pill">电量 ' + st.battery_percent + '%</span>' : '') +
+          (st.auto_stop_in_seconds > 0 ? '<span class="pill">' + fmtDur(st.auto_stop_in_seconds) + '后关停</span>' : '') +
           voBtn +
         '</div>' +
       '</div>' +
 
       '<div class="stack">' +
         '<div class="grid-2">' +
-          // IMS Hero Card
           '<section class="card">' +
-            '<div class="card-head"><h2 class="card-title">📶 IMS / VoWiFi</h2>' + imsPill + '</div>' +
-            '<div class="ims-title">' + esc((st.active_profile || '未激活卡片') + ' VoWiFi') + '</div>' +
+            '<div class="card-head"><h2 class="card-title">IMS / VoWiFi</h2>' + imsPill + '</div>' +
+            '<div class="ims-title">' + esc(maskTitle(st.active_profile || '未激活卡片') + ' VoWiFi') + '</div>' +
             '<div class="ims-sub">' + (st.vowifi_online
               ? ('Wi-Fi 接入 · 已连续注册 <strong id="liveUptimeText" class="mono">' + uptimeStr + '</strong> · 重连 ' + (diag.reconnect_count || 0) + ' 次')
               : esc(st.vowifi_status || '未启动')) + '</div>' +
             '<div class="stepper">' + stepHtml + '</div>' +
             '<div class="cap-row">' +
-              '<div class="cap-item">📞 语音 <span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
-              '<div class="cap-item">💬 短信 <span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
-              '<div class="cap-item">📱 号码 <span class="mono" style="font-weight:700">' + esc(maskStr(st.phone_number || '未知', 4, 4)) + '</span></div>' +
+              '<div class="cap-item">' + ICONS.phone + '<span>语音</span><span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
+              '<div class="cap-item">' + ICONS.msg + '<span>短信</span><span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
+              '<div class="cap-item"><span>号码</span><span class="mono" style="font-weight:600;color:var(--text)">' + esc(maskStr(st.phone_number || '未知', 4, 4)) + '</span></div>' +
             '</div>' +
-            (st.tunnel_ip ? '<div class="hint mono" style="margin-top:10px">隧道 IP：' + esc(st.tunnel_ip) + (st.tunnel_suite ? ' · ' + esc(st.tunnel_suite) : '') + '</div>' : '') +
+            (st.tunnel_ip ? '<div class="hint mono" style="margin-top:10px">隧道 ' + esc(st.tunnel_ip) + (st.tunnel_suite ? ' · ' + esc(st.tunnel_suite) : '') + '</div>' : '') +
           '</section>' +
 
-          // Card Slot & eUICC Chip Card
           '<section class="card">' +
-            '<div class="card-head"><h2 class="card-title">🪪 卡槽与芯片</h2>' +
+            '<div class="card-head"><h2 class="card-title">卡槽与芯片</h2>' +
               '<div style="display:flex;gap:6px;align-items:center">' +
                 '<span class="pill ' + (st.reader_connected ? 'green' : '') + '">' + (st.reader_connected ? '卡已就绪' : '未连接') + '</span>' +
-                '<button class="btn btn-xs" data-action="reader-refresh"' + (!st.allow_write ? ' disabled' : '') + '>🔄 刷新</button>' +
+                '<button class="btn btn-xs" data-action="reader-refresh"' + (!st.allow_write ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button>' +
               '</div>' +
             '</div>' +
-            '<div class="kv"><span class="kv-k">当前激活卡</span><span class="kv-v">' + esc((st.active_flag ? st.active_flag + ' ' : '') + (st.active_profile || '无')) + '</span></div>' +
-            '<div class="kv"><span class="kv-k">ICCID</span><span class="kv-v mono">' + esc(maskStr(st.active_iccid || '-', 6, 4)) + (st.active_iccid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.active_iccid) + '">📋</button>' : '') + '</span></div>' +
+            '<div class="kv"><span class="kv-k">当前激活卡</span><span class="kv-v">' + esc((st.active_flag ? st.active_flag + ' ' : '') + maskTitle(st.active_profile || '无')) + '</span></div>' +
+            '<div class="kv"><span class="kv-k">ICCID</span><span class="kv-v mono">' + esc(maskStr(st.active_iccid || '-', 6, 4)) + (st.active_iccid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.active_iccid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
             '<div class="kv"><span class="kv-k">读卡器</span><span class="kv-v">' + esc(st.slot_display_name || '未检测到 USB CCID') + '</span></div>' +
-            '<div class="kv"><span class="kv-k">eUICC EID</span><span class="kv-v mono">' + esc(maskStr(st.eid || '-', 6, 4)) + (st.eid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.eid) + '">📋</button>' : '') + '</span></div>' +
+            '<div class="kv"><span class="kv-k">eUICC EID</span><span class="kv-v mono">' + esc(maskStr(st.eid || '-', 6, 4)) + (st.eid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.eid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
             '<div class="kv"><span class="kv-k">待上报通知</span><span class="kv-v">' + (st.pending_notifications > 0 ? '<span class="pill amber">' + st.pending_notifications + ' 条待处理</span>' : '0 条') + '</span></div>' +
-            (nvKB != null ? '<div style="margin-top:8px"><div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--muted)">芯片可用空间 (NV)</span><strong class="mono">' + nvKB + ' KB' + (st.free_ram_kb >= 0 ? ' · RAM ' + st.free_ram_kb + ' KB' : '') + '</strong></div><div class="bar-track"><div class="bar-fill" style="width:' + nvPct + '%"></div></div></div>' : '') +
+            (nvKB != null ? '<div style="margin-top:8px"><div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--muted)">芯片可用空间</span><strong class="mono">' + nvKB + ' KB' + (st.free_ram_kb >= 0 ? ' · RAM ' + st.free_ram_kb + ' KB' : '') + '</strong></div><div class="bar-track"><div class="bar-fill" style="width:' + nvPct + '%"></div></div></div>' : '') +
             slotPills +
           '</section>' +
         '</div>' +
 
-        // VoWiFi Diagnostics & Timeline Card
         '<section class="card">' +
           '<div class="card-head">' +
-            '<h2 class="card-title">📈 VoWiFi 诊断与状态时序</h2>' +
+            '<h2 class="card-title">VoWiFi 诊断与状态时序</h2>' +
             '<button class="btn btn-xs" data-action="diag-reset"' + (!st.allow_write ? ' disabled' : '') + '>重置统计</button>' +
           '</div>' +
           '<div class="grid-4">' +
             '<div class="kpi"><div class="kpi-val" style="color:var(--green-text)">' + esc(String(diag.success_rate_percent ?? 100)) + '%</div><div class="kpi-lbl">连接成功率 (' + (diag.total_successes || 0) + '/' + (diag.total_attempts || 0) + ')</div></div>' +
             '<div class="kpi"><div class="kpi-val">' + (diag.avg_latency_ms ? (diag.avg_latency_ms + ' ms') : '--') + '</div><div class="kpi-lbl">平均注册耗时</div></div>' +
             '<div class="kpi"><div class="kpi-val" style="color:' + ((diag.disconnect_count || 0) > 0 ? 'var(--amber)' : 'var(--text)') + '">' + (diag.disconnect_count || 0) + ' 次</div><div class="kpi-lbl">异常断线次数</div></div>' +
-            '<div class="kpi"><div class="kpi-val" style="color:var(--accent-text)">' + esc(String(diag.uptime_percent ?? 0)) + '%</div><div class="kpi-lbl">IMS 在线占比</div></div>' +
+            '<div class="kpi"><div class="kpi-val">' + esc(String(diag.uptime_percent ?? 0)) + '%</div><div class="kpi-lbl">IMS 在线占比</div></div>' +
           '</div>' +
           '<div class="timeline-bar">' + tlBars + '</div>' +
           '<div class="tl-legend"><span><span class="dot" style="color:var(--green)"></span> 已注册</span><span><span class="dot" style="color:var(--amber)"></span> 握手/重连</span><span><span class="dot" style="color:#94a3b8"></span> 未连接</span></div>' +
@@ -827,14 +888,14 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     const st = STATE.snap.status || {};
     const profiles = STATE.snap.profiles || [];
     const dl = STATE.snap.download || {};
-    const notifCount = (STATE.snap.notifications || []).length;
+    const pendingNotif = st.pending_notifications || 0;
     const ro = !st.allow_write;
 
     const dlBanner = (dl.is_downloading || (dl.logs && dl.logs.length > 0 && (dl.error || dl.success)))
       ? '<section class="card" style="margin-bottom:14px;border-color:' + (dl.is_downloading ? 'var(--accent)' : (dl.error ? 'var(--red)' : 'var(--green)')) + '">' +
           '<div class="card-head" style="margin-bottom:8px">' +
-            '<h3 class="card-title">' + (dl.is_downloading ? '⏳ 正在写入 eSIM Profile…' : (dl.error ? '⚠️ 最近写卡失败：' + esc(dl.error) : '✅ 最近 eSIM 写卡成功')) + '</h3>' +
-            (dl.is_downloading ? '<span class="pill indigo">2s 自动刷新日志</span>' : '') +
+            '<h3 class="card-title">' + (dl.is_downloading ? '正在写入 eSIM Profile…' : (dl.error ? '写卡失败：' + esc(dl.error) : '最近 eSIM 写卡成功')) + '</h3>' +
+            (dl.is_downloading ? '<span class="pill blue">实时日志</span>' : '') +
           '</div>' +
           '<div class="terminal" style="max-height:170px">' + esc((dl.logs || []).join('\n')) + '</div>' +
         '</section>'
@@ -846,20 +907,23 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           const acts = p.enabled
             ? '<button class="btn btn-xs" data-action="prof-disable" data-iccid="' + esc(p.iccid) + '"' + disabledAttr + '>停用</button>' +
               '<button class="btn btn-xs" data-action="open-rename" data-iccid="' + esc(p.iccid) + '" data-title="' + esc(p.title) + '"' + disabledAttr + '>改名</button>'
-            : '<button class="btn btn-xs btn-soft" data-action="prof-switch" data-iccid="' + esc(p.iccid) + '" data-vo="0"' + disabledAttr + '>⇄ 切换</button>' +
-              '<button class="btn btn-xs btn-green-soft" data-action="prof-switch" data-iccid="' + esc(p.iccid) + '" data-vo="1"' + disabledAttr + '>⚡ 切+VoWiFi</button>' +
+            : '<button class="btn btn-xs btn-soft" data-action="prof-switch" data-iccid="' + esc(p.iccid) + '" data-vo="0"' + disabledAttr + '>' + ICONS.swap + '<span>切换</span></button>' +
+              '<button class="btn btn-xs btn-green-soft" data-action="prof-switch" data-iccid="' + esc(p.iccid) + '" data-vo="1"' + disabledAttr + '>' + ICONS.zap + '<span>切卡+VoWiFi</span></button>' +
               '<button class="btn btn-xs" data-action="open-rename" data-iccid="' + esc(p.iccid) + '" data-title="' + esc(p.title) + '"' + disabledAttr + '>改名</button>' +
               '<button class="btn btn-xs btn-danger-soft" data-action="open-delete" data-iccid="' + esc(p.iccid) + '" data-title="' + esc(p.title) + '"' + disabledAttr + '>删除</button>';
+          const titleClean = (p.title || '').replace(/\s+/g, '');
+          const phoneClean = (p.phone || '').replace(/\s+/g, '');
+          const showPhone = phoneClean && !titleClean.includes(phoneClean);
           return '<div class="prof-row ' + (p.enabled ? 'enabled' : '') + '">' +
             '<div class="prof-info">' +
               '<div class="prof-top">' +
-                '<span class="prof-name">' + esc((p.flag ? p.flag + ' ' : '') + p.title) + '</span>' +
-                (p.enabled ? '<span class="pill green">✓ 已启用</span>' : '<span class="pill">已禁用</span>') +
+                '<span class="prof-name">' + esc((p.flag ? p.flag + ' ' : '') + maskTitle(p.title)) + '</span>' +
+                (p.enabled ? '<span class="pill green">' + ICONS.check + '已启用</span>' : '<span class="pill">已禁用</span>') +
                 (p.provider && p.provider !== p.title ? '<span style="font-size:12px;color:var(--muted)">' + esc(p.provider) + '</span>' : '') +
               '</div>' +
               '<div class="prof-meta">' +
-                '<span class="mono">' + esc(maskStr(p.iccid, 4, 4)) + '<button class="copy-btn" data-action="copy" data-val="' + esc(p.iccid) + '" title="复制 ICCID">📋</button></span>' +
-                (p.phone ? '<span class="mono">' + esc(maskStr(p.phone, 4, 4)) + '</span>' : '') +
+                '<span class="mono">' + esc(maskStr(p.iccid, 4, 4)) + '<button class="copy-btn" data-action="copy" data-val="' + esc(p.iccid) + '" title="复制 ICCID">' + ICONS.copy + '</button></span>' +
+                (showPhone ? '<span class="mono">' + esc(maskStr(p.phone, 4, 4)) + '</span>' : '') +
                 (p.note ? '<span>' + esc(p.note) + '</span>' : '') +
               '</div>' +
             '</div>' +
@@ -869,17 +933,17 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
       : '<div class="card empty">当前读卡器未读取到 eSIM Profile。</div>';
 
     $('mainContent').innerHTML =
-      (ro ? '<div class="ro-banner">🔒 当前为仅只读模式，切卡 / 写卡 / 改名 / 删除按钮已锁定。</div>' : '') +
+      (ro ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，切卡 / 写卡 / 改名 / 删除按钮已锁定。</span></div>' : '') +
       '<div class="page-head">' +
-        '<div><h1 class="page-title">eSIM 卡片管理</h1><div class="page-sub">' +
+        '<div><h1 class="page-title">eSIM 卡包</h1><div class="page-sub">' +
           profiles.length + ' 个 Profile' +
           (st.free_nv_kb >= 0 ? ' · 可用 ' + st.free_nv_kb + ' KB' : '') +
           (st.eid ? ' · EID ' + maskStr(st.eid, 4, 4) : '') +
         '</div></div>' +
         '<div class="head-actions">' +
-          '<button class="btn btn-primary btn-sm" data-action="open-download"' + (ro || !st.reader_connected ? ' disabled' : '') + '>＋ 远程写卡</button>' +
-          '<button class="btn btn-sm" data-action="open-notifications">🔔 通知' + (notifCount ? ' (' + notifCount + ')' : '') + '</button>' +
-          '<button class="btn btn-sm" data-action="reader-refresh"' + (ro ? ' disabled' : '') + '>🔄 刷新卡片</button>' +
+          '<button class="btn btn-primary btn-sm" data-action="open-download"' + (ro || !st.reader_connected ? ' disabled' : '') + '>' + ICONS.plus + '<span>远程写卡</span></button>' +
+          '<button class="btn btn-sm" data-action="open-notifications">' + ICONS.bell + '<span>通知' + (pendingNotif > 0 ? ' (' + pendingNotif + ')' : '') + '</span></button>' +
+          '<button class="btn btn-sm" data-action="reader-refresh"' + (ro ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button>' +
         '</div>' +
       '</div>' +
       dlBanner + rows;
@@ -891,7 +955,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     const allMsgs = STATE.snap.messages || [];
     const ro = !st.allow_write;
 
-    // Group messages by peer
     const groups = new Map();
     for(const m of allMsgs){
       const key = m.peer || '未知发件人';
@@ -922,7 +985,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
       const preview = STATE.mask ? '••••••（隐私打码已开启）' : (latest ? latest.body : '');
       return '<div class="conv-item ' + (c.peer === STATE.selectedPeer ? 'active' : '') + '" data-action="select-peer" data-peer="' + esc(c.peer) + '">' +
         '<div class="conv-top"><span class="conv-peer">' + esc(title) + '</span><span class="conv-time">' + esc(fmtTime(latest && latest.timestamp)) + '</span></div>' +
-        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px"><div class="conv-preview">' + esc(preview) + '</div>' + (c.unread ? '<span class="badge">' + c.unread + '</span>' : '') + '</div>' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:3px"><div class="conv-preview">' + esc(preview) + '</div>' + (c.unread ? '<span class="badge">' + c.unread + '</span>' : '') + '</div>' +
       '</div>';
     }).join('') : '<div class="empty">暂无符合条件的短信</div>';
 
@@ -936,7 +999,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           '<div class="bubble">' + esc(bodyTxt) + '</div>' +
           '<div class="bubble-foot">' +
             '<span>' + esc(fmtTime(m.timestamp)) + '</span>' +
-            (m.recipient_display ? '<span>· ' + esc(m.recipient_display) + '</span>' : '') +
+            (m.recipient_display ? '<span>· ' + esc(maskTitle(m.recipient_display)) + '</span>' : '') +
             (m.status ? '<span>· ' + esc(m.status) + '</span>' : '') +
             '<button class="copy-btn" data-action="copy" data-val="' + esc(m.body || '') + '">复制</button>' +
           '</div>' +
@@ -947,7 +1010,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         '<div class="sms-right-head">' +
           '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
             '<button class="btn btn-xs sms-back" data-action="sms-back">← 返回</button>' +
-            '<div style="min-width:0"><div style="font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(activeConv.contact || maskStr(activeConv.peer, 4, 4)) + '</div>' +
+            '<div style="min-width:0"><div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(activeConv.contact || maskStr(activeConv.peer, 4, 4)) + '</div>' +
             (activeConv.contact ? '<div class="mono" style="font-size:11.5px;color:var(--muted)">' + esc(maskStr(activeConv.peer, 4, 4)) + '</div>' : '') + '</div>' +
           '</div>' +
           '<span class="pill">' + activeConv.msgs.length + ' 条</span>' +
@@ -955,7 +1018,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         '<div class="msg-scroll" id="msgScroll">' + bubbles + '</div>' +
         '<div class="sms-compose">' +
           '<div class="compose-row">' +
-            '<textarea id="smsReplyInput" class="textarea" style="min-height:44px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (Ctrl/⌘+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
+            '<textarea id="smsReplyInput" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
             '<button class="btn btn-primary" data-action="send-reply" data-peer="' + esc(activeConv.peer) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
           '</div>' +
           '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(maskStr(st.phone_number || '当前卡', 4, 4)) + '</span></div>' +
@@ -966,8 +1029,8 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
       '<div class="page-head">' +
         '<div><h1 class="page-title">短信中心</h1><div class="page-sub">共 ' + allMsgs.length + ' 条记录 · ' + (st.unread_sms || 0) + ' 条未读</div></div>' +
         '<div class="head-actions">' +
-          '<button class="btn btn-sm" data-action="sms-mark-read"' + (ro || !(st.unread_sms > 0) ? ' disabled' : '') + '>✓ 全部已读</button>' +
-          '<button class="btn btn-primary btn-sm" data-action="open-new-sms"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>＋ 新短信</button>' +
+          '<button class="btn btn-sm" data-action="sms-mark-read"' + (ro || !(st.unread_sms > 0) ? ' disabled' : '') + '>' + ICONS.check + '<span>全部已读</span></button>' +
+          '<button class="btn btn-primary btn-sm" data-action="open-new-sms"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.plus + '<span>新短信</span></button>' +
         '</div>' +
       '</div>' +
       '<div class="sms-shell ' + (STATE.mobileThreadOpen ? 'thread-open' : '') + '">' +
@@ -1007,19 +1070,20 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     const ro = !st.allow_write;
 
     const dialSection = live.is_active
-      ? '<div class="call-live"><div><div style="font-weight:800;font-size:15px">📞 正在通话：' + esc(maskStr(live.remote_number || '未知号码', 4, 4)) + '</div><div style="font-size:12.5px;color:var(--green-text)">' + esc(live.label || '通话中') + '</div></div><button class="btn btn-danger" data-action="call-hangup"' + (ro ? ' disabled' : '') + '>挂断</button></div>'
-      : '<section class="card"><div class="dial-bar"><input id="dialNumberInput" class="input mono" style="flex:1;min-width:180px" placeholder="输入目标号码（支持 + 国际区号）…"' + (ro || !st.vowifi_online ? ' disabled' : '') + '><button class="btn btn-green" data-action="call-dial"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>📞 VoWiFi 拨号</button></div><div class="hint">' + (st.vowifi_online ? '通过当前 iPad 端 VoWiFi 隧道外呼（音频在 iPad 侧输出）。' : '请先在「概览」启动 VoWiFi 注册后再拨号。') + '</div></section>';
+      ? '<div class="call-live"><div><div style="font-weight:700;font-size:15px">正在通话：' + esc(maskStr(live.remote_number || '未知号码', 4, 4)) + '</div><div style="font-size:12.5px;color:var(--green-text)">' + esc(live.label || '通话中') + '</div></div><button class="btn btn-danger btn-sm" data-action="call-hangup"' + (ro ? ' disabled' : '') + '>挂断</button></div>'
+      : '<section class="card"><div class="dial-bar"><input id="dialNumberInput" class="input mono" style="flex:1;min-width:180px" placeholder="输入目标号码（支持 + 国际区号）…"' + (ro || !st.vowifi_online ? ' disabled' : '') + '><button class="btn btn-primary" data-action="call-dial"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.phone + '<span>VoWiFi 拨号</span></button></div><div class="hint">' + (st.vowifi_online ? '通过当前 iPad 端 VoWiFi 隧道外呼（音频在 iPad 侧输出）。' : '请先在「设备」页启动 VoWiFi 注册后再拨号。') + '</div></section>';
 
     let listHtml = '';
     if(STATE.callsSubTab === 'history'){
       listHtml = calls.length ? '<div class="profile-list">' + calls.map(c => {
-        const icon = c.direction === 'incoming' ? '↙️ 呼入' : (c.direction === 'missed' ? '❌ 未接' : '↗️ 呼出');
+        const icon = c.direction === 'incoming' ? '呼入' : (c.direction === 'missed' ? '未接' : '呼出');
+        const pillCls = c.direction === 'missed' ? 'red' : '';
         return '<div class="prof-row">' +
           '<div class="prof-info">' +
-            '<div class="prof-top"><span class="prof-name">' + esc(c.contact_name || maskStr(c.number, 4, 4)) + '</span><span class="pill">' + icon + '</span></div>' +
-            '<div class="prof-meta"><span class="mono">' + esc(maskStr(c.number, 4, 4)) + '</span><span>' + esc(fmtTime(c.timestamp)) + '</span><span>时长 ' + esc(fmtDur(c.duration_seconds)) + '</span>' + (c.local_line ? '<span>线路：' + esc(c.local_line) + '</span>' : '') + '</div>' +
+            '<div class="prof-top"><span class="prof-name">' + esc(c.contact_name || maskStr(c.number, 4, 4)) + '</span><span class="pill ' + pillCls + '">' + icon + '</span></div>' +
+            '<div class="prof-meta"><span class="mono">' + esc(maskStr(c.number, 4, 4)) + '</span><span>' + esc(fmtTime(c.timestamp)) + '</span><span>时长 ' + esc(fmtDur(c.duration_seconds)) + '</span>' + (c.local_line ? '<span>线路：' + esc(maskTitle(c.local_line)) + '</span>' : '') + '</div>' +
           '</div>' +
-          '<div class="prof-acts"><button class="btn btn-xs btn-soft" data-action="redial" data-num="' + esc(c.number) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>📞 回拨</button></div>' +
+          '<div class="prof-acts"><button class="btn btn-xs" data-action="redial" data-num="' + esc(c.number) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.phone + '<span>回拨</span></button></div>' +
         '</div>';
       }).join('') + '</div>' : '<div class="card empty">暂无通话记录</div>';
     } else {
@@ -1027,10 +1091,10 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         const isPlaying = STATE.playingRecId === r.id && STATE.activeAudioURL;
         return '<div class="rec-card">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
-            '<div><div style="font-weight:700">' + esc(r.contact_name || maskStr(r.phone_number, 4, 4)) + ' <span class="pill">' + esc(r.formatted_duration) + '</span></div><div class="hint">' + esc(fmtTime(r.created_at)) + ' · ' + esc(r.file_name) + '</div></div>' +
+            '<div><div style="font-weight:600">' + esc(r.contact_name || maskStr(r.phone_number, 4, 4)) + ' <span class="pill">' + esc(r.formatted_duration) + '</span></div><div class="hint">' + esc(fmtTime(r.created_at)) + ' · ' + esc(r.file_name) + '</div></div>' +
             '<div style="display:flex;gap:6px">' +
-              '<button class="btn btn-xs btn-primary" data-action="rec-play" data-id="' + esc(r.id) + '">' + (isPlaying ? '🔄 重载播放' : '▶ 在线播放') + '</button>' +
-              '<button class="btn btn-xs" data-action="rec-download" data-id="' + esc(r.id) + '" data-name="' + esc(r.file_name) + '">⬇ 下载 WAV</button>' +
+              '<button class="btn btn-xs btn-primary" data-action="rec-play" data-id="' + esc(r.id) + '">' + ICONS.play + '<span>' + (isPlaying ? '重载播放' : '在线播放') + '</span></button>' +
+              '<button class="btn btn-xs" data-action="rec-download" data-id="' + esc(r.id) + '" data-name="' + esc(r.file_name) + '">' + ICONS.download + '<span>下载 WAV</span></button>' +
             '</div>' +
           '</div>' +
           (isPlaying ? '<audio class="rec-audio" controls autoplay src="' + esc(STATE.activeAudioURL) + '"></audio>' : '') +
@@ -1061,27 +1125,27 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     ).join('');
 
     $('mainContent').innerHTML =
-      (ro ? '<div class="ro-banner">🔒 当前为仅只读模式，请在 iPad 端开启「允许写入控制」后再修改卡片策略。</div>' : '') +
+      (ro ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，请在 iPad 端开启「允许写入控制」后再修改卡片策略。</span></div>' : '') +
       '<div class="page-head">' +
-        '<div><h1 class="page-title">按卡 VoWiFi 策略与配置</h1><div class="page-sub">当前策略作用域：<strong>' + esc(cfg.policy_label || '全局默认') + '</strong>（切换 eSIM 时自动记忆并恢复）</div></div>' +
-        '<button class="btn btn-primary" data-action="save-config"' + (ro ? ' disabled' : '') + '>💾 保存当前卡策略</button>' +
+        '<div><h1 class="page-title">按卡 VoWiFi 策略</h1><div class="page-sub">当前作用域：<strong>' + esc(maskTitle(cfg.policy_label || '全局默认')) + '</strong>（切卡时自动记忆与恢复）</div></div>' +
+        '<button class="btn btn-primary btn-sm" data-action="save-config"' + (ro ? ' disabled' : '') + '>' + ICONS.check + '<span>保存策略</span></button>' +
       '</div>' +
       '<form id="cfgForm" class="stack">' +
         '<div class="grid-2">' +
           '<section class="card">' +
-            '<div class="card-head"><h2 class="card-title">📱 终端机型与 IMEI 伪装</h2></div>' +
-            '<div class="field"><label for="cfgPreset">终端机型预设 (TAC)</label><select id="cfgPreset" class="select">' + models + '</select><div class="hint">按当前卡 IMSI 确定性生成合法 Luhn IMEI，切换机型即可适配不同运营商白名单。</div></div>' +
+            '<div class="card-head"><h2 class="card-title">终端机型与 IMEI 伪装</h2></div>' +
+            '<div class="field"><label for="cfgPreset">终端机型预设 (TAC)</label><select id="cfgPreset" class="select">' + models + '</select><div class="hint">按当前卡确定性生成通过 Luhn 校验的 15 位 IMEI。</div></div>' +
             '<div class="field"><label for="cfgImei">自定义 15 位 IMEI（仅自定义模式生效）</label><input id="cfgImei" class="input mono" value="' + esc(cfg.custom_imei || '') + '" placeholder="留空按预设自动生成"><div class="hint">当前生效 IMEI：<span class="mono">' + esc(cfg.effective_imei_masked || '自动') + '</span></div></div>' +
             '<div class="check-row"><label for="cfgDoh">启用 DoH 绕过代理 Fake-IP 解析 ePDG</label><label class="switch"><input id="cfgDoh" type="checkbox"' + (cfg.use_doh_bypass ? ' checked' : '') + '><span class="slider"></span></label></div>' +
             '<div class="check-row"><label for="cfgAutoRec">断线自动重连</label><label class="switch"><input id="cfgAutoRec" type="checkbox"' + (cfg.auto_reconnect_enabled ? ' checked' : '') + '><span class="slider"></span></label></div>' +
             '<div class="grid-2" style="gap:10px">' +
-              '<div class="field"><label for="cfgKa">NAT-T 保活间隔 (10–60秒)</label><input id="cfgKa" class="input mono" type="number" min="10" max="60" value="' + esc(cfg.keepalive_seconds || 20) + '"></div>' +
-              '<div class="field"><label for="cfgRecMax">最大自动重连次数 (1–5)</label><input id="cfgRecMax" class="input mono" type="number" min="1" max="5" value="' + esc(cfg.auto_reconnect_max || 3) + '"></div>' +
+              '<div class="field"><label for="cfgKa">NAT-T 保活 (10–60秒)</label><input id="cfgKa" class="input mono" type="number" min="10" max="60" value="' + esc(cfg.keepalive_seconds || 20) + '"></div>' +
+              '<div class="field"><label for="cfgRecMax">最大自动重连 (1–5次)</label><input id="cfgRecMax" class="input mono" type="number" min="1" max="5" value="' + esc(cfg.auto_reconnect_max || 3) + '"></div>' +
             '</div>' +
           '</section>' +
 
           '<section class="card">' +
-            '<div class="card-head"><h2 class="card-title">🌐 IMS / ePDG 参数覆盖</h2></div>' +
+            '<div class="card-head"><h2 class="card-title">IMS / ePDG 参数覆盖</h2></div>' +
             '<div class="field"><label for="cfgEpdg">自定义 ePDG 主机 / IP</label><input id="cfgEpdg" class="input mono" value="' + esc(cfg.custom_epdg || '') + '" placeholder="默认：' + esc(cfg.default_epdg || '自动推导') + '"></div>' +
             '<div class="field"><label for="cfgIms">自定义 IMS 域名</label><input id="cfgIms" class="input mono" value="' + esc(cfg.custom_ims_domain || '') + '" placeholder="默认：' + esc(cfg.default_ims_domain || '自动推导') + '"></div>' +
             '<div class="field"><label for="cfgPcscf">自定义 P-CSCF 地址</label><input id="cfgPcscf" class="input mono" value="' + esc(cfg.custom_pcscf || '') + '" placeholder="留空使用 ePDG 下发地址"></div>' +
@@ -1093,7 +1157,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         '</div>' +
 
         '<section class="card">' +
-          '<div class="card-head"><h2 class="card-title">🔀 按卡独立 SOCKS5 UDP 前置代理 (RFC 1928)</h2><button type="button" class="btn btn-xs btn-soft" data-action="test-socks5"' + (ro ? ' disabled' : '') + '>🧪 测试 UDP 连通性</button></div>' +
+          '<div class="card-head"><h2 class="card-title">按卡 SOCKS5 UDP 前置代理 (RFC 1928)</h2><button type="button" class="btn btn-xs" data-action="test-socks5"' + (ro ? ' disabled' : '') + '>测试 UDP 连通性</button></div>' +
           '<div class="check-row"><label for="cfgS5En">为此卡的 IKEv2 / ESP 流量启用 SOCKS5 UDP 代理</label><label class="switch"><input id="cfgS5En" type="checkbox"' + (cfg.socks5_enabled ? ' checked' : '') + '><span class="slider"></span></label></div>' +
           '<div class="grid-2" style="gap:10px">' +
             '<div class="field"><label for="cfgS5Host">代理服务器 IP / 域名</label><input id="cfgS5Host" class="input mono" value="' + esc(cfg.socks5_host || '') + '" placeholder="例如 192.168.1.2 或 100.x.y.z"></div>' +
@@ -1101,7 +1165,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
             '<div class="field"><label for="cfgS5User">用户名（可选）</label><input id="cfgS5User" class="input mono" value="' + esc(cfg.socks5_username || '') + '" placeholder="无认证可留空"></div>' +
             '<div class="field"><label for="cfgS5Pass">密码（存于 iPad Keychain）</label><input id="cfgS5Pass" class="input mono" type="password" value="" placeholder="' + (cfg.has_socks5_password ? '已安全保存（留空保持不变）' : '无认证可留空') + '"></div>' +
           '</div>' +
-          '<div id="s5TestOut" class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由 SOCKS5 UDP）。修改后重新连接 VoWiFi 生效。</div>' +
+          '<div id="s5TestOut" class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由）。修改后重新连接 VoWiFi 生效。</div>' +
         '</section>' +
       '</form>';
   }
@@ -1118,26 +1182,26 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     const shownLines = fk ? rawLines.filter(l => String(l).toLowerCase().includes(fk)) : rawLines;
 
     $('mainContent').innerHTML =
-      '<div class="page-head"><div><h1 class="page-title">自动化服务与实时日志</h1><div class="page-sub">多卡巡检、消息转发、证书自动续签与底层协议日志</div></div></div>' +
+      '<div class="page-head"><div><h1 class="page-title">自动化与实时日志</h1><div class="page-sub">多卡巡检、消息转发、证书自动续签与底层协议日志</div></div></div>' +
       '<div class="stack">' +
         '<div class="grid-4">' +
           '<div class="card">' +
-            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">🔄 多卡巡检</h3><span class="pill ' + (auto.patrolling ? 'green' : '') + '">' + (auto.patrolling ? ('进行中 ' + esc(auto.patrol_progress)) : '空闲') + '</span></div>' +
+            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">多卡巡检</h3><span class="pill ' + (auto.patrolling ? 'green' : '') + '">' + (auto.patrolling ? ('进行中 ' + esc(auto.patrol_progress)) : '空闲') + '</span></div>' +
             '<div class="hint" style="min-height:32px">' + esc(auto.patrol_step || '按序切卡并拉起 VoWiFi 收取积压短信') + '</div>' +
             '<div style="margin-top:10px">' + (auto.patrolling
               ? '<button class="btn btn-danger-soft btn-sm btn-block" data-action="patrol-stop"' + (ro ? ' disabled' : '') + '>停止巡检</button>'
-              : '<button class="btn btn-soft btn-sm btn-block" data-action="patrol-start"' + (ro ? ' disabled' : '') + '>立即巡检一轮</button>') + '</div>' +
+              : '<button class="btn btn-sm btn-block" data-action="patrol-start"' + (ro ? ' disabled' : '') + '>立即巡检一轮</button>') + '</div>' +
           '</div>' +
           '<div class="card">' +
-            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">📨 短信转发</h3><span class="pill ' + (auto.forward_enabled ? 'green' : '') + '">' + (auto.forward_enabled ? '已启用' : '已关闭') + '</span></div>' +
+            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">短信转发</h3><span class="pill ' + (auto.forward_enabled ? 'green' : '') + '">' + (auto.forward_enabled ? '已启用' : '已关闭') + '</span></div>' +
             '<div class="kpi-val">' + (auto.active_channels || 0) + ' 个通道</div><div class="hint">Telegram / Bark / Webhook / 企微</div>' +
           '</div>' +
           '<div class="card">' +
-            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">🤖 TG Bot</h3><span class="pill ' + (auto.tg_polling ? 'green' : '') + '">' + (auto.tg_polling ? '轮询中' : '未启用') + '</span></div>' +
+            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">Telegram Bot</h3><span class="pill ' + (auto.tg_polling ? 'green' : '') + '">' + (auto.tg_polling ? '轮询中' : '未启用') + '</span></div>' +
             '<div class="hint">' + esc(auto.tg_status || '未启动远程控制') + '</div>' +
           '</div>' +
           '<div class="card">' +
-            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">🔐 绿锁证书</h3><span class="pill ' + (auto.acme_auto_renew ? 'green' : '') + '">' + (auto.acme_auto_renew ? '自动续签' : '手动') + '</span></div>' +
+            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">绿锁证书</h3><span class="pill ' + (auto.acme_auto_renew ? 'green' : '') + '">' + (auto.acme_auto_renew ? '自动续签' : '手动') + '</span></div>' +
             '<div class="hint mono">' + esc(auto.acme_domain || '未绑定域名') + '</div>' +
             '<div class="hint">' + (auto.acme_expires_at ? ('到期：' + esc(auto.acme_expires_at.slice(0,10))) : esc(auto.acme_summary || '请在 iPad 网关 TLS 页配置')) + '</div>' +
           '</div>' +
@@ -1146,7 +1210,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         '<section class="card">' +
           '<div class="card-head">' +
             '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
-              '<h2 class="card-title">🖥 实时协议日志</h2>' +
+              '<h2 class="card-title">实时协议日志</h2>' +
               '<div class="seg-tabs" style="width:210px">' +
                 '<button class="seg-btn ' + (STATE.logSource === 'vowifi' ? 'active' : '') + '" data-action="log-src" data-val="vowifi">VoWiFi (' + (logs.vowifi || []).length + ')</button>' +
                 '<button class="seg-btn ' + (STATE.logSource === 'reader' ? 'active' : '') + '" data-action="log-src" data-val="reader">APDU (' + (logs.reader || []).length + ')</button>' +
@@ -1154,7 +1218,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
             '</div>' +
             '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
               '<input id="logFilterInput" class="input" style="width:180px;padding:6px 10px" placeholder="关键词过滤…" value="' + esc(STATE.logFilter) + '">' +
-              '<button class="btn btn-xs" data-action="copy-logs">复制日志</button>' +
+              '<button class="btn btn-xs" data-action="copy-logs">' + ICONS.copy + '<span>复制日志</span></button>' +
             '</div>' +
           '</div>' +
           '<div class="terminal" id="logTerm">' + esc(shownLines.length ? shownLines.join('\n') : '暂无匹配日志') + '</div>' +
@@ -1177,7 +1241,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
   function openDownloadModal(){
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">＋ 远程写入 eSIM (LPA)</h3><button class="btn btn-xs btn-icon" data-action="close-modal">✕</button></div>' +
+      '<div class="modal-head"><h3 class="modal-title">远程写入 eSIM (LPA)</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="lpaInput">LPA 激活码</label><textarea id="lpaInput" class="textarea mono" placeholder="LPA:1$smdp.example.com$MATCHING-ID"></textarea></div>' +
       '<div class="field"><label for="lpaCC">确认码 Confirmation Code（可选）</label><input id="lpaCC" class="input mono" placeholder="无确认码请留空"></div>' +
       '<div class="hint">提交后将在 iPad 端后台向当前 USB 读卡器中的 eUICC 芯片执行下载，网页端每 2 秒自动同步写卡日志。</div>' +
@@ -1187,7 +1251,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
   function openRenameModal(iccid, title){
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">重命名 eSIM Profile</h3><button class="btn btn-xs btn-icon" data-action="close-modal">✕</button></div>' +
+      '<div class="modal-head"><h3 class="modal-title">重命名 eSIM Profile</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="renameInput">新名称</label><input id="renameInput" class="input" value="' + esc(title) + '" maxlength="40"><div class="hint mono">ICCID：' + esc(maskStr(iccid, 6, 4)) + '</div></div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-rename" data-iccid="' + esc(iccid) + '">保存名称</button></div>'
     );
@@ -1195,10 +1259,10 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
   function openDeleteModal(iccid, title){
     openModal(
-      '<div class="modal-head"><h3 class="modal-title" style="color:var(--red)">⚠️ 永久删除 eSIM Profile</h3><button class="btn btn-xs btn-icon" data-action="close-modal">✕</button></div>' +
+      '<div class="modal-head"><h3 class="modal-title" style="color:var(--red)">永久删除 eSIM Profile</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<p style="margin:0 0 10px">确认要从 eUICC 芯片中永久删除 <strong>' + esc(title) + '</strong> 吗？</p>' +
       '<div class="hint mono" style="margin-bottom:12px">ICCID：' + esc(iccid) + '</div>' +
-      '<div class="ro-banner" style="background:var(--red-soft);color:var(--red);border-color:rgba(220,38,38,.25)">删除后不可恢复，请确认该号码无需再使用或支持重新下发二维码。</div>' +
+      '<div class="ro-banner" style="border-left-color:var(--red);color:var(--red)">删除后不可恢复，请确认该号码无需再使用或支持重新下发二维码。</div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-danger" data-action="submit-delete" data-iccid="' + esc(iccid) + '">确认删除</button></div>'
     );
   }
@@ -1211,7 +1275,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
           '<div><strong>#' + esc(n.seq_number) + ' ' + esc(n.operation) + '</strong> <span class="pill">' + esc(n.status) + '</span></div>' +
           '<div style="display:flex;gap:6px">' +
-            '<button class="btn btn-xs btn-soft" data-action="notif-send" data-id="' + esc(n.id) + '"' + (ro ? ' disabled' : '') + '>上报</button>' +
+            '<button class="btn btn-xs" data-action="notif-send" data-id="' + esc(n.id) + '"' + (ro ? ' disabled' : '') + '>上报</button>' +
             '<button class="btn btn-xs btn-danger-soft" data-action="notif-remove" data-id="' + esc(n.id) + '"' + (ro ? ' disabled' : '') + '>移除</button>' +
           '</div>' +
         '</div>' +
@@ -1221,7 +1285,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     ).join('') : '<div class="empty">暂无 eUICC 通知记录</div>';
 
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">🔔 eUICC 通知队列</h3><div style="display:flex;gap:6px"><button class="btn btn-xs" data-action="notif-refresh"' + (ro ? ' disabled' : '') + '>🔄 刷新</button><button class="btn btn-xs btn-icon" data-action="close-modal">✕</button></div></div>' +
+      '<div class="modal-head"><h3 class="modal-title">eUICC 通知队列</h3><div style="display:flex;gap:6px"><button class="btn btn-xs" data-action="notif-refresh"' + (ro ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div></div>' +
       body +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">关闭</button></div>'
     );
@@ -1229,7 +1293,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
   function openNewSMSModal(){
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">＋ 发送新短信</h3><button class="btn btn-xs btn-icon" data-action="close-modal">✕</button></div>' +
+      '<div class="modal-head"><h3 class="modal-title">发送新短信</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="newSmsTo">收件人号码</label><input id="newSmsTo" class="input mono" placeholder="例如 +8613800138000"></div>' +
       '<div class="field"><label for="newSmsBody">短信内容</label><textarea id="newSmsBody" class="textarea" placeholder="输入短信内容…"></textarea></div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-new-sms">发送短信</button></div>'
@@ -1238,17 +1302,17 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
 
   function openMoreSheet(){
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">更多功能</h3><button class="btn btn-xs btn-icon" data-action="close-modal">✕</button></div>' +
+      '<div class="modal-head"><h3 class="modal-title">更多</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="stack" style="gap:10px">' +
-        '<button class="btn btn-block" style="justify-content:flex-start;padding:12px 14px" data-action="goto-tab-close" data-val="config">⚙️ 按卡 VoWiFi 配置与 SOCKS5 代理</button>' +
-        '<button class="btn btn-block" style="justify-content:flex-start;padding:12px 14px" data-action="goto-tab-close" data-val="automation">🤖 自动化巡检与实时协议日志</button>' +
-        '<div class="check-row" style="margin:0"><label>自动刷新频率</label><select id="mobilePollSel" class="select" style="width:130px;padding:6px 8px">' +
+        '<button class="btn btn-block" style="justify-content:flex-start;padding:11px 14px" data-action="goto-tab-close" data-val="config">按卡 VoWiFi 策略与 SOCKS5 代理</button>' +
+        '<button class="btn btn-block" style="justify-content:flex-start;padding:11px 14px" data-action="goto-tab-close" data-val="automation">自动化巡检与实时协议日志</button>' +
+        '<div class="check-row" style="margin:0"><label>自动刷新频率</label><select id="mobilePollSel" class="select" style="width:120px;padding:6px 8px">' +
           '<option value="5000"' + (STATE.pollMs===5000?' selected':'') + '>5 秒</option>' +
           '<option value="10000"' + (STATE.pollMs===10000?' selected':'') + '>10 秒</option>' +
           '<option value="30000"' + (STATE.pollMs===30000?' selected':'') + '>30 秒</option>' +
           '<option value="0"' + (STATE.pollMs===0?' selected':'') + '>手动</option>' +
         '</select></div>' +
-        '<button class="btn btn-danger-soft btn-block" data-action="logout">⏏️ 退出登录</button>' +
+        '<button class="btn btn-danger-soft btn-block" data-action="logout">退出登录</button>' +
       '</div>'
     );
   }
@@ -1313,6 +1377,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           STATE.mask = !STATE.mask;
           localStorage.setItem('simdeck.mask', STATE.mask ? '1' : '0');
           applyMaskBtn();
+          updateChrome();
           renderTab();
           break;
         case 'refresh-now':
@@ -1335,7 +1400,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           setTab(btn.getAttribute('data-val') || 'overview');
           break;
 
-        // Overview & Reader
         case 'vowifi-start':
           btn.disabled = true;
           await api('POST', '/api/vowifi/start');
@@ -1366,7 +1430,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           await fetchSnapshot(true);
           break;
 
-        // eSIM Lifecycle
         case 'prof-switch': {
           btn.disabled = true;
           const iccid = btn.getAttribute('data-iccid');
@@ -1440,7 +1503,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           openNotificationsModal();
           break;
 
-        // SMS
         case 'sms-filter':
           STATE.smsFilter = btn.getAttribute('data-val') || 'all';
           renderSMS();
@@ -1486,7 +1548,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           break;
         }
 
-        // Calls & Recordings
         case 'calls-subtab':
           STATE.callsSubTab = btn.getAttribute('data-val') || 'history';
           renderCalls();
@@ -1548,7 +1609,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           break;
         }
 
-        // Config
         case 'save-config': {
           btn.disabled = true;
           const payload = {
@@ -1590,16 +1650,15 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           });
           const out = $('s5TestOut');
           if(out){
-            out.textContent = res.summary || (res.ok ? '✅ 连通成功' : '❌ 连通失败');
+            out.textContent = res.summary || (res.ok ? '连通成功' : '连通失败');
             out.style.color = res.ok ? 'var(--green-text)' : 'var(--red)';
           }
           toast(res.ok ? 'SOCKS5 UDP 连通成功' : 'SOCKS5 UDP 测试失败');
           btn.disabled = false;
-          btn.textContent = '🧪 测试 UDP 连通性';
+          btn.textContent = '测试 UDP 连通性';
           break;
         }
 
-        // Automation & Logs
         case 'patrol-start':
           btn.disabled = true;
           await api('POST', '/api/patrol/start');
@@ -1629,7 +1688,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     }
   }
 
-  // Global Delegated Listeners
   document.addEventListener('click', (e) => {
     const tabBtn = e.target.closest('[data-tab]');
     if(tabBtn){
@@ -1679,7 +1737,6 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
     else clearTimeout(STATE.pollTimer);
   });
 
-  // Boot
   applyTheme();
   applyMaskBtn();
   if($('pollSelect')) $('pollSelect').value = String(STATE.pollMs);
