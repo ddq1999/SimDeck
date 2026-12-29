@@ -126,6 +126,20 @@ final class VoWiFiCardPolicyStore: ObservableObject {
         }
     }
 
+    func exportAll() -> [String: VoWiFiCardPolicy] {
+        policies
+    }
+
+    func mergeAll(_ incoming: [String: VoWiFiCardPolicy]) {
+        guard !incoming.isEmpty else { return }
+        for (k, v) in incoming where !k.isEmpty {
+            policies[k] = v
+        }
+        if let data = try? JSONEncoder().encode(policies) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+
     func socks5Password(forKey key: String) -> String {
         keychain.get(for: "socks5.pwd.\(key)") ?? ""
     }
@@ -215,6 +229,7 @@ final class VoWiFiDiagnosticsTracker: ObservableObject {
         var lastRegistrationMs: Int?
         var registrationSamplesMs: [Int]
         var segments: [VoWiFiTimelineSegment]
+        var lastSeenAt: Date?
     }
 
     private init() {
@@ -225,14 +240,26 @@ final class VoWiFiDiagnosticsTracker: ObservableObject {
             disconnectCount = decoded.disconnectCount
             lastRegistrationMs = decoded.lastRegistrationMs
             registrationSamplesMs = decoded.registrationSamplesMs
-            // Close any unclosed segment left over from a prior app launch
             let now = Date()
+            let fallbackEnd = decoded.lastSeenAt ?? now
+            var didFix = false
             segments = decoded.segments.map { seg in
                 var copy = seg
-                if copy.endedAt == nil { copy.endedAt = now }
+                if copy.endedAt == nil {
+                    copy.endedAt = min(now, max(seg.startedAt, fallbackEnd))
+                    didFix = true
+                }
                 return copy
             }
+            if didFix {
+                save()
+            }
         }
+    }
+
+    func recordHeartbeat(at date: Date = Date()) {
+        guard segments.last?.endedAt == nil else { return }
+        save(heartbeat: date)
     }
 
     var successRatePercent: Double {
@@ -310,18 +337,36 @@ final class VoWiFiDiagnosticsTracker: ObservableObject {
         appendSegment(state: .online, at: now, detail: "稳定注册在线 · \(secStr)", registrationMs: durMs, plmn: plmn)
     }
 
-    func recordHandshakeFailed(plmn: String, reason: String) {
+    func recordHandshakeFailed(plmn: String, reason: String, willRetry: Bool = false) {
         let now = Date()
         currentAttemptStart = nil
         connectedSince = nil
-        appendSegment(state: .disconnected, at: now, detail: "握手失败：\(reason)", plmn: plmn)
+        appendSegment(
+            state: .disconnected,
+            at: now,
+            endedAt: willRetry ? nil : now.addingTimeInterval(1),
+            detail: "握手失败：\(reason)",
+            plmn: plmn
+        )
     }
 
-    func recordUnexpectedDisconnect(plmn: String, reason: String) {
+    func recordUnexpectedDisconnect(plmn: String, reason: String, willAutoReconnect: Bool = false) {
         let now = Date()
         connectedSince = nil
         disconnectCount += 1
-        appendSegment(state: .disconnected, at: now, detail: "意外断线：\(reason)", plmn: plmn)
+        appendSegment(
+            state: .disconnected,
+            at: now,
+            endedAt: willAutoReconnect ? nil : now.addingTimeInterval(1),
+            detail: "意外断线：\(reason)",
+            plmn: plmn
+        )
+    }
+
+    func recordAutoReconnectExhausted(plmn: String) {
+        let now = Date()
+        closeLastSegmentIfOpen(at: now)
+        save()
     }
 
     func recordManualStop(plmn: String) {
@@ -386,12 +431,19 @@ final class VoWiFiDiagnosticsTracker: ObservableObject {
         }
     }
 
-    private func appendSegment(state: VoWiFiTimelineSegment.State, at date: Date, detail: String, registrationMs: Int? = nil, plmn: String) {
+    private func appendSegment(
+        state: VoWiFiTimelineSegment.State,
+        at date: Date,
+        endedAt: Date? = nil,
+        detail: String,
+        registrationMs: Int? = nil,
+        plmn: String
+    ) {
         closeLastSegmentIfOpen(at: date)
         segments.append(VoWiFiTimelineSegment(
             state: state,
             startedAt: date,
-            endedAt: nil,
+            endedAt: endedAt,
             detail: detail,
             registrationMs: registrationMs,
             plmn: plmn
@@ -402,14 +454,15 @@ final class VoWiFiDiagnosticsTracker: ObservableObject {
         save()
     }
 
-    private func save() {
+    private func save(heartbeat: Date = Date()) {
         let state = PersistedState(
             totalAttempts: totalAttempts,
             successfulAttempts: successfulAttempts,
             disconnectCount: disconnectCount,
             lastRegistrationMs: lastRegistrationMs,
             registrationSamplesMs: registrationSamplesMs,
-            segments: segments
+            segments: segments,
+            lastSeenAt: heartbeat
         )
         if let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: storageKey)

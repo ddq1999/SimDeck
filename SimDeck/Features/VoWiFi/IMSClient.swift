@@ -506,6 +506,37 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
+    /// Receives ESP packets until a complete (reassembled if fragmented) IPv4 or IPv6 datagram arrives.
+    private func receiveReassembledIP(useIPv6: Bool, label: String, timeout: Double) async throws -> Data {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.05 else {
+                throw IKEv2SessionError.timeout("\(label) (等待分片超时)")
+            }
+            let raw = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: remaining)
+            if useIPv6 {
+                guard let p6 = IPv6UDPPacket.parsePacket(raw) else { continue }
+                if p6.nextHeader == 44 {
+                    guard let assembled = reassembleIPv6IfNeeded(p6) else { continue }
+                    // Rebuild synthetic 40-byte IPv6 header + reassembled payload so existing parsers work transparently
+                    var hdr = raw.prefix(40)
+                    guard hdr.count == 40 else { continue }
+                    let pLen = UInt16(min(65535, assembled.payload.count))
+                    hdr[4] = UInt8(pLen >> 8)
+                    hdr[5] = UInt8(pLen & 0xFF)
+                    hdr[6] = assembled.nextHeader
+                    return hdr + assembled.payload
+                }
+                return raw
+            } else {
+                if let assembled = reassembleIPv4IfNeeded(raw) {
+                    return assembled
+                }
+            }
+        }
+    }
+
     private func sendAndReceiveSIPPlain(_ sipText: String, localIP: String, to pcscfIP: String, useIPv6: Bool, label: String) async throws -> String {
         let sipData = Data(sipText.utf8)
         let frags: [Data]
@@ -522,7 +553,7 @@ final class IMSClient: @unchecked Sendable {
             throw IMSClientError.missingConfig("构造 IP/UDP 包失败")
         }
         try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
-        let inboundIP = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: 6.0)
+        let inboundIP = try await receiveReassembledIP(useIPv6: useIPv6, label: label, timeout: 6.0)
         if useIPv6 {
             guard let p6 = IPv6UDPPacket.parsePacket(inboundIP), p6.nextHeader == 17, p6.payload.count > 8,
                   let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) else {
@@ -574,7 +605,7 @@ final class IMSClient: @unchecked Sendable {
             }
             try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
             do {
-                inboundIP = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: 3.0)
+                inboundIP = try await receiveReassembledIP(useIPv6: useIPv6, label: label, timeout: 3.0)
                 break
             } catch {
                 lastErr = error
@@ -1231,7 +1262,12 @@ final class IMSClient: @unchecked Sendable {
         var packet = Data(lines.joined(separator: "\r\n").utf8)
         packet.append(sdpData)
 
-        try await sendSIPDatagram(packet, label: "SIP 200 OK (INVITE)")
+        do {
+            try await sendSIPDatagram(packet, label: "SIP 200 OK (INVITE)")
+        } catch {
+            clearCallState()
+            throw error
+        }
         log("✅ 已接听来电 \(number)，启动 \(codec.displayName) RTP (\(remoteIP):\(remotePort))")
         startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
         cb?(.connected(number, Date()))
@@ -2202,6 +2238,12 @@ final class IMSClient: @unchecked Sendable {
         let curProfile = orderedProfiles[min(probeIdx, orderedProfiles.count - 1)]
         let nextMediaKey = "\(remoteIP):\(remotePort):\(codec.kind.rawValue):\(codec.payloadType):\(codec.octetAligned)"
 
+        if code == 200 && alreadyConnected {
+            // RFC 3261 §13.2.2.4: re-ACK retransmitted 200 OK so carrier SBC doesn't drop call after Timer H (~32s)
+            sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: nil)
+            return
+        }
+
         if code == 200 && !alreadyConnected {
             activeCallConnected = true
         }
@@ -2223,6 +2265,12 @@ final class IMSClient: @unchecked Sendable {
                 startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
             }
             cb?(.ringing(number))
+            return
+        }
+
+        if code == 200 && alreadyConnected {
+            // RFC 3261 §13.2.2.4: re-ACK retransmitted 200 OK so carrier SBC doesn't drop call after Timer H (~32s)
+            sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: nil)
             return
         }
 
@@ -2274,14 +2322,28 @@ final class IMSClient: @unchecked Sendable {
     }
 
     private func handleIncomingInvite(headers: [String: String], bodyData: Data) {
+        guard let callIDVal = headers["call-id"] else { return }
         callLock.lock()
-        let busy = (activeCallID != nil)
+        let currentCallID = activeCallID
+        let connected = activeCallConnected
+        let existingToTag = activeCallToTag
         callLock.unlock()
-        if busy {
+        if let currentCallID {
+            if currentCallID == callIDVal {
+                // Retransmitted INVITE for active dialog: re-send 180 Ringing (or 200 OK if already answered) instead of 486 Busy
+                if !connected {
+                    var ringHeaders = headers
+                    if let t = existingToTag, var to = ringHeaders["to"], !to.lowercased().contains("tag=") {
+                        to += ";tag=\(t)"
+                        ringHeaders["to"] = to
+                    }
+                    sendStatusResponse(code: 180, reason: "Ringing", headers: ringHeaders)
+                }
+                return
+            }
             sendStatusResponse(code: 486, reason: "Busy Here", headers: headers)
             return
         }
-        guard let callIDVal = headers["call-id"] else { return }
         let caller = extractSIPUser(headers["from"]) ?? "未知来电"
         let toTag = String(UUID().uuidString.prefix(8)).lowercased()
         let localRTP = UInt16(Int.random(in: 16384...32760) & ~1)

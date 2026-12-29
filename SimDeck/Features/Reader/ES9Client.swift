@@ -140,10 +140,10 @@ final class ES9Client {
         let json = try await post(smdpHost: cleaned, path: "/gsma/rsp2/es9plus/initiateAuthentication", body: body)
 
         guard let tx = json["transactionId"] as? String,
-              let ss1 = (json["serverSigned1"] as? String).flatMap({ Data(base64Encoded: $0) }),
-              let sig1 = (json["serverSignature1"] as? String).flatMap({ Data(base64Encoded: $0) }),
-              let ciPK = (json["euiccCiPKIdToBeUsed"] as? String).flatMap({ Data(base64Encoded: $0) }),
-              let cert = (json["serverCertificate"] as? String).flatMap({ Data(base64Encoded: $0) }) else {
+              let ss1 = (json["serverSigned1"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }),
+              let sig1 = (json["serverSignature1"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }),
+              let ciPK = (json["euiccCiPKIdToBeUsed"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }),
+              let cert = (json["serverCertificate"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }) else {
             throw ES9Error.invalidResponse("initiateAuthentication 缺少必要字段")
         }
 
@@ -167,13 +167,13 @@ final class ES9Client {
         ]
         let json = try await post(smdpHost: smdpHost, path: "/gsma/rsp2/es9plus/authenticateClient", body: body)
 
-        guard let s2 = (json["smdpSigned2"] as? String).flatMap({ Data(base64Encoded: $0) }),
-              let sig2 = (json["smdpSignature2"] as? String).flatMap({ Data(base64Encoded: $0) }),
-              let cert = (json["smdpCertificate"] as? String).flatMap({ Data(base64Encoded: $0) }) else {
+        guard let s2 = (json["smdpSigned2"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }),
+              let sig2 = (json["smdpSignature2"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }),
+              let cert = (json["smdpCertificate"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }) else {
             throw ES9Error.invalidResponse("authenticateClient 缺少必要字段")
         }
 
-        let meta = (json["profileMetadata"] as? String).flatMap { Data(base64Encoded: $0) }
+        let meta = (json["profileMetadata"] as? String).flatMap { Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }
         return ES9AuthenticateClientResponse(
             transactionId: (json["transactionId"] as? String) ?? transactionId,
             profileMetadata: meta,
@@ -194,7 +194,7 @@ final class ES9Client {
         ]
         let json = try await post(smdpHost: smdpHost, path: "/gsma/rsp2/es9plus/getBoundProfilePackage", body: body)
 
-        guard let bpp = (json["boundProfilePackage"] as? String).flatMap({ Data(base64Encoded: $0) }) else {
+        guard let bpp = (json["boundProfilePackage"] as? String).flatMap({ Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }) else {
             throw ES9Error.invalidResponse("getBoundProfilePackage 缺少 boundProfilePackage")
         }
 
@@ -219,16 +219,16 @@ final class ES9Client {
         let body: [String: Any] = [
             "pendingNotification": pendingNotification.base64EncodedString()
         ]
+        let bodyData = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("gsma-rsp-lpad", forHTTPHeaderField: "User-Agent")
         request.setValue("gsma/rsp/v2.2.0", forHTTPHeaderField: "X-Admin-Protocol")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = bodyData
 
         log?("ES9 POST \(urlString) (pendingNotification=\(pendingNotification.count)B)")
-        let bodyData = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         do {
             let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse {
@@ -238,6 +238,7 @@ final class ES9Client {
                     throw ES9Error.httpError(http.statusCode, preview)
                 }
             }
+            try Self.checkNotificationFailureBody(data)
             return
         } catch let err as NSError where Self.isTLSFallbackCandidate(err) {
             log?("ES9 URLSession TLS 失败 (code=\(err.code))，切换 NWConnection TLSv1.2+ 直连…")
@@ -252,6 +253,7 @@ final class ES9Client {
             if !(200...299).contains(status) {
                 throw ES9Error.httpError(status, preview)
             }
+            try Self.checkNotificationFailureBody(respBody)
         } catch {
             let ns = error as NSError
             let under = (ns.userInfo[NSUnderlyingErrorKey] as? NSError)
@@ -263,6 +265,22 @@ final class ES9Client {
             }
             throw error
         }
+    }
+
+    private static func checkNotificationFailureBody(_ data: Data) throws {
+        guard !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let header = json["header"] as? [String: Any],
+              let exec = header["functionExecutionStatus"] as? [String: Any],
+              let status = exec["status"] as? String,
+              status.lowercased() == "failed" else {
+            return
+        }
+        let sd = exec["statusCodeData"] as? [String: Any]
+        let subject = sd?["subjectCode"] as? String ?? "?"
+        let reason = sd?["reasonCode"] as? String ?? "?"
+        let message = sd?["message"] as? String ?? "handleNotification 失败"
+        throw ES9Error.serverFailed(subject: subject, reason: reason, message: message)
     }
 
     static func cleanHost(_ raw: String) -> String {
@@ -457,6 +475,8 @@ final class ES9Client {
                         log?("ES9(NW) rxErr=\(err.localizedDescription) got=\(curBuf.count)B expected=\(expectedTotal.map(String.init) ?? "nil")")
                         if let expectedTotal, curBuf.count < expectedTotal {
                             finish(.failure(ES9Error.invalidResponse("响应被截断 (\(curBuf.count)/\(expectedTotal)B)")))
+                        } else if isChunked {
+                            finish(.failure(ES9Error.invalidResponse("Chunked 响应未完整结束（连接中断）")))
                         } else if !curBuf.isEmpty {
                             finish(.success(curBuf))
                         } else {
@@ -468,6 +488,11 @@ final class ES9Client {
                         if let expectedTotal, curBuf.count < expectedTotal {
                             log?("ES9(NW) early EOF got=\(curBuf.count)B/\(expectedTotal)B")
                             finish(.failure(ES9Error.invalidResponse("响应提前结束被截断 (\(curBuf.count)/\(expectedTotal)B)")))
+                            return
+                        }
+                        if isChunked {
+                            log?("ES9(NW) truncated chunked EOF got=\(curBuf.count)B")
+                            finish(.failure(ES9Error.invalidResponse("Chunked 响应提前结束被截断 (\(curBuf.count)B)")))
                             return
                         }
                         log?("ES9(NW) eof isComplete got=\(curBuf.count)B")

@@ -47,7 +47,7 @@ struct NotificationsSheet: View {
                 }
             }
             .task {
-                if usbReader.connectedSlotName != nil {
+                if usbReader.connectedSlotName != nil && !usbReader.isBusy && !usbReader.isDownloading {
                     await usbReader.refreshNotifications()
                 }
             }

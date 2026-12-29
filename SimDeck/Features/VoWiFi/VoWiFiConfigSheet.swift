@@ -10,12 +10,23 @@ struct VoWiFiConfigSheet: View {
     @State private var pcapURL: URL?
     @State private var pcapStatus: String?
     @State private var socks5PasswordDraft = ""
+    @State private var isSyncingPassword = false
     @State private var isTestingSocks5 = false
     @State private var socks5TestResult: String?
 
     private var matchingPresets: [CarrierVoWiFiPreset] {
         guard let plmn = identity?.plmn, !plmn.isEmpty else { return [] }
         return CarrierVoWiFiPreset.builtIn.filter { $0.plmn == plmn }
+    }
+
+    private func syncPasswordForActivePolicy() {
+        isSyncingPassword = true
+        defer { isSyncingPassword = false }
+        if !voWiFiManager.activePolicyKey.isEmpty {
+            socks5PasswordDraft = VoWiFiCardPolicyStore.shared.socks5Password(forKey: voWiFiManager.activePolicyKey)
+        } else {
+            socks5PasswordDraft = ""
+        }
     }
 
     private func applyPreset(_ preset: CarrierVoWiFiPreset) {
@@ -54,6 +65,12 @@ struct VoWiFiConfigSheet: View {
                         TextField("可选：自定义 15 位 IMEI（仅存本机，留空使用默认）", text: $voWiFiManager.customIMEI)
                             .keyboardType(.numberPad)
                             .font(.footnote.monospaced())
+                        let digits = voWiFiManager.customIMEI.filter(\.isNumber)
+                        if !digits.isEmpty && digits.count != 15 {
+                            Text("当前已输入 \(digits.count) 位数字，需满 15 位才会在 IKEv2/SIP 中生效")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
                     } else {
                         let gen = voWiFiManager.effectiveIMEI(for: identity)
                         LabeledContent("机型模拟 IMEI") {
@@ -175,10 +192,15 @@ struct VoWiFiConfigSheet: View {
                                 .font(.caption.monospaced())
                         }
                         LabeledContent("端口") {
-                            TextField("1080", value: $voWiFiManager.socks5ProxyPort, format: .number)
+                            TextField("1080", value: $voWiFiManager.socks5ProxyPort, format: .number.grouping(.never))
                                 .multilineTextAlignment(.trailing)
                                 .keyboardType(.numberPad)
                                 .font(.caption.monospaced())
+                        }
+                        if !(1...65535).contains(voWiFiManager.socks5ProxyPort) {
+                            Text("端口号须在 1–65535 之间")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
                         }
                         LabeledContent("用户名") {
                             TextField("可选", text: $voWiFiManager.socks5ProxyUsername)
@@ -194,9 +216,8 @@ struct VoWiFiConfigSheet: View {
                                 .autocorrectionDisabled()
                                 .font(.caption.monospaced())
                                 .onChange(of: socks5PasswordDraft) { _, newValue in
-                                    if !voWiFiManager.activePolicyKey.isEmpty {
-                                        VoWiFiCardPolicyStore.shared.setSocks5Password(newValue, forKey: voWiFiManager.activePolicyKey)
-                                    }
+                                    guard !isSyncingPassword, !voWiFiManager.activePolicyKey.isEmpty else { return }
+                                    VoWiFiCardPolicyStore.shared.setSocks5Password(newValue, forKey: voWiFiManager.activePolicyKey)
                                 }
                         }
                         Button {
@@ -204,7 +225,7 @@ struct VoWiFiConfigSheet: View {
                             socks5TestResult = nil
                             let cfg = SOCKS5ProxyConfig(
                                 host: voWiFiManager.socks5ProxyHost,
-                                port: UInt16(clamping: max(1, min(65535, voWiFiManager.socks5ProxyPort))),
+                                port: UInt16(voWiFiManager.socks5ProxyPort),
                                 username: voWiFiManager.socks5ProxyUsername,
                                 password: socks5PasswordDraft
                             )
@@ -226,7 +247,11 @@ struct VoWiFiConfigSheet: View {
                             }
                             .font(.caption.weight(.semibold))
                         }
-                        .disabled(isTestingSocks5 || voWiFiManager.socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(
+                            isTestingSocks5
+                            || voWiFiManager.socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || !(1...65535).contains(voWiFiManager.socks5ProxyPort)
+                        )
 
                         if let socks5TestResult {
                             Text(socks5TestResult)
@@ -357,9 +382,12 @@ struct VoWiFiConfigSheet: View {
             .navigationTitle("查看 / 修改配置")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                if !voWiFiManager.activePolicyKey.isEmpty {
-                    socks5PasswordDraft = VoWiFiCardPolicyStore.shared.socks5Password(forKey: voWiFiManager.activePolicyKey)
-                }
+                syncPasswordForActivePolicy()
+            }
+            .onChange(of: voWiFiManager.activePolicyKey) { _, _ in
+                syncPasswordForActivePolicy()
+                socks5TestResult = nil
+                presetAppliedToast = nil
             }
             .sheet(isPresented: $showEPDGChecker) {
                 EPDGCheckSheet(voWiFiManager: voWiFiManager, activeIdentity: identity)

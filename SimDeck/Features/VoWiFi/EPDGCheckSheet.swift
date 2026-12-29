@@ -53,6 +53,7 @@ struct EPDGCheckSheet: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .disabled(isChecking)
                     }
 
                     HStack(spacing: 10) {
@@ -183,6 +184,7 @@ struct EPDGCheckSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .disabled(isChecking)
                     }
                 }
             }

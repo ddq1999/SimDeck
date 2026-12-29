@@ -177,16 +177,17 @@ enum EPDGCompatibilityChecker {
         let realV4 = allV4.filter { !isLoopbackOrInvalid($0) }
         let realV6 = allV6.filter { !isLoopbackOrInvalid($0) }
         let hasLoopback = (allV4 + allV6).contains { isLoopbackOrInvalid($0) }
+        let usedResolver = aResult.error == nil ? aResult.resolver : aaaaResult.resolver
 
         let verdict: EPDGCheckVerdict
         if !realV4.isEmpty || !realV6.isEmpty {
             verdict = .supported
         } else if hasLoopback {
             verdict = .sinkholed
-        } else if status == 3 {
+        } else if status == 3 || status == 0 {
             verdict = .nxdomain
         } else {
-            verdict = .nxdomain
+            verdict = .networkError("DNS 解析返回异常状态码 (\(status.map(String.init) ?? "unknown"))")
         }
 
         return EPDGCheckResult(
@@ -198,7 +199,7 @@ enum EPDGCompatibilityChecker {
             systemIsFakeIP: sysFake,
             latencyMs: latencyMs,
             dnsStatus: status,
-            resolverUsed: aResult.resolver,
+            resolverUsed: usedResolver,
             verdict: verdict
         )
     }
@@ -208,9 +209,12 @@ enum EPDGCompatibilityChecker {
     }
 
     private static func queryDoH(host: String, type: String) async -> (ips: [String], status: Int?, resolver: String, error: String?) {
+        guard let encodedHost = host.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return ([], nil, "dns.google", "域名包含非法字符")
+        }
         let endpoints: [(name: String, url: String)] = [
-            ("dns.google", "https://dns.google/resolve?name=\(host)&type=\(type)"),
-            ("cloudflare-dns", "https://cloudflare-dns.com/dns-query?name=\(host)&type=\(type)")
+            ("dns.google", "https://dns.google/resolve?name=\(encodedHost)&type=\(type)"),
+            ("cloudflare-dns", "https://cloudflare-dns.com/dns-query?name=\(encodedHost)&type=\(type)")
         ]
         var lastErr: String?
         let expectedType = (type == "AAAA") ? 28 : 1
@@ -221,7 +225,11 @@ enum EPDGCompatibilityChecker {
             req.timeoutInterval = 8
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    lastErr = "HTTP \(http.statusCode)"
+                    continue
+                }
                 guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     lastErr = "响应解析失败"
                     continue

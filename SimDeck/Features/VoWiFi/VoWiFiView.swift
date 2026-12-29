@@ -9,6 +9,7 @@ struct VoWiFiView: View {
         List {
                 Section {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let now = (voWiFiManager.isReady || voWiFiManager.isRunning) ? ctx.date : (diag.segments.last?.endedAt ?? ctx.date)
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 10) {
                                 diagMetric(
@@ -28,14 +29,15 @@ struct VoWiFiView: View {
                                 )
                                 diagMetric(
                                     title: "IMS 在线率",
-                                    value: String(format: "%.1f%%", diag.imsUptimePercent(now: ctx.date)),
-                                    sub: voWiFiManager.isReady ? diag.formattedUptime(at: ctx.date) : "离线"
+                                    value: String(format: "%.1f%%", diag.imsUptimePercent(now: now)),
+                                    sub: voWiFiManager.isReady ? diag.formattedUptime(at: now) : "离线"
                                 )
                             }
 
                             if !diag.segments.isEmpty {
                                 let recent = Array(diag.segments.suffix(24))
-                                let totalDur = max(1.0, recent.reduce(0.0) { $0 + $1.durationSeconds(now: ctx.date) })
+                                let rawDurs = recent.map { max(1.0, $0.durationSeconds(now: now)) }
+                                let totalDur = max(1.0, rawDurs.reduce(0.0, +))
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
                                         Text("状态时序（近 \(recent.count) 段）")
@@ -47,23 +49,29 @@ struct VoWiFiView: View {
                                             .foregroundStyle(voWiFiManager.isReady ? .green : .secondary)
                                     }
                                     GeometryReader { geo in
-                                        HStack(spacing: 1.5) {
-                                            ForEach(recent) { seg in
-                                                let ratio = seg.durationSeconds(now: ctx.date) / totalDur
+                                        let gap: CGFloat = 1.5
+                                        let usable = max(1, geo.size.width - gap * CGFloat(max(0, recent.count - 1)))
+                                        let minW: CGFloat = min(4, usable / CGFloat(max(1, recent.count)))
+                                        let rawWidths = rawDurs.map { max(minW, usable * CGFloat($0 / totalDur)) }
+                                        let widthSum = max(1, rawWidths.reduce(0, +))
+                                        let scale = usable / widthSum
+                                        HStack(spacing: gap) {
+                                            ForEach(Array(recent.enumerated()), id: \.element.id) { idx, seg in
                                                 RoundedRectangle(cornerRadius: 3)
                                                     .fill(segmentColor(seg.state))
-                                                    .frame(width: max(4, geo.size.width * ratio - 1.5))
+                                                    .frame(width: max(2, rawWidths[idx] * scale))
                                             }
                                         }
                                     }
                                     .frame(height: 10)
+                                    .clipped()
 
                                     ForEach(Array(recent.suffix(4).reversed())) { seg in
                                         HStack(spacing: 6) {
                                             Circle()
                                                 .fill(segmentColor(seg.state))
                                                 .frame(width: 6, height: 6)
-                                            Text("\(seg.startedAt.formatted(date: .omitted, time: .standard))–\((seg.endedAt ?? ctx.date).formatted(date: .omitted, time: .standard))")
+                                            Text("\(seg.startedAt.formatted(date: .omitted, time: .standard))–\((seg.endedAt ?? now).formatted(date: .omitted, time: .standard))")
                                                 .font(.caption2.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                             Text(seg.detail)
@@ -173,9 +181,16 @@ struct VoWiFiView: View {
                     }
 
                     if let tunnel = voWiFiManager.espTunnel {
-                        LabeledContent("内网 IPv4", value: tunnel.innerIPv4.isEmpty ? "—" : tunnel.innerIPv4)
-                        LabeledContent("P-CSCF", value: tunnel.pcscfAddresses.isEmpty ? "—" : tunnel.pcscfAddresses.joined(separator: ", "))
-                        LabeledContent("DNS", value: tunnel.dnsAddresses.isEmpty ? "—" : tunnel.dnsAddresses.joined(separator: ", "))
+                        if !tunnel.innerIPv4.isEmpty || tunnel.innerIPv6.isEmpty {
+                            LabeledContent("内网 IPv4", value: tunnel.innerIPv4.isEmpty ? "—" : tunnel.innerIPv4)
+                        }
+                        if !tunnel.innerIPv6.isEmpty {
+                            LabeledContent("内网 IPv6", value: tunnel.innerIPv6)
+                        }
+                        let pcscfAll = tunnel.pcscfAddresses + tunnel.pcscfIPv6Addresses
+                        let dnsAll = tunnel.dnsAddresses + tunnel.dnsIPv6Addresses
+                        LabeledContent("P-CSCF", value: pcscfAll.isEmpty ? "—" : pcscfAll.joined(separator: ", "))
+                        LabeledContent("DNS", value: dnsAll.isEmpty ? "—" : dnsAll.joined(separator: ", "))
                     }
                 }
 

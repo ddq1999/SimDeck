@@ -70,6 +70,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
+            self.isRunning = false
             return
         }
 
@@ -80,6 +81,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
         // 1-second silent mono Float32 buffer at 8 kHz (ultra-low CPU/memory)
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000) else {
+            self.isRunning = false
             return
         }
         buffer.frameLength = 8000
@@ -120,6 +122,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
                 player?.stop()
                 self.engine = nil
                 self.player = nil
+                self.isRunning = false
                 startLocked()
             }
         }
@@ -132,6 +135,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
         engine?.stop()
         player = nil
         engine = nil
+        isRunning = false
         startLocked()
     }
 

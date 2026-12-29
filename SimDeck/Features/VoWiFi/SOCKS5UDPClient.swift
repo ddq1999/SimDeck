@@ -91,98 +91,111 @@ final class SOCKS5UDPClient: @unchecked Sendable {
         }
         updateTarget(host: targetHost, port: targetPort)
 
-        let tcp = NWConnection(host: NWEndpoint.Host(proxy.trimmedHost), port: nwProxyPort, using: .tcp)
-        lock.lock()
-        self.tcpControl = tcp
-        self.isClosed = false
-        lock.unlock()
+        return try await withTaskCancellationHandler {
+            do {
+                let tcp = NWConnection(host: NWEndpoint.Host(proxy.trimmedHost), port: nwProxyPort, using: .tcp)
+                lock.lock()
+                self.tcpControl = tcp
+                self.isClosed = false
+                lock.unlock()
 
-        try await Self.waitReady(conn: tcp, queue: queue, timeout: timeout, stage: "TCP 连接代理 \(proxy.trimmedHost):\(proxy.port)")
+                try await Self.waitReady(conn: tcp, queue: queue, timeout: timeout, stage: "TCP 连接代理 \(proxy.trimmedHost):\(proxy.port)")
 
-        // 1. RFC 1928 Greeting
-        let hasAuth = !proxy.username.isEmpty || !proxy.password.isEmpty
-        let greeting: Data = hasAuth ? Data([0x05, 0x02, 0x00, 0x02]) : Data([0x05, 0x01, 0x00])
-        try await Self.tcpSend(conn: tcp, data: greeting, queue: queue, timeout: timeout, stage: "发送握手")
-        let methodResp = try await Self.tcpReadExact(conn: tcp, count: 2, queue: queue, timeout: timeout, stage: "读取认证方式")
-        guard methodResp[0] == 0x05 else {
-            throw SOCKS5Error.protocolError("服务端非 SOCKS5 (VER=\(methodResp[0]))")
-        }
-        let chosenMethod = methodResp[1]
-        if chosenMethod == 0xFF {
-            throw SOCKS5Error.authFailed
-        }
+                // 1. RFC 1928 Greeting
+                let hasAuth = !proxy.username.isEmpty || !proxy.password.isEmpty
+                let greeting: Data = hasAuth ? Data([0x05, 0x02, 0x00, 0x02]) : Data([0x05, 0x01, 0x00])
+                try await Self.tcpSend(conn: tcp, data: greeting, queue: queue, timeout: timeout, stage: "发送握手")
+                let methodResp = try await Self.tcpReadExact(conn: tcp, count: 2, queue: queue, timeout: timeout, stage: "读取认证方式")
+                guard methodResp[0] == 0x05 else {
+                    throw SOCKS5Error.protocolError("服务端非 SOCKS5 (VER=\(methodResp[0]))")
+                }
+                let chosenMethod = methodResp[1]
+                if chosenMethod == 0xFF {
+                    throw SOCKS5Error.authFailed
+                }
 
-        // 2. Optional RFC 1929 Username / Password Subnegotiation
-        if chosenMethod == 0x02 {
-            let uBytes = Data(proxy.username.utf8)
-            let pBytes = Data(proxy.password.utf8)
-            guard uBytes.count <= 255, pBytes.count <= 255 else {
-                throw SOCKS5Error.protocolError("用户名或密码超过 255 字节")
+                // 2. Optional RFC 1929 Username / Password Subnegotiation
+                if chosenMethod == 0x02 {
+                    let uBytes = Data(proxy.username.utf8)
+                    let pBytes = Data(proxy.password.utf8)
+                    guard uBytes.count <= 255, pBytes.count <= 255 else {
+                        throw SOCKS5Error.protocolError("用户名或密码超过 255 字节")
+                    }
+                    var authReq = Data([0x01, UInt8(uBytes.count)])
+                    authReq.append(uBytes)
+                    authReq.append(UInt8(pBytes.count))
+                    authReq.append(pBytes)
+                    try await Self.tcpSend(conn: tcp, data: authReq, queue: queue, timeout: timeout, stage: "发送账号认证")
+                    let authResp = try await Self.tcpReadExact(conn: tcp, count: 2, queue: queue, timeout: timeout, stage: "读取认证结果")
+                    guard authResp[0] == 0x01, authResp[1] == 0x00 else {
+                        throw SOCKS5Error.authFailed
+                    }
+                } else if chosenMethod != 0x00 {
+                    throw SOCKS5Error.protocolError("不支持的认证方法 \(chosenMethod)")
+                }
+
+                // 3. RFC 1928 CMD = 0x03 (UDP ASSOCIATE) with 0.0.0.0:0
+                let assocReq = Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                try await Self.tcpSend(conn: tcp, data: assocReq, queue: queue, timeout: timeout, stage: "发送 UDP ASSOCIATE")
+
+                let replyHead = try await Self.tcpReadExact(conn: tcp, count: 4, queue: queue, timeout: timeout, stage: "读取 UDP ASSOCIATE 响应头")
+                guard replyHead[0] == 0x05 else {
+                    throw SOCKS5Error.protocolError("UDP ASSOCIATE 响应版本错误")
+                }
+                guard replyHead[1] == 0x00 else {
+                    throw SOCKS5Error.commandRejected(replyHead[1])
+                }
+
+                let atyp = replyHead[3]
+                var boundHost: String
+                switch atyp {
+                case 0x01:
+                    let addr = try await Self.tcpReadExact(conn: tcp, count: 4, queue: queue, timeout: timeout, stage: "读取 IPv4 中继地址")
+                    boundHost = addr.map { String($0) }.joined(separator: ".")
+                case 0x03:
+                    let lenByte = try await Self.tcpReadExact(conn: tcp, count: 1, queue: queue, timeout: timeout, stage: "读取域名长度")[0]
+                    if lenByte > 0 {
+                        let dom = try await Self.tcpReadExact(conn: tcp, count: Int(lenByte), queue: queue, timeout: timeout, stage: "读取域名")
+                        boundHost = String(data: dom, encoding: .utf8) ?? proxy.trimmedHost
+                    } else {
+                        boundHost = proxy.trimmedHost
+                    }
+                case 0x04:
+                    let addr = try await Self.tcpReadExact(conn: tcp, count: 16, queue: queue, timeout: timeout, stage: "读取 IPv6 中继地址")
+                    boundHost = Self.formatIPv6(addr)
+                default:
+                    throw SOCKS5Error.protocolError("未知 BND.ATYP \(atyp)")
+                }
+
+                let portBytes = try await Self.tcpReadExact(conn: tcp, count: 2, queue: queue, timeout: timeout, stage: "读取中继端口")
+                let relayPort = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
+                guard relayPort > 0, let nwRelayPort = NWEndpoint.Port(rawValue: relayPort) else {
+                    throw SOCKS5Error.protocolError("代理返回无效 UDP 中继端口 \(relayPort)")
+                }
+
+                // Standard RFC 1928 practice: if proxy binds wildcard 0.0.0.0 or ::, send UDP packets to proxy's host address
+                if boundHost == "0.0.0.0" || boundHost == "::" || boundHost.isEmpty {
+                    boundHost = proxy.trimmedHost
+                }
+
+                // 4. Open UDP connection to relay endpoint
+                let udp = NWConnection(host: NWEndpoint.Host(boundHost), port: nwRelayPort, using: .udp)
+                lock.lock()
+                self.udpRelay = udp
+                lock.unlock()
+
+                try await Self.waitReady(conn: udp, queue: queue, timeout: timeout, stage: "UDP 中继连接 \(boundHost):\(relayPort)")
+
+                // 5. Watch TCP control socket: per RFC 1928, UDP association terminates when TCP closes
+                watchTCPControl(conn: tcp)
+                return (boundHost, relayPort)
+            } catch {
+                self.close()
+                throw error
             }
-            var authReq = Data([0x01, UInt8(uBytes.count)])
-            authReq.append(uBytes)
-            authReq.append(UInt8(pBytes.count))
-            authReq.append(pBytes)
-            try await Self.tcpSend(conn: tcp, data: authReq, queue: queue, timeout: timeout, stage: "发送账号认证")
-            let authResp = try await Self.tcpReadExact(conn: tcp, count: 2, queue: queue, timeout: timeout, stage: "读取认证结果")
-            guard authResp[0] == 0x01, authResp[1] == 0x00 else {
-                throw SOCKS5Error.authFailed
-            }
-        } else if chosenMethod != 0x00 {
-            throw SOCKS5Error.protocolError("不支持的认证方法 \(chosenMethod)")
+        } onCancel: {
+            self.close()
         }
-
-        // 3. RFC 1928 CMD = 0x03 (UDP ASSOCIATE) with 0.0.0.0:0
-        let assocReq = Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        try await Self.tcpSend(conn: tcp, data: assocReq, queue: queue, timeout: timeout, stage: "发送 UDP ASSOCIATE")
-
-        let replyHead = try await Self.tcpReadExact(conn: tcp, count: 4, queue: queue, timeout: timeout, stage: "读取 UDP ASSOCIATE 响应头")
-        guard replyHead[0] == 0x05 else {
-            throw SOCKS5Error.protocolError("UDP ASSOCIATE 响应版本错误")
-        }
-        guard replyHead[1] == 0x00 else {
-            throw SOCKS5Error.commandRejected(replyHead[1])
-        }
-
-        let atyp = replyHead[3]
-        var boundHost: String
-        switch atyp {
-        case 0x01:
-            let addr = try await Self.tcpReadExact(conn: tcp, count: 4, queue: queue, timeout: timeout, stage: "读取 IPv4 中继地址")
-            boundHost = addr.map { String($0) }.joined(separator: ".")
-        case 0x03:
-            let lenByte = try await Self.tcpReadExact(conn: tcp, count: 1, queue: queue, timeout: timeout, stage: "读取域名长度")[0]
-            let dom = try await Self.tcpReadExact(conn: tcp, count: Int(lenByte), queue: queue, timeout: timeout, stage: "读取域名")
-            boundHost = String(data: dom, encoding: .utf8) ?? proxy.trimmedHost
-        case 0x04:
-            let addr = try await Self.tcpReadExact(conn: tcp, count: 16, queue: queue, timeout: timeout, stage: "读取 IPv6 中继地址")
-            boundHost = Self.formatIPv6(addr)
-        default:
-            throw SOCKS5Error.protocolError("未知 BND.ATYP \(atyp)")
-        }
-
-        let portBytes = try await Self.tcpReadExact(conn: tcp, count: 2, queue: queue, timeout: timeout, stage: "读取中继端口")
-        let relayPort = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
-        guard relayPort > 0, let nwRelayPort = NWEndpoint.Port(rawValue: relayPort) else {
-            throw SOCKS5Error.protocolError("代理返回无效 UDP 中继端口 \(relayPort)")
-        }
-
-        // Standard RFC 1928 practice: if proxy binds wildcard 0.0.0.0 or ::, send UDP packets to proxy's host address
-        if boundHost == "0.0.0.0" || boundHost == "::" || boundHost.isEmpty {
-            boundHost = proxy.trimmedHost
-        }
-
-        // 4. Open UDP connection to relay endpoint
-        let udp = NWConnection(host: NWEndpoint.Host(boundHost), port: nwRelayPort, using: .udp)
-        lock.lock()
-        self.udpRelay = udp
-        lock.unlock()
-
-        try await Self.waitReady(conn: udp, queue: queue, timeout: timeout, stage: "UDP 中继连接 \(boundHost):\(relayPort)")
-
-        // 5. Watch TCP control socket: per RFC 1928, UDP association terminates when TCP closes
-        watchTCPControl(conn: tcp)
-        return (boundHost, relayPort)
     }
 
     private func watchTCPControl(conn: NWConnection) {
@@ -198,6 +211,8 @@ final class SOCKS5UDPClient: @unchecked Sendable {
             if closedAlready { return }
             if isComplete || error != nil {
                 let reason = error?.localizedDescription ?? "SOCKS5 TCP 控制连接已断开"
+                // Immediately tear down UDP relay so in-flight IKE/IMS waits abort cleanly
+                self.close()
                 cb?(reason)
             } else {
                 self.watchTCPControl(conn: conn)
@@ -235,13 +250,13 @@ final class SOCKS5UDPClient: @unchecked Sendable {
             completion(nil, SOCKS5Error.closed)
             return
         }
-        udp.receiveMessage { data, _, _, err in
+        udp.receiveMessage { data, _, isComplete, err in
             if let err {
                 completion(nil, err)
                 return
             }
             guard let data else {
-                completion(nil, nil)
+                completion(nil, isComplete ? SOCKS5Error.closed : nil)
                 return
             }
             if let unwrapped = Self.unwrapUDPDatagram(data) {
@@ -378,6 +393,7 @@ final class SOCKS5UDPClient: @unchecked Sendable {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }
                 done = true
+                conn.stateUpdateHandler = nil
                 cont.resume(with: res)
             }
             queue.asyncAfter(deadline: .now() + timeout) {
@@ -387,7 +403,8 @@ final class SOCKS5UDPClient: @unchecked Sendable {
                 switch state {
                 case .ready: finish(.success(()))
                 case .failed(let e): finish(.failure(e))
-                case .waiting(let e): finish(.failure(e))
+                // Do NOT abort on .waiting: iOS pauses LAN connections in .waiting during Local Network permission prompt
+                case .waiting: break
                 case .cancelled: finish(.failure(CancellationError()))
                 default: break
                 }
@@ -417,9 +434,11 @@ final class SOCKS5UDPClient: @unchecked Sendable {
     }
 
     private static func tcpReadExact(conn: NWConnection, count: Int, queue: DispatchQueue, timeout: Double, stage: String) async throws -> Data {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+        guard count > 0 else { return Data() }
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let lock = NSLock()
             var done = false
+            var accumulated = Data()
             @Sendable func finish(_ res: Result<Data, Error>) {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }
@@ -429,14 +448,33 @@ final class SOCKS5UDPClient: @unchecked Sendable {
             queue.asyncAfter(deadline: .now() + timeout) {
                 finish(.failure(SOCKS5Error.timeout(stage)))
             }
-            conn.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, isComplete, err in
-                if let err { finish(.failure(err)); return }
-                guard let data, data.count == count else {
-                    finish(.failure(SOCKS5Error.protocolError("\(stage) 字节不足 (complete=\(isComplete))")))
+            @Sendable func readMore() {
+                lock.lock()
+                if done { lock.unlock(); return }
+                let remaining = count - accumulated.count
+                lock.unlock()
+                if remaining <= 0 {
+                    lock.lock(); let out = accumulated; lock.unlock()
+                    finish(.success(out))
                     return
                 }
-                finish(.success(data))
+                conn.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, isComplete, err in
+                    if let err { finish(.failure(err)); return }
+                    lock.lock()
+                    if let data { accumulated.append(data) }
+                    let currentLen = accumulated.count
+                    let snapshot = accumulated
+                    lock.unlock()
+                    if currentLen >= count {
+                        finish(.success(snapshot.prefix(count)))
+                    } else if isComplete {
+                        finish(.failure(SOCKS5Error.protocolError("\(stage) 字节不足 (\(currentLen)/\(count))")))
+                    } else {
+                        readMore()
+                    }
+                }
             }
+            readMore()
         }
     }
 }

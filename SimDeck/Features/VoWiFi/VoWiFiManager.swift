@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import AudioToolbox
 import UserNotifications
+import Darwin
 
 @MainActor
 final class VoWiFiManager: ObservableObject {
@@ -33,7 +34,18 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var activePolicyKey: String = ""
     @Published private(set) var activePolicyLabel: String = "全局默认"
     private var isLoadingPolicy = false
-    @Published var enableBackgroundKeepAlive = true
+    @Published var enableBackgroundKeepAlive: Bool = true {
+        didSet {
+            UserDefaults.standard.set(enableBackgroundKeepAlive, forKey: Self.backgroundKeepAliveKey)
+            if !enableBackgroundKeepAlive {
+                if !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling && !LocalGatewayServer.shared.isToggleOn {
+                    BackgroundKeepAlive.shared.stop()
+                }
+            } else if imsRegistration != nil || isRunning {
+                BackgroundKeepAlive.shared.start()
+            }
+        }
+    }
     @Published var autoReconnectEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(autoReconnectEnabled, forKey: Self.autoReconnectKey)
@@ -78,6 +90,7 @@ final class VoWiFiManager: ObservableObject {
     private var handshakeTask: Task<Void, Never>?
     private var handshakeGeneration: UInt64 = 0
     private var autoReconnectTask: Task<Void, Never>?
+    private var autoReconnectGeneration: UInt64 = 0
 
     var isToggleOn: Bool {
         isEnabled || isRunning || isAutoReconnecting
@@ -98,10 +111,14 @@ final class VoWiFiManager: ObservableObject {
     private var incomingRingTask: Task<Void, Never>?
     private let callHistoryKey = "simdeck.call_history.v1"
     private static let customIMEIKey = "simdeck.custom_imei.v1"
+    private static let backgroundKeepAliveKey = "simdeck.vowifi.bg_keepalive.v1"
     private static let autoReconnectKey = "simdeck.vowifi.auto_reconnect.v1"
     private static let autoReconnectMaxKey = "simdeck.vowifi.auto_reconnect_max.v1"
 
     init() {
+        if UserDefaults.standard.object(forKey: Self.backgroundKeepAliveKey) != nil {
+            enableBackgroundKeepAlive = UserDefaults.standard.bool(forKey: Self.backgroundKeepAliveKey)
+        }
         autoReconnectEnabled = UserDefaults.standard.bool(forKey: Self.autoReconnectKey)
         let savedMax = UserDefaults.standard.integer(forKey: Self.autoReconnectMaxKey)
         autoReconnectMaxAttempts = (1...5).contains(savedMax) ? savedMax : 3
@@ -265,7 +282,8 @@ final class VoWiFiManager: ObservableObject {
             needsReconnectAfterSwitch = false
             return
         }
-        let switched = !currentIMSI.isEmpty && currentIMSI != newIdentity.imsi
+        let activeIMSI = currentIMSI.isEmpty ? (lastIdentity?.imsi ?? "") : currentIMSI
+        let switched = !activeIMSI.isEmpty && activeIMSI != newIdentity.imsi
         if switched && (isEnabled || isRunning || isAutoReconnecting) {
             stop()
             needsReconnectAfterSwitch = true
@@ -281,6 +299,9 @@ final class VoWiFiManager: ObservableObject {
         generation: UInt64? = nil,
         isReconnect: Bool = false
     ) async {
+        if !isReconnect {
+            cancelAutoReconnect()
+        }
         let gen: UInt64
         if let provided = generation {
             guard provided == handshakeGeneration else { return }
@@ -379,10 +400,44 @@ final class VoWiFiManager: ObservableObject {
             activeStage = nil
             isEnabled = false
             statusSummary = "ePDG DNS 未返回可用 IP 地址"
+            VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: "ePDG DNS 未返回可用 IP 地址")
             return
         }
 
-        if EPDGResolver.isFakeIP(primaryIP) && useDoHBypassFakeIP && customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // Validate per-card SOCKS5 config BEFORE connecting (fail closed — never silently leak direct ePDG traffic)
+        let activeSocks5: SOCKS5ProxyConfig?
+        if socks5ProxyEnabled {
+            let host = socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty, (1...65535).contains(socks5ProxyPort) else {
+                guard !isStale() else { return }
+                failedStage = .ike
+                activeStage = nil
+                isEnabled = false
+                let msg = "已开启按卡 SOCKS5 代理，但代理地址为空或端口无效（1–65535）"
+                statusSummary = msg
+                log("❌ \(msg)")
+                VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: msg)
+                return
+            }
+            let pwd = activePolicyKey.isEmpty ? "" : VoWiFiCardPolicyStore.shared.socks5Password(forKey: activePolicyKey)
+            activeSocks5 = SOCKS5ProxyConfig(
+                host: host,
+                port: UInt16(socks5ProxyPort),
+                username: socks5ProxyUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: pwd
+            )
+        } else {
+            activeSocks5 = nil
+        }
+
+        let trimmedOverride = customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let overrideIsIPLiteral: Bool = {
+            guard !trimmedOverride.isEmpty else { return false }
+            var a4 = in_addr(); var a6 = in6_addr()
+            return inet_pton(AF_INET, trimmedOverride, &a4) == 1 || inet_pton(AF_INET6, trimmedOverride, &a6) == 1
+        }()
+
+        if EPDGResolver.isFakeIP(primaryIP) && !overrideIsIPLiteral && (useDoHBypassFakeIP || activeSocks5 != nil) {
             log("ℹ️ 检测到 Fake-IP (\(primaryIP))，自动通过 DoH 查询真实 ePDG IP…")
             if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), let firstReal = realIPs.first {
                 guard !isStale() else { return }
@@ -395,6 +450,10 @@ final class VoWiFiManager: ObservableObject {
                 cachedRealEPDGIP = cached
                 log("ℹ️ DoH 无响应，使用缓存的真实 ePDG IP: \(cached)")
                 primaryIP = cached
+            } else if activeSocks5 != nil {
+                // Never forward local Fake-IP (198.18.x.x) to a remote SOCKS5 proxy; let SOCKS5 resolve the FQDN (ATYP=0x03)
+                log("ℹ️ DoH 无响应，改为通过 SOCKS5 代理远程解析域名 \(targetHost)")
+                primaryIP = targetHost
             } else {
                 guard !isStale() else { return }
                 log("⚠️ DoH 未获取到真实 IP，继续尝试 \(primaryIP)")
@@ -404,19 +463,6 @@ final class VoWiFiManager: ObservableObject {
         // Stages 2-4: Real IKEv2 (ECP-256) + USIM EAP-AKA (00 88 00 81) + ESP Tunnel
         activeStage = .ike
         statusSummary = "正在建立 IKEv2 + EAP-AKA 鉴权隧道…"
-
-        let activeSocks5: SOCKS5ProxyConfig? = {
-            guard socks5ProxyEnabled else { return nil }
-            let host = socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !host.isEmpty, (1...65535).contains(socks5ProxyPort) else { return nil }
-            let pwd = activePolicyKey.isEmpty ? "" : VoWiFiCardPolicyStore.shared.socks5Password(forKey: activePolicyKey)
-            return SOCKS5ProxyConfig(
-                host: host,
-                port: UInt16(socks5ProxyPort),
-                username: socks5ProxyUsername.trimmingCharacters(in: .whitespacesAndNewlines),
-                password: pwd
-            )
-        }()
 
         let portsToTry: [UInt16] = [4500, 500]
         var lastError: Error?
@@ -600,11 +646,16 @@ final class VoWiFiManager: ObservableObject {
                     let interval = max(10, self.keepaliveSeconds)
                     log("   已启动 \(interval)s NAT-T 保活与短信监听")
                     self.keepaliveTask = Task { [weak self] in
+                        var beatTick = 0
                         while !Task.isCancelled {
                             try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
                             guard !Task.isCancelled else { break }
+                            beatTick += 1
                             await MainActor.run {
                                 self?.activeSession?.sendNATKeepalive()
+                                if beatTick % 3 == 0 {
+                                    VoWiFiDiagnosticsTracker.shared.recordHeartbeat()
+                                }
                             }
                         }
                     }
@@ -648,8 +699,8 @@ final class VoWiFiManager: ObservableObject {
                 let desc = error.localizedDescription
                 log("⚠️ UDP/\(port) 失败：\(desc)")
 
-                // If ePDG explicitly answered with a protocol/auth/DH error, don't waste time retrying port 500
-                if desc.contains("ePDG 拒绝") || desc.contains("DH Group") || desc.contains("EAP-AKA") || desc.contains("AUTHENTICATION_FAILED") {
+                // If SOCKS5 proxy failed or ePDG explicitly answered with a protocol/auth/DH error, don't waste time retrying port 500
+                if error is SOCKS5Error || desc.contains("ePDG 拒绝") || desc.contains("DH Group") || desc.contains("EAP-AKA") || desc.contains("AUTHENTICATION_FAILED") {
                     break
                 }
             }
@@ -997,7 +1048,7 @@ final class VoWiFiManager: ObservableObject {
         }
         statusSummary = "连接已断开：\(reason)"
         appendLogLine("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
-        VoWiFiDiagnosticsTracker.shared.recordUnexpectedDisconnect(plmn: droppedPLMN, reason: reason)
+        VoWiFiDiagnosticsTracker.shared.recordUnexpectedDisconnect(plmn: droppedPLMN, reason: reason, willAutoReconnect: willAutoReconnect)
 
         if willAutoReconnect, let savedIdentity = lastIdentity, let savedAuth = lastUSIMAuth {
             scheduleAutoReconnect(
@@ -1026,20 +1077,24 @@ final class VoWiFiManager: ObservableObject {
         cancelAutoReconnect()
         let maxAttempts = max(1, min(5, autoReconnectMaxAttempts))
         let backoffs: [UInt64] = [5, 15, 45, 90, 120]
+        autoReconnectGeneration &+= 1
+        let recGen = autoReconnectGeneration
         isAutoReconnecting = true
 
         autoReconnectTask = Task { [weak self] in
             defer {
-                self?.isAutoReconnecting = false
-                self?.autoReconnectTask = nil
+                if let self, self.autoReconnectGeneration == recGen {
+                    self.isAutoReconnecting = false
+                    self.autoReconnectTask = nil
+                }
             }
             for attempt in 1...maxAttempts {
-                guard !Task.isCancelled, let self, self.autoReconnectEnabled else { return }
+                guard !Task.isCancelled, let self, self.autoReconnectEnabled, self.autoReconnectGeneration == recGen else { return }
                 let delay = backoffs[min(attempt - 1, backoffs.count - 1)]
                 self.statusSummary = "断线自动重连中：\(delay)s 后第 \(attempt)/\(maxAttempts) 次尝试…"
                 self.appendLogLine("[\(Self.timestamp())] ↻ \(delay)s 后开始第 \(attempt)/\(maxAttempts) 次自动重连…")
                 try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-                guard !Task.isCancelled, self.autoReconnectEnabled else { return }
+                guard !Task.isCancelled, self.autoReconnectEnabled, self.autoReconnectGeneration == recGen else { return }
 
                 await self.startHandshake(identity: identity, usimAuth: usimAuth, preserveLogs: true, isReconnect: true)
                 if self.imsRegistration != nil {
@@ -1052,7 +1107,8 @@ final class VoWiFiManager: ObservableObject {
                     return
                 }
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.autoReconnectGeneration == recGen else { return }
+            VoWiFiDiagnosticsTracker.shared.recordAutoReconnectExhausted(plmn: droppedPLMN)
             if !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.stop()
             }
@@ -1067,6 +1123,7 @@ final class VoWiFiManager: ObservableObject {
     }
 
     private func cancelAutoReconnect() {
+        autoReconnectGeneration &+= 1
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
         isAutoReconnecting = false

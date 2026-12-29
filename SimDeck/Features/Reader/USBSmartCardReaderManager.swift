@@ -226,11 +226,23 @@ final class USBSmartCardReaderManager: ObservableObject {
                 }
 
                 // 3. Select ISD-R for SGP.22 ES10 operations (try P2=00, then P2=04)
-                let selectResp = try await Self.transmit(
+                var selectResp = try await Self.transmit(
                     card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0
                 )
-                logs.append(String(format: "SELECT ISD-R: SW=%04X len=%d", selectResp.sw, selectResp.data.count))
-                guard selectResp.sw == 0x9000 else {
+                logs.append(String(format: "SELECT ISD-R(00): SW=%04X len=%d", selectResp.sw, selectResp.data.count))
+                if selectResp.sw != 0x9000 {
+                    let retry = try await Self.transmit(
+                        card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.isdrAID, le: 0
+                    )
+                    logs.append(String(format: "SELECT ISD-R(04): SW=%04X len=%d", retry.sw, retry.data.count))
+                    if retry.sw == 0x9000 { selectResp = retry }
+                }
+                if selectResp.sw != 0x9000 {
+                    // Standard physical (non-eUICC) USIM card: preserve read identity & ICCID so VoWiFi and Toolbox work!
+                    if (selectResp.sw == 0x6A82 || selectResp.sw == 0x6A86) && (identity != nil || fallbackICCID != nil) {
+                        logs.append("ℹ️ 未检测到 ISD-R，按普通实体 USIM 卡处理（支持 VoWiFi 与 EF_SMS 工具箱）")
+                        return (atr, info, identity, [EUICCProfile](), fallbackICCID)
+                    }
                     throw EUICCError.selectISDRFailed(selectResp.sw)
                 }
 
@@ -544,6 +556,7 @@ final class USBSmartCardReaderManager: ObservableObject {
 
         var activeCard: TKSmartCard?
         var sessionActive = false
+        var lockAcquired = false
         var activeTxId: String?
         var activeTxBytes: Data?
         var bppInstalled = false
@@ -553,9 +566,15 @@ final class USBSmartCardReaderManager: ObservableObject {
                 activeCard?.endSession()
                 sessionActive = false
             }
+            if lockAcquired {
+                releaseCardSessionLock()
+                lockAcquired = false
+            }
         }
 
         do {
+            await acquireCardSessionLock()
+            lockAcquired = true
             appendLog("目标 SM-DP+: \(lpa.smdpAddress)")
             let slot: TKSmartCardSlot = try await withCheckedThrowingContinuation { cont in
                 guard let manager = slotManager ?? TKSmartCardSlotManager.default else {
@@ -674,10 +693,11 @@ final class USBSmartCardReaderManager: ObservableObject {
                 authenticateServerResponse: authServerResp
             )
 
-            // Parse smdpSigned2 for transactionId & ccRequiredFlag (tag 82)
+            // Parse smdpSigned2 for transactionId & ccRequiredFlag (GSMA SGP.22 §5.7.15 Universal BOOLEAN 0x01, fallback 0x82)
             let smdpSigned2Nodes = BERTLV.parse(authClient.smdpSigned2)
             let signed2Root = smdpSigned2Nodes.first(where: { $0.tag == 0x30 }) ?? smdpSigned2Nodes.first
-            let ccRequired = (signed2Root?.first(tag: 0x82)?.value.first ?? 0) != 0
+            let ccFlagByte = signed2Root?.first(tag: 0x01)?.value.first ?? signed2Root?.first(tag: 0x82)?.value.first ?? 0
+            let ccRequired = ccFlagByte != 0
             let txBytes = signed2Root?.first(tag: 0x80)?.value ?? Self.hexToData(authClient.transactionId)
             activeTxId = authClient.transactionId
             activeTxBytes = txBytes
@@ -738,10 +758,11 @@ final class USBSmartCardReaderManager: ObservableObject {
                     appendLog("✅ 下载并写入成功！")
                 } else if let errRes = finalRes.first(tag: 0xA1) {
                     throw EUICCError.downloadFailed("卡片安装报错：\(Self.hexPreview(errRes.value))")
+                } else {
+                    throw EUICCError.downloadFailed("卡片返回未知安装结果 (A2 len=\(finalRes.value.count))")
                 }
             } else {
-                bppInstalled = true
-                appendLog("写入完成（len=\(loadResp.count)）")
+                throw EUICCError.downloadFailed("未收到卡片安装确认结果 (BF37, len=\(loadResp.count))")
             }
 
             self.debugLogs.append(contentsOf: stepLogs)
@@ -958,6 +979,9 @@ final class USBSmartCardReaderManager: ObservableObject {
     // MARK: - USIM EAP-AKA AUTHENTICATE APDU (00 88 00 81)
 
     func performUSIMAuthenticate(rand: Data, autn: Data) async throws -> USIMAuthResult {
+        guard !isDownloading else {
+            throw EUICCError.es10Error("当前正在写入 eSIM，暂不执行 USIM 鉴权以防冲突")
+        }
         guard let slotName = connectedSlotName ?? slots.first?.name else {
             throw EUICCError.slotUnavailable
         }
@@ -1008,12 +1032,37 @@ final class USBSmartCardReaderManager: ObservableObject {
         }
     }
 
-    // MARK: - Session & APDU helpers
+    // MARK: - Session & APDU helpers (Async FIFO serializer prevents concurrent TKSmartCard.beginSession collisions)
+
+    private var cardSessionActive = false
+    private var cardSessionWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireCardSessionLock() async {
+        if !cardSessionActive {
+            cardSessionActive = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            cardSessionWaiters.append(cont)
+        }
+    }
+
+    private func releaseCardSessionLock() {
+        if !cardSessionWaiters.isEmpty {
+            let next = cardSessionWaiters.removeFirst()
+            next.resume()
+        } else {
+            cardSessionActive = false
+        }
+    }
 
     private func withCardSession<T>(
         slotName: String,
         operation: @escaping (TKSmartCard, String?) async throws -> T
     ) async throws -> T {
+        await acquireCardSessionLock()
+        defer { releaseCardSessionLock() }
+
         guard let manager = slotManager ?? TKSmartCardSlotManager.default else {
             throw EUICCError.noEntitlement
         }
@@ -1444,9 +1493,14 @@ final class USBSmartCardReaderManager: ObservableObject {
                     merged.append(item)
                 }
             }
-            notifications = merged.sorted {
-                if $0.timestamp != $1.timestamp { return $0.seqNumber > $1.seqNumber }
-                return $0.seqNumber > $1.seqNumber
+            let currentEID = euiccInfo.eid
+            notifications = merged.sorted { a, b in
+                let aCur = !currentEID.isEmpty && a.eid == currentEID
+                let bCur = !currentEID.isEmpty && b.eid == currentEID
+                if aCur != bCur { return aCur }
+                if a.eid == b.eid && a.seqNumber != b.seqNumber { return a.seqNumber > b.seqNumber }
+                if a.timestamp != b.timestamp { return a.timestamp > b.timestamp }
+                return a.seqNumber > b.seqNumber
             }
             saveNotificationsToStorage()
             debugLogs.append("通知记录刷新完成：卡内 \(fetched.count) 条，本地共 \(notifications.count) 条")
@@ -1479,6 +1533,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             lastError = "通知缺少 SM-DP+ 地址"
             return
         }
+        lastError = nil
         activeNotificationID = record.id
         defer { activeNotificationID = nil }
 
@@ -1561,7 +1616,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         let matchesCurrentChip = !euiccInfo.eid.isEmpty && record.eid == euiccInfo.eid
         if record.isOnCard && matchesCurrentChip, let slotName = connectedSlotName {
             do {
-                _ = try await withCardSession(slotName: slotName) { card, _ in
+                let resp = try await withCardSession(slotName: slotName) { card, _ in
                     let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
                     guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
                         throw EUICCError.selectISDRFailed(sel.sw)
@@ -1571,9 +1626,17 @@ final class USBSmartCardReaderManager: ObservableObject {
                     ])
                     return try await Self.sendES10(card: card, payload: req)
                 }
+                let rc = BERTLV.parse(resp).first(where: { $0.tag == 0xBF30 })?.first(tag: 0x80)?.value.first
+                if let rc, rc != 0 && rc != 1 {
+                    lastError = "卡内删除通知 #\(record.seqNumber) 被拒绝 (rc=\(rc))"
+                    debugLogs.append("⚠️ \(lastError!)")
+                    return
+                }
                 debugLogs.append("已从卡内删除通知 #\(record.seqNumber)")
             } catch {
-                debugLogs.append("⚠️ 从卡内删除通知 #\(record.seqNumber) 失败（仍清理本地记录）：\(error.localizedDescription)")
+                lastError = "从卡内删除通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
+                debugLogs.append("⚠️ \(lastError!)")
+                return
             }
         } else if record.isOnCard && !matchesCurrentChip {
             debugLogs.append("ℹ️ 通知 #\(record.seqNumber) 属于其他芯片，仅清理本机历史记录（未操作当前插入卡片）")
