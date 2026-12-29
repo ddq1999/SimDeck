@@ -124,4 +124,10 @@ struct EUICCNotificationRecord: Identifiable, Codable, Equatable {
     var flagEmoji: String {
         EUICCHelper.flagEmoji(forICCID: iccid)
     }
+
+    /// Install & delete notifications affect SM-DP+ profile lifecycle (e.g. re-downloadable QR release / activation).
+    /// Enable & disable notifications are routine profile-switch receipts safe to purge anytime.
+    var isImportantLifecycle: Bool {
+        operation == .install || operation == .delete
+    }
 }

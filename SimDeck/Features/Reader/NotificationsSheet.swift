@@ -9,6 +9,21 @@ struct NotificationsSheet: View {
     @State private var deletingNotification: EUICCNotificationRecord?
     @State private var showClearAllConfirm = false
     @State private var showClearSentConfirm = false
+    @State private var showClearToggleConfirm = false
+
+    private var importantNotifications: [EUICCNotificationRecord] {
+        usbReader.notifications.filter(\.isImportantLifecycle)
+    }
+
+    private var toggleNotifications: [EUICCNotificationRecord] {
+        usbReader.notifications.filter { !$0.isImportantLifecycle }
+    }
+
+    private var importantSendable: [EUICCNotificationRecord] {
+        let eid = usbReader.euiccInfo.eid
+        guard !eid.isEmpty else { return [] }
+        return importantNotifications.filter { $0.eid == eid && $0.isOnCard && $0.status != .sent && !$0.address.isEmpty }
+    }
 
     private var sentNotifications: [EUICCNotificationRecord] {
         usbReader.notifications.filter { $0.status == .sent }
@@ -29,7 +44,7 @@ struct NotificationsSheet: View {
                     Section {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("正在批量清理卡内通知，请稍候…")
+                            Text("正在批量处理卡内通知，请稍候…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -44,12 +59,51 @@ struct NotificationsSheet: View {
                     )
                     .listRowBackground(Color.clear)
                 } else {
-                    Section {
-                        ForEach(usbReader.notifications) { item in
-                            notificationRow(item)
+                    if !importantNotifications.isEmpty {
+                        Section {
+                            ForEach(importantNotifications) { item in
+                                notificationRow(item)
+                            }
+                        } header: {
+                            HStack {
+                                Label("安装 / 删除（重要 · \(importantNotifications.count)）", systemImage: "exclamationmark.shield.fill")
+                                    .foregroundStyle(.orange)
+                                Spacer()
+                                if !importantSendable.isEmpty {
+                                    Button("一键上报并删") {
+                                        let targets = importantSendable
+                                        Task { await usbReader.sendNotificationsBatch(targets, removeAfterSend: true) }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .textCase(nil)
+                                    .disabled(isBusyAny)
+                                }
+                            }
+                        } footer: {
+                            Text("安装与删除通知涉及部分运营商的原二维码重下或激活状态同步，建议优先上报并删，避免误清。")
                         }
-                    } footer: {
-                        Text("安装、启用、停用、删除 Profile 后卡上产生的通知可手动发送给运营商（SM-DP+），也支持「上报并删除」或从右上角菜单一键批量清理卡内积压通知。")
+                    }
+
+                    if !toggleNotifications.isEmpty {
+                        Section {
+                            ForEach(toggleNotifications) { item in
+                                notificationRow(item)
+                            }
+                        } header: {
+                            HStack {
+                                Text("启用 / 停用（日常切卡 · \(toggleNotifications.count)）")
+                                Spacer()
+                                Button("一键清理") {
+                                    showClearToggleConfirm = true
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                                .textCase(nil)
+                                .disabled(isBusyAny)
+                            }
+                        } footer: {
+                            Text("日常切卡产生的启用/停用回执可随时安全清理，不会影响已写入的 eSIM 或号码。")
+                        }
                     }
                 }
             }
@@ -65,6 +119,21 @@ struct NotificationsSheet: View {
                     HStack(spacing: 12) {
                         if !usbReader.notifications.isEmpty {
                             Menu {
+                                if !importantSendable.isEmpty {
+                                    Button {
+                                        let targets = importantSendable
+                                        Task { await usbReader.sendNotificationsBatch(targets, removeAfterSend: true) }
+                                    } label: {
+                                        Label("上报并删「安装/删除」(\(importantSendable.count))", systemImage: "paperplane.fill")
+                                    }
+                                }
+                                if !toggleNotifications.isEmpty {
+                                    Button {
+                                        showClearToggleConfirm = true
+                                    } label: {
+                                        Label("一键清理「启用/停用」(\(toggleNotifications.count))", systemImage: "sparkles")
+                                    }
+                                }
                                 if !sentNotifications.isEmpty {
                                     Button {
                                         showClearSentConfirm = true
@@ -72,6 +141,7 @@ struct NotificationsSheet: View {
                                         Label("清理已发通知 (\(sentNotifications.count))", systemImage: "checkmark.circle")
                                     }
                                 }
+                                Divider()
                                 Button(role: .destructive) {
                                     showClearAllConfirm = true
                                 } label: {
@@ -126,8 +196,23 @@ struct NotificationsSheet: View {
                 }
             } message: { item in
                 Text(item.isOnCard && item.status == .pending
-                     ? "该通知尚未发送给运营商，删除后将从卡内一并清除且无法恢复。"
+                     ? (item.isImportantLifecycle
+                        ? "该通知属于「\(item.operation.rawValue)」重要回执且尚未上报，删除后不可恢复，可能影响原二维码重下或激活状态。"
+                        : "该通知为日常切卡回执，删除后将从卡内一并清除，不影响任何卡片与号码。")
                      : "将清除该通知记录（若仍在当前芯片内则同步从卡内删除）。")
+            }
+            .confirmationDialog(
+                "安全清理全部「启用 / 停用」通知？",
+                isPresented: $showClearToggleConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清理 \(toggleNotifications.count) 条启停通知", role: .destructive) {
+                    let targets = toggleNotifications
+                    Task { await usbReader.removeNotifications(targets) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("仅清理日常切卡产生的启用/停用通知并释放芯片空间，保留所有「安装/删除」重要通知。")
             }
             .confirmationDialog(
                 "批量清理已发通知？",
@@ -147,13 +232,21 @@ struct NotificationsSheet: View {
                 isPresented: $showClearAllConfirm,
                 titleVisibility: .visible
             ) {
-                Button("清空全部通知（含卡内）", role: .destructive) {
+                if !importantSendable.isEmpty {
+                    Button("先上报并删「安装/删除」(\(importantSendable.count))") {
+                        let targets = importantSendable
+                        Task { await usbReader.sendNotificationsBatch(targets, removeAfterSend: true) }
+                    }
+                }
+                Button("仍要清空全部（含卡内）", role: .destructive) {
                     let targets = usbReader.notifications
                     Task { await usbReader.removeNotifications(targets) }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将同步向当前 eUICC 芯片下发删除指令并清除所有本机历史记录，未发送的待发通知删除后不可恢复。")
+                Text(importantSendable.isEmpty
+                     ? "将同步向当前 eUICC 芯片下发删除指令并清除所有本机历史记录。"
+                     : "注意：其中包含 \(importantSendable.count) 条未上报的「安装/删除」重要通知，建议先对其上报并删，避免影响原二维码重下。")
             }
         }
     }

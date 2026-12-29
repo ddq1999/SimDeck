@@ -847,6 +847,10 @@ final class LocalGatewayServer: ObservableObject {
                 targets = reader.notifications
             case "sent":
                 targets = reader.notifications.filter { $0.status == .sent }
+            case "toggle":
+                targets = reader.notifications.filter { !$0.isImportantLifecycle }
+            case "important":
+                targets = reader.notifications.filter { $0.isImportantLifecycle }
             default:
                 sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_scope"])
                 return
@@ -856,6 +860,41 @@ final class LocalGatewayServer: ObservableObject {
                 "ok": res.failedCount == 0,
                 "removed": res.removedCount,
                 "failed": res.failedCount,
+                "error": res.error ?? "",
+                "notifications": buildNotificationsPayload()
+            ])
+
+        case ("POST", "/api/notifications/send-batch"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let reader = usbReader else {
+                sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
+                return
+            }
+            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let scope = (json["scope"] as? String) ?? "important"
+            let removeAfterSend = (json["remove_after_send"] as? Bool) ?? true
+            let targets: [EUICCNotificationRecord]
+            switch scope {
+            case "important":
+                targets = reader.notifications.filter { $0.isImportantLifecycle }
+            case "all":
+                targets = reader.notifications
+            default:
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_scope"])
+                return
+            }
+            let res = await reader.sendNotificationsBatch(targets, removeAfterSend: removeAfterSend)
+            sendJSON(on: connection, status: "200 OK", object: [
+                "ok": res.failed == 0,
+                "succeeded": res.succeeded,
+                "failed": res.failed,
                 "error": res.error ?? "",
                 "notifications": buildNotificationsPayload()
             ])
@@ -1158,6 +1197,8 @@ final class LocalGatewayServer: ObservableObject {
                 "id": n.id,
                 "seq_number": n.seqNumber,
                 "operation": n.operation.rawValue,
+                "group": n.isImportantLifecycle ? "important" : "toggle",
+                "is_important": n.isImportantLifecycle,
                 "status": n.status.rawValue,
                 "address": n.address,
                 "iccid": n.iccid,

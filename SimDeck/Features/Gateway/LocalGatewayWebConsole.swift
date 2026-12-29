@@ -1453,11 +1453,10 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     const pendingCount = list.filter(n => n.status === '待发').length;
     const sentCount = list.filter(n => n.status === '已发').length;
 
-    const filtered = list.filter(n => {
-      if(STATE.notifFilter === 'pending') return n.status === '待发';
-      if(STATE.notifFilter === 'other') return n.status !== '待发';
-      return true;
-    });
+    const isImp = (n) => Boolean(n.is_important || n.group === 'important' || n.operation === '安装' || n.operation === '删除');
+    const importantList = list.filter(isImp);
+    const toggleList = list.filter(n => !isImp(n));
+    const importantSendable = importantList.filter(n => n.is_current_chip && n.is_on_card && n.status !== '已发');
 
     const roBanner = ro
       ? '<div class="ro-banner" style="margin-bottom:10px">当前网关为只读模式，无法上报或删除通知。请先在 iPad 端「局域网安全网关」中开启「允许远程写入操作」。</div>'
@@ -1467,12 +1466,17 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       ? '<div class="ro-banner" style="margin-bottom:10px;border-left-color:var(--accent);color:var(--text)">' + esc(STATE.notifBusyText) + '</div>'
       : '';
 
+    const importantWarn = importantSendable.length > 0
+      ? '<div class="hint" style="color:var(--red);font-weight:600;margin:0">注意：其中含 ' + importantSendable.length + ' 条未上报的「安装/删除」通知，建议先点「一键上报并删」，避免影响原二维码重下或套餐激活。</div>'
+      : '<div class="hint" style="margin:0">将同步向当前 eUICC 芯片下发删除指令（释放芯片空间）并清除本机历史记录，删除后不可恢复。</div>';
+
     const confirmBanner = STATE.notifConfirmClearAll
-      ? '<div class="ro-banner" style="margin-bottom:10px;border-left-color:var(--red);color:var(--text)">' +
-          '<div style="font-weight:600;color:var(--red);margin-bottom:6px">确认清空全部 ' + totalCount + ' 条通知？</div>' +
-          '<div class="hint" style="margin-bottom:8px">将同步向当前 eUICC 芯片下发删除指令（释放芯片空间）并清除本机历史记录，未上报的待发通知删除后不可恢复。</div>' +
+      ? '<div class="ro-banner" style="margin-bottom:10px;border-left-color:var(--red);color:var(--text);display:flex;flex-direction:column;align-items:stretch;gap:8px">' +
+          '<div style="font-weight:600;color:var(--red)">确认清空全部 ' + totalCount + ' 条通知？</div>' +
+          importantWarn +
           '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-            '<button class="btn btn-xs btn-danger" data-action="notif-clear-all-confirm"' + (busy ? ' disabled' : '') + '>确认清空全部</button>' +
+            (importantSendable.length > 0 ? '<button class="btn btn-xs btn-primary" data-action="notif-send-important"' + (ro || busy ? ' disabled' : '') + '>先上报安装/删除 (' + importantSendable.length + ')</button>' : '') +
+            '<button class="btn btn-xs btn-danger" data-action="notif-clear-all-confirm"' + (busy ? ' disabled' : '') + '>仍要清空全部</button>' +
             '<button class="btn btn-xs" data-action="notif-clear-all-cancel"' + (busy ? ' disabled' : '') + '>取消</button>' +
           '</div>' +
         '</div>'
@@ -1481,9 +1485,9 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     const toolbar = list.length ? (
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
         '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-          '<button class="btn btn-xs' + (STATE.notifFilter === 'all' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="all">全部 (' + list.length + ')</button>' +
-          '<button class="btn btn-xs' + (STATE.notifFilter === 'pending' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="pending">待发 (' + pendingCount + ')</button>' +
-          '<button class="btn btn-xs' + (STATE.notifFilter === 'other' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="other">已发/其他 (' + (list.length - pendingCount) + ')</button>' +
+          '<button class="btn btn-xs' + (STATE.notifFilter === 'all' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="all">全部分组 (' + list.length + ')</button>' +
+          '<button class="btn btn-xs' + (STATE.notifFilter === 'important' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="important">安装/删除 (' + importantList.length + ')</button>' +
+          '<button class="btn btn-xs' + (STATE.notifFilter === 'toggle' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="toggle">启用/停用 (' + toggleList.length + ')</button>' +
         '</div>' +
         '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
           (sentCount > 0 ? '<button class="btn btn-xs" data-action="notif-clear-sent"' + (ro || busy ? ' disabled' : '') + '>清理已发 (' + sentCount + ')</button>' : '') +
@@ -1492,13 +1496,14 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
       '</div>'
     ) : '';
 
-    const body = filtered.length ? filtered.map(n => {
+    const renderNotifCard = (n) => {
       const canSend = !ro && !busy && n.is_current_chip && n.is_on_card && n.status !== '已发';
       const flag = n.flag ? (esc(n.flag) + ' ') : '';
       const rawLabel = n.display_label || n.phone_number || n.profile_title || '';
       const titleHtml = rawLabel
         ? '<strong>' + flag + esc(maskTitle(rawLabel)) + '</strong>'
         : '<strong style="color:var(--muted)">' + flag + '已删卡 / 未备注' + (n.iccid ? (' · 尾号 ' + esc(String(n.iccid).slice(-4))) : '') + '</strong>';
+      const opCls = n.operation === '删除' ? 'red' : (n.operation === '安装' ? 'amber' : '');
       const statusCls = n.status === '已发' ? 'green' : (n.status === '失败' || n.status === '无法取出' ? 'red' : 'blue');
       const metaParts = [];
       if(n.carrier) metaParts.push(esc(n.carrier));
@@ -1511,7 +1516,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           '<div style="min-width:0">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
               titleHtml +
-              '<span class="pill">#' + esc(n.seq_number) + ' ' + esc(n.operation) + '</span>' +
+              '<span class="pill ' + opCls + '">#' + esc(n.seq_number) + ' ' + esc(n.operation) + '</span>' +
               '<span class="pill ' + statusCls + '">' + esc(n.status) + '</span>' +
               (!n.is_current_chip ? '<span class="pill">其他芯片</span>' : '') +
               (!n.profile_present && rawLabel ? '<span class="pill">历史卡</span>' : '') +
@@ -1531,7 +1536,60 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
             '</div>'
           : '') +
       '</div>';
-    }).join('') : '<div class="empty">' + (list.length ? '当前筛选下无通知记录' : '暂无 eUICC 通知记录') + '</div>';
+    };
+
+    const renderGroupSection = (title, desc, badgeCls, actionHtml, items) => {
+      if(!items.length) return '';
+      return '<div style="margin-bottom:14px">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 2px 8px">' +
+          '<div>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<span style="font-size:13px;font-weight:600">' + esc(title) + '</span>' +
+              '<span class="pill ' + badgeCls + '">' + items.length + ' 条</span>' +
+            '</div>' +
+            '<div class="hint" style="margin-top:2px">' + esc(desc) + '</div>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' + actionHtml + '</div>' +
+        '</div>' +
+        items.map(renderNotifCard).join('') +
+      '</div>';
+    };
+
+    let body = '';
+    if(!list.length){
+      body = '<div class="empty">暂无 eUICC 通知记录</div>';
+    } else {
+      const showImp = STATE.notifFilter === 'all' || STATE.notifFilter === 'important';
+      const showTog = STATE.notifFilter === 'all' || STATE.notifFilter === 'toggle';
+      const impAction = importantSendable.length > 0
+        ? '<button class="btn btn-xs btn-primary" data-action="notif-send-important"' + (ro || busy ? ' disabled' : '') + '>一键上报并删 (' + importantSendable.length + ')</button>'
+        : '';
+      const togAction = toggleList.length > 0
+        ? '<button class="btn btn-xs btn-danger-soft" data-action="notif-clear-toggle"' + (ro || busy ? ' disabled' : '') + '>一键清理启停 (' + toggleList.length + ')</button>'
+        : '';
+
+      if(showImp){
+        body += renderGroupSection(
+          '安装 / 删除通知（重要）',
+          '涉及原二维码重下或套餐激活状态，建议先上报并删，避免误清',
+          'amber',
+          impAction,
+          importantList
+        );
+      }
+      if(showTog){
+        body += renderGroupSection(
+          '启用 / 停用通知（日常切卡）',
+          '日常切卡回执，可直接安全一键清理，不影响任何卡片与号码',
+          '',
+          togAction,
+          toggleList
+        );
+      }
+      if(!body){
+        body = '<div class="empty">当前分组暂无通知记录</div>';
+      }
+    }
 
     const subtitle = totalCount > 0 ? ('（待发 ' + pendingCount + ' / 共 ' + totalCount + ' 条）') : '';
     openModal(
@@ -1815,6 +1873,36 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
             toast('已清除本机通知记录');
           } catch(e) {
             toast('清除失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
+          break;
+        case 'notif-clear-toggle':
+          STATE.notifConfirmClearAll = false;
+          STATE.notifBusyText = '正在安全清理全部启用/停用通知…';
+          openNotificationsModal();
+          try {
+            const r = await api('POST', '/api/notifications/remove-batch', { scope: 'toggle' });
+            toast(r.failed > 0 ? ('已清理 ' + r.removed + ' 条启停通知，失败 ' + r.failed + ' 条') : ('已安全清理 ' + r.removed + ' 条启用/停用通知'));
+          } catch(e) {
+            toast('清理启停通知失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
+          break;
+        case 'notif-send-important':
+          STATE.notifConfirmClearAll = false;
+          STATE.notifBusyText = '正在批量上报「安装/删除」通知并清理芯片…';
+          openNotificationsModal();
+          try {
+            const r = await api('POST', '/api/notifications/send-batch', { scope: 'important', remove_after_send: true });
+            toast(r.failed > 0 ? ('已上报并清理 ' + r.succeeded + ' 条，失败 ' + r.failed + ' 条') : ('已上报并清理 ' + r.succeeded + ' 条安装/删除通知'));
+          } catch(e) {
+            toast('批量上报失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
             await fetchSnapshot(true);

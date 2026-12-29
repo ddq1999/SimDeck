@@ -1822,6 +1822,43 @@ final class USBSmartCardReaderManager: ObservableObject {
         return (removedIDs.count, failedErrors.count, lastErrMsg)
     }
 
+    /// Sequentially sends each eligible notification on the current chip to SM-DP+ and optionally removes it from the card upon success.
+    @discardableResult
+    func sendNotificationsBatch(_ records: [EUICCNotificationRecord], removeAfterSend: Bool = true) async -> (succeeded: Int, failed: Int, error: String?) {
+        let currentEID = euiccInfo.eid
+        let eligible = records.filter {
+            !currentEID.isEmpty && $0.eid == currentEID && $0.isOnCard && $0.status != .sent && !$0.address.isEmpty
+        }
+        guard !eligible.isEmpty else { return (0, 0, nil) }
+
+        isBatchRemovingNotifications = true
+        defer { isBatchRemovingNotifications = false }
+
+        var okCount = 0
+        var failCount = 0
+        var lastErr: String?
+        for rec in eligible {
+            await sendNotification(rec, removeAfterSend: removeAfterSend)
+            let remaining = notifications.first(where: { $0.id == rec.id })
+            if removeAfterSend {
+                if remaining == nil {
+                    okCount += 1
+                } else {
+                    failCount += 1
+                    lastErr = remaining?.lastError ?? lastError ?? "上报或删除 #\(rec.seqNumber) 失败"
+                }
+            } else {
+                if remaining?.status == .sent {
+                    okCount += 1
+                } else {
+                    failCount += 1
+                    lastErr = remaining?.lastError ?? lastError ?? "上报 #\(rec.seqNumber) 失败"
+                }
+            }
+        }
+        return (okCount, failCount, lastErr)
+    }
+
     // MARK: - eUICC Advanced Toolbox (Info2 / EF_SMS / APDU Console)
 
     struct EUICCInfo2Report: Equatable {
