@@ -447,5 +447,17 @@ final class SimDeckCoreLogicTests: XCTestCase {
             fallbackDisplay: "🇵🇭 +639340245074"
         )
         XCTAssertFalse(badge.contains("🇵🇭 🇵🇭"))
+
+        // ASN.1 DER non-negative INTEGER encoding for eUICC notification seqNumber (prevents negative decode for >= 128)
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(0), Data([0x00]))
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(1), Data([0x01]))
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(127), Data([0x7F]))
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(128), Data([0x00, 0x80]))
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(255), Data([0x00, 0xFF]))
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(256), Data([0x01, 0x00]))
+        XCTAssertEqual(USBSmartCardReaderManager.encodeASN1UnsignedInt(32768), Data([0x00, 0x80, 0x00]))
+        for v: UInt64 in [0, 1, 42, 127, 128, 255, 256, 32768, 65535] {
+            XCTAssertEqual(BERTLV.parseUnsignedInt(USBSmartCardReaderManager.encodeASN1UnsignedInt(v)), v)
+        }
     }
 }

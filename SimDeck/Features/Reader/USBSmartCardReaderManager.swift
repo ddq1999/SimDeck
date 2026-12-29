@@ -74,8 +74,74 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var downloadSuccess = false
     @Published private(set) var notifications: [EUICCNotificationRecord] = []
     @Published private(set) var isRefreshingNotifications = false
+    @Published private(set) var isBatchRemovingNotifications = false
     @Published private(set) var activeNotificationID: String?
     @Published var pendingNotificationPrompt: String?
+
+    struct NotificationIdentityInfo: Equatable {
+        let flag: String
+        let title: String
+        let phoneNumber: String
+        let carrier: String
+        let displayLabel: String
+        let profilePresent: Bool
+    }
+
+    func notificationIdentity(for iccid: String, activeVoWiFiPhone: String = "") -> NotificationIdentityInfo {
+        let clean = iccid.filter(\.isNumber)
+        let meta = ProfileMetadataStore.shared.metadata(for: iccid)
+        let matchedProfile = clean.isEmpty ? nil : profiles.first { $0.iccid.filter(\.isNumber) == clean }
+
+        let metaFlag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let flag = !metaFlag.isEmpty
+            ? metaFlag
+            : (matchedProfile?.flagEmoji.isEmpty == false ? matchedProfile!.flagEmoji : EUICCHelper.flagEmoji(forICCID: iccid))
+
+        let metaNick = meta?.nickname.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let profileTitle: String = {
+            guard let p = matchedProfile else { return "" }
+            let t = p.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t == p.iccid ? "" : t
+        }()
+        let title = !metaNick.isEmpty ? metaNick : profileTitle
+
+        let metaPhone = meta?.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let livePhone = (matchedProfile?.isEnabled == true) ? activeVoWiFiPhone.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let phoneNumber = !metaPhone.isEmpty ? metaPhone : livePhone
+
+        let metaCarrier = meta?.carrier.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let profileCarrier: String = {
+            guard let p = matchedProfile else { return "" }
+            if !p.serviceProviderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return p.serviceProviderName.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return p.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        let carrier = !metaCarrier.isEmpty ? metaCarrier : profileCarrier
+
+        let displayLabel: String = {
+            if !title.isEmpty && !phoneNumber.isEmpty {
+                let tDigits = title.filter(\.isNumber)
+                let pDigits = phoneNumber.filter(\.isNumber)
+                if !tDigits.isEmpty && tDigits == pDigits {
+                    return phoneNumber
+                }
+                return "\(title) · \(phoneNumber)"
+            }
+            if !phoneNumber.isEmpty { return phoneNumber }
+            if !title.isEmpty { return title }
+            return ""
+        }()
+
+        return NotificationIdentityInfo(
+            flag: flag,
+            title: title,
+            phoneNumber: phoneNumber,
+            carrier: carrier,
+            displayLabel: displayLabel,
+            profilePresent: matchedProfile != nil
+        )
+    }
 
     var pendingNotificationCount: Int {
         let currentEID = euiccInfo.eid
@@ -1416,7 +1482,9 @@ final class USBSmartCardReaderManager: ObservableObject {
         UserDefaults.standard.set(encoded, forKey: notificationsStorageKey)
     }
 
-    private static func encodeUnsignedInt(_ value: UInt64) -> Data {
+    /// Encodes a non-negative integer as ASN.1 BER/DER INTEGER content bytes (GSMA SGP.22 `seqNumber [0] INTEGER`).
+    /// Prepends `0x00` whenever the MSB is set (`>= 128`) so the eUICC does not decode it as a negative two's-complement value.
+    static func encodeASN1UnsignedInt(_ value: UInt64) -> Data {
         if value == 0 { return Data([0x00]) }
         var v = value
         var bytes: [UInt8] = []
@@ -1424,7 +1492,21 @@ final class USBSmartCardReaderManager: ObservableObject {
             bytes.append(UInt8(v & 0xFF))
             v >>= 8
         }
-        return Data(bytes.reversed())
+        bytes.reverse()
+        if let first = bytes.first, (first & 0x80) != 0 {
+            bytes.insert(0x00, at: 0)
+        }
+        return Data(bytes)
+    }
+
+    private static func selectISDR(card: TKSmartCard) async throws {
+        var sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
+        if sel.sw != 0x9000 && (sel.sw & 0xFF00) != 0x6100 {
+            sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.isdrAID, le: nil)
+        }
+        guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
+            throw EUICCError.selectISDRFailed(sel.sw)
+        }
     }
 
     func refreshNotifications() async {
@@ -1436,10 +1518,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         do {
             let eid = euiccInfo.eid
             let fetched: [EUICCNotificationRecord] = try await withCardSession(slotName: slotName) { card, _ in
-                let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
-                guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
-                    throw EUICCError.selectISDRFailed(sel.sw)
-                }
+                try await Self.selectISDR(card: card)
                 let req = BERTLV.encode(tag: 0xBF28, value: Data())
                 let resp = try await Self.sendES10(card: card, payload: req)
                 let rootNodes = BERTLV.parse(resp)
@@ -1520,7 +1599,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         debugLogs.append("[\(f.string(from: Date()))] \(line)")
     }
 
-    func sendNotification(_ record: EUICCNotificationRecord) async {
+    func sendNotification(_ record: EUICCNotificationRecord, removeAfterSend: Bool = false) async {
         guard let slotName = connectedSlotName else {
             lastError = "未连接读卡器"
             return
@@ -1546,12 +1625,9 @@ final class USBSmartCardReaderManager: ObservableObject {
 
         do {
             let (pendingTLV, modeUsed): (Data, String) = try await withCardSession(slotName: slotName) { card, _ in
-                let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
-                guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
-                    throw EUICCError.selectISDRFailed(sel.sw)
-                }
+                try await Self.selectISDR(card: card)
                 let search = BERTLV.encode(tag: 0xA0, children: [
-                    BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
+                    BERTLV.encode(tag: 0x80, value: Self.encodeASN1UnsignedInt(record.seqNumber))
                 ])
                 let reqBySeq = BERTLV.encode(tag: 0xBF2B, children: [search])
                 let resp = try await Self.sendES10(card: card, payload: reqBySeq)
@@ -1597,6 +1673,9 @@ final class USBSmartCardReaderManager: ObservableObject {
                 saveNotificationsToStorage()
             }
             appendDebugLog("✅ 通知 #\(record.seqNumber) (\(record.operation.rawValue)) 已发给 \(record.address)")
+            if removeAfterSend, let updatedRec = notifications.first(where: { $0.id == record.id }) {
+                _ = await removeNotification(updatedRec, forceLocalOnly: false)
+            }
         } catch {
             if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
                 let msg = error.localizedDescription
@@ -1609,40 +1688,138 @@ final class USBSmartCardReaderManager: ObservableObject {
         }
     }
 
-    func removeNotification(_ record: EUICCNotificationRecord) async {
+    @discardableResult
+    func removeNotification(_ record: EUICCNotificationRecord, forceLocalOnly: Bool = false) async -> (removed: Bool, error: String?) {
+        lastError = nil
         activeNotificationID = record.id
         defer { activeNotificationID = nil }
 
         let matchesCurrentChip = !euiccInfo.eid.isEmpty && record.eid == euiccInfo.eid
-        if record.isOnCard && matchesCurrentChip, let slotName = connectedSlotName {
+        if !forceLocalOnly && record.isOnCard && matchesCurrentChip, let slotName = connectedSlotName {
             do {
                 let resp = try await withCardSession(slotName: slotName) { card, _ in
-                    let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
-                    guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
-                        throw EUICCError.selectISDRFailed(sel.sw)
-                    }
+                    try await Self.selectISDR(card: card)
                     let req = BERTLV.encode(tag: 0xBF30, children: [
-                        BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
+                        BERTLV.encode(tag: 0x80, value: Self.encodeASN1UnsignedInt(record.seqNumber))
                     ])
                     return try await Self.sendES10(card: card, payload: req)
                 }
                 let rc = BERTLV.parse(resp).first(where: { $0.tag == 0xBF30 })?.first(tag: 0x80)?.value.first
                 if let rc, rc != 0 && rc != 1 {
-                    lastError = "卡内删除通知 #\(record.seqNumber) 被拒绝 (rc=\(rc))"
-                    debugLogs.append("⚠️ \(lastError!)")
-                    return
+                    let msg = "卡内删除通知 #\(record.seqNumber) 被拒绝 (rc=\(rc))"
+                    lastError = msg
+                    if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
+                        notifications[idx].lastError = msg
+                        saveNotificationsToStorage()
+                    }
+                    debugLogs.append("⚠️ \(msg)")
+                    return (false, msg)
                 }
                 debugLogs.append("已从卡内删除通知 #\(record.seqNumber)")
             } catch {
-                lastError = "从卡内删除通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
-                debugLogs.append("⚠️ \(lastError!)")
-                return
+                let msg = "从卡内删除通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
+                lastError = msg
+                if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
+                    notifications[idx].lastError = msg
+                    saveNotificationsToStorage()
+                }
+                debugLogs.append("⚠️ \(msg)")
+                return (false, msg)
             }
-        } else if record.isOnCard && !matchesCurrentChip {
+        } else if !forceLocalOnly && record.isOnCard && !matchesCurrentChip {
             debugLogs.append("ℹ️ 通知 #\(record.seqNumber) 属于其他芯片，仅清理本机历史记录（未操作当前插入卡片）")
+        } else if forceLocalOnly {
+            debugLogs.append("ℹ️ 仅从本机移除通知 #\(record.seqNumber)")
         }
         notifications.removeAll { $0.id == record.id }
         saveNotificationsToStorage()
+        return (true, nil)
+    }
+
+    /// Removes multiple notifications efficiently inside a single smartcard session (one SELECT ISD-R + sequential BF30 APDUs).
+    @discardableResult
+    func removeNotifications(_ records: [EUICCNotificationRecord], forceLocalOnly: Bool = false) async -> (removedCount: Int, failedCount: Int, error: String?) {
+        guard !records.isEmpty else { return (0, 0, nil) }
+        lastError = nil
+        isBatchRemovingNotifications = true
+        defer { isBatchRemovingNotifications = false }
+
+        let currentEID = euiccInfo.eid
+        var onCardTargets: [EUICCNotificationRecord] = []
+        var localOnlyIDs = Set<String>()
+
+        for rec in records {
+            let matchesCurrentChip = !currentEID.isEmpty && rec.eid == currentEID
+            if !forceLocalOnly && rec.isOnCard && matchesCurrentChip && connectedSlotName != nil {
+                onCardTargets.append(rec)
+            } else {
+                localOnlyIDs.insert(rec.id)
+            }
+        }
+
+        var removedIDs = localOnlyIDs
+        var failedErrors: [String: String] = [:]
+        var lastErrMsg: String?
+
+        if !onCardTargets.isEmpty, let slotName = connectedSlotName {
+            do {
+                let batchResults: [(id: String, seq: UInt64, ok: Bool, error: String?)] = try await withCardSession(slotName: slotName) { card, _ in
+                    try await Self.selectISDR(card: card)
+                    var results: [(id: String, seq: UInt64, ok: Bool, error: String?)] = []
+                    for rec in onCardTargets {
+                        do {
+                            let req = BERTLV.encode(tag: 0xBF30, children: [
+                                BERTLV.encode(tag: 0x80, value: Self.encodeASN1UnsignedInt(rec.seqNumber))
+                            ])
+                            let resp = try await Self.sendES10(card: card, payload: req)
+                            let rc = BERTLV.parse(resp).first(where: { $0.tag == 0xBF30 })?.first(tag: 0x80)?.value.first
+                            if let rc, rc != 0 && rc != 1 {
+                                results.append((rec.id, rec.seqNumber, false, "卡内删除 #\(rec.seqNumber) 被拒绝 (rc=\(rc))"))
+                            } else {
+                                results.append((rec.id, rec.seqNumber, true, nil))
+                            }
+                        } catch {
+                            results.append((rec.id, rec.seqNumber, false, "卡内删除 #\(rec.seqNumber) 失败：\(error.localizedDescription)"))
+                        }
+                    }
+                    return results
+                }
+                for item in batchResults {
+                    if item.ok {
+                        removedIDs.insert(item.id)
+                    } else if let err = item.error {
+                        failedErrors[item.id] = err
+                        lastErrMsg = err
+                    }
+                }
+            } catch {
+                let msg = "批量清理卡内通知失败：\(error.localizedDescription)"
+                lastErrMsg = msg
+                for rec in onCardTargets {
+                    failedErrors[rec.id] = msg
+                }
+            }
+        }
+
+        if !removedIDs.isEmpty {
+            notifications.removeAll { removedIDs.contains($0.id) }
+        }
+        if !failedErrors.isEmpty {
+            for idx in notifications.indices {
+                if let err = failedErrors[notifications[idx].id] {
+                    notifications[idx].lastError = err
+                }
+            }
+        }
+        saveNotificationsToStorage()
+
+        if let lastErrMsg {
+            lastError = lastErrMsg
+            debugLogs.append("⚠️ 批量清理通知：成功 \(removedIDs.count) 条，失败 \(failedErrors.count) 条（\(lastErrMsg)）")
+        } else {
+            debugLogs.append("🧹 已批量清理 \(removedIDs.count) 条通知记录")
+        }
+        return (removedIDs.count, failedErrors.count, lastErrMsg)
     }
 
     // MARK: - eUICC Advanced Toolbox (Info2 / EF_SMS / APDU Console)

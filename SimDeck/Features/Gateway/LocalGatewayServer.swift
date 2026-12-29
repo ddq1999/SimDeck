@@ -748,7 +748,7 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
+            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
                 return
             }
@@ -767,16 +767,33 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
+            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
                 return
             }
-            await reader.sendNotification(rec)
+            let removeAfterSend = (json["remove_after_send"] as? Bool) ?? false
+            await reader.sendNotification(rec, removeAfterSend: removeAfterSend)
             let updated = reader.notifications.first(where: { $0.id == id })
             if let err = updated?.lastError, !err.isEmpty {
-                sendJSON(on: connection, status: "502 Bad Gateway", object: ["ok": false, "error": err])
+                sendJSON(on: connection, status: "502 Bad Gateway", object: [
+                    "ok": false,
+                    "error": err,
+                    "sent": updated?.status == .sent,
+                    "removed": false
+                ])
+            } else if let err = reader.lastError, !err.isEmpty, updated != nil {
+                sendJSON(on: connection, status: "502 Bad Gateway", object: [
+                    "ok": false,
+                    "error": err,
+                    "sent": updated?.status == .sent,
+                    "removed": false
+                ])
             } else {
-                sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+                sendJSON(on: connection, status: "200 OK", object: [
+                    "ok": true,
+                    "sent": true,
+                    "removed": updated == nil
+                ])
             }
 
         case ("POST", "/api/notifications/remove"):
@@ -791,12 +808,57 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
+            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
                 return
             }
-            await reader.removeNotification(rec)
-            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+            let forceLocal = (json["force_local"] as? Bool) ?? false
+            let result = await reader.removeNotification(rec, forceLocalOnly: forceLocal)
+            if result.removed {
+                sendJSON(on: connection, status: "200 OK", object: ["ok": true, "removed": true])
+            } else {
+                sendJSON(on: connection, status: "502 Bad Gateway", object: [
+                    "ok": false,
+                    "removed": false,
+                    "can_force_local": true,
+                    "error": result.error ?? "卡内删除通知失败"
+                ])
+            }
+
+        case ("POST", "/api/notifications/remove-batch"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let reader = usbReader else {
+                sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
+                return
+            }
+            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let scope = (json["scope"] as? String) ?? "sent"
+            let forceLocal = (json["force_local"] as? Bool) ?? false
+            let targets: [EUICCNotificationRecord]
+            switch scope {
+            case "all":
+                targets = reader.notifications
+            case "sent":
+                targets = reader.notifications.filter { $0.status == .sent }
+            default:
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_scope"])
+                return
+            }
+            let res = await reader.removeNotifications(targets, forceLocalOnly: forceLocal)
+            sendJSON(on: connection, status: "200 OK", object: [
+                "ok": res.failedCount == 0,
+                "removed": res.removedCount,
+                "failed": res.failedCount,
+                "error": res.error ?? "",
+                "notifications": buildNotificationsPayload()
+            ])
 
         case ("POST", "/api/config"):
             guard allowWriteActions else {
@@ -1028,6 +1090,7 @@ final class LocalGatewayServer: ObservableObject {
             "phone_number": voWiFiManager?.currentPhoneNumber ?? "",
             "policy_label": voWiFiManager?.activePolicyLabel ?? "全局默认",
             "pending_notifications": usbReader?.pendingNotificationCount ?? 0,
+            "total_notifications": usbReader?.notifications.count ?? 0,
             "active_call": activeCallDict,
             "allow_write": allowWriteActions,
             "patrolling": patrol.isPatrolling,
@@ -1088,14 +1151,22 @@ final class LocalGatewayServer: ObservableObject {
     private func buildNotificationsPayload() -> [[String: Any]] {
         let fmt = ISO8601DateFormatter()
         let curEID = usbReader?.euiccInfo.eid ?? ""
-        return (usbReader?.notifications ?? []).prefix(40).map { n in
-            [
+        let activePhone = voWiFiManager?.currentPhoneNumber ?? ""
+        return (usbReader?.notifications ?? []).prefix(200).map { n in
+            let info = usbReader?.notificationIdentity(for: n.iccid, activeVoWiFiPhone: activePhone)
+            return [
                 "id": n.id,
                 "seq_number": n.seqNumber,
                 "operation": n.operation.rawValue,
                 "status": n.status.rawValue,
                 "address": n.address,
                 "iccid": n.iccid,
+                "flag": info?.flag ?? n.flagEmoji,
+                "profile_title": info?.title ?? "",
+                "phone_number": info?.phoneNumber ?? "",
+                "carrier": info?.carrier ?? "",
+                "display_label": info?.displayLabel ?? "",
+                "profile_present": info?.profilePresent ?? false,
                 "is_on_card": n.isOnCard,
                 "is_current_chip": !curEID.isEmpty && n.eid == curEID,
                 "last_error": n.lastError ?? "",

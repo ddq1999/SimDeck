@@ -526,7 +526,10 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     editingPolicyKey: '',
     composing: false,
     activeModal: '',
-    backdropMouseDown: false
+    backdropMouseDown: false,
+    notifFilter: 'all',
+    notifConfirmClearAll: false,
+    notifBusyText: ''
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1001,6 +1004,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
     const profiles = STATE.snap.profiles || [];
     const dl = STATE.snap.download || {};
     const pendingNotif = st.pending_notifications || 0;
+    const totalNotif = st.total_notifications || ((STATE.snap.notifications || []).length);
+    const notifBadge = pendingNotif > 0 ? (' (' + pendingNotif + ')') : (totalNotif > 0 ? (' (' + totalNotif + ')') : '');
     const ro = !st.allow_write;
 
     const showDlBanner = dl.is_downloading || Boolean(dl.error) || (dl.success && dl.logs && dl.logs.length > 0);
@@ -1055,7 +1060,7 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
         '</div></div>' +
         '<div class="head-actions">' +
           '<button class="btn btn-primary btn-sm" data-action="open-download"' + (ro || !st.reader_connected ? ' disabled' : '') + '>' + ICONS.plus + '<span>远程写卡</span></button>' +
-          '<button class="btn btn-sm" data-action="open-notifications">' + ICONS.bell + '<span>通知' + (pendingNotif > 0 ? ' (' + pendingNotif + ')' : '') + '</span></button>' +
+          '<button class="btn btn-sm" data-action="open-notifications">' + ICONS.bell + '<span>通知' + notifBadge + '</span></button>' +
           '<button class="btn btn-sm" data-action="reader-refresh"' + (ro ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button>' +
         '</div>' +
       '</div>' +
@@ -1402,6 +1407,8 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
   }
   function closeModal(){
     STATE.activeModal = '';
+    STATE.notifConfirmClearAll = false;
+    STATE.notifBusyText = '';
     $('modalBackdrop').classList.add('hidden');
     $('modalBody').innerHTML = '';
   }
@@ -1439,25 +1446,98 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 
   function openNotificationsModal(){
     const list = (STATE.snap && STATE.snap.notifications) || [];
-    const ro = !(STATE.snap && STATE.snap.status && STATE.snap.status.allow_write);
-    const body = list.length ? list.map(n => {
-      const canSend = !ro && n.is_current_chip && n.status !== '已发';
+    const st = (STATE.snap && STATE.snap.status) || {};
+    const ro = !st.allow_write;
+    const busy = Boolean(STATE.notifBusyText);
+    const totalCount = Math.max(list.length, st.total_notifications || 0);
+    const pendingCount = list.filter(n => n.status === '待发').length;
+    const sentCount = list.filter(n => n.status === '已发').length;
+
+    const filtered = list.filter(n => {
+      if(STATE.notifFilter === 'pending') return n.status === '待发';
+      if(STATE.notifFilter === 'other') return n.status !== '待发';
+      return true;
+    });
+
+    const roBanner = ro
+      ? '<div class="ro-banner" style="margin-bottom:10px">当前网关为只读模式，无法上报或删除通知。请先在 iPad 端「局域网安全网关」中开启「允许远程写入操作」。</div>'
+      : '';
+
+    const busyBanner = busy
+      ? '<div class="ro-banner" style="margin-bottom:10px;border-left-color:var(--accent);color:var(--text)">' + esc(STATE.notifBusyText) + '</div>'
+      : '';
+
+    const confirmBanner = STATE.notifConfirmClearAll
+      ? '<div class="ro-banner" style="margin-bottom:10px;border-left-color:var(--red);color:var(--text)">' +
+          '<div style="font-weight:600;color:var(--red);margin-bottom:6px">确认清空全部 ' + totalCount + ' 条通知？</div>' +
+          '<div class="hint" style="margin-bottom:8px">将同步向当前 eUICC 芯片下发删除指令（释放芯片空间）并清除本机历史记录，未上报的待发通知删除后不可恢复。</div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button class="btn btn-xs btn-danger" data-action="notif-clear-all-confirm"' + (busy ? ' disabled' : '') + '>确认清空全部</button>' +
+            '<button class="btn btn-xs" data-action="notif-clear-all-cancel"' + (busy ? ' disabled' : '') + '>取消</button>' +
+          '</div>' +
+        '</div>'
+      : '';
+
+    const toolbar = list.length ? (
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+          '<button class="btn btn-xs' + (STATE.notifFilter === 'all' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="all">全部 (' + list.length + ')</button>' +
+          '<button class="btn btn-xs' + (STATE.notifFilter === 'pending' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="pending">待发 (' + pendingCount + ')</button>' +
+          '<button class="btn btn-xs' + (STATE.notifFilter === 'other' ? ' btn-primary' : '') + '" data-action="notif-filter" data-val="other">已发/其他 (' + (list.length - pendingCount) + ')</button>' +
+        '</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+          (sentCount > 0 ? '<button class="btn btn-xs" data-action="notif-clear-sent"' + (ro || busy ? ' disabled' : '') + '>清理已发 (' + sentCount + ')</button>' : '') +
+          '<button class="btn btn-xs btn-danger-soft" data-action="notif-clear-all-ask"' + (ro || busy ? ' disabled' : '') + '>清空全部</button>' +
+        '</div>' +
+      '</div>'
+    ) : '';
+
+    const body = filtered.length ? filtered.map(n => {
+      const canSend = !ro && !busy && n.is_current_chip && n.is_on_card && n.status !== '已发';
+      const flag = n.flag ? (esc(n.flag) + ' ') : '';
+      const rawLabel = n.display_label || n.phone_number || n.profile_title || '';
+      const titleHtml = rawLabel
+        ? '<strong>' + flag + esc(maskTitle(rawLabel)) + '</strong>'
+        : '<strong style="color:var(--muted)">' + flag + '已删卡 / 未备注' + (n.iccid ? (' · 尾号 ' + esc(String(n.iccid).slice(-4))) : '') + '</strong>';
+      const statusCls = n.status === '已发' ? 'green' : (n.status === '失败' || n.status === '无法取出' ? 'red' : 'blue');
+      const metaParts = [];
+      if(n.carrier) metaParts.push(esc(n.carrier));
+      if(n.iccid) metaParts.push('ICCID ' + esc(maskStr(n.iccid, 4, 4)));
+      if(n.address) metaParts.push(esc(n.address));
+      if(n.timestamp) metaParts.push(esc(fmtTime(n.timestamp)));
+
       return '<div class="rec-card" style="margin-bottom:8px">' +
-        '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
-          '<div><strong>#' + esc(n.seq_number) + ' ' + esc(n.operation) + '</strong> <span class="pill">' + esc(n.status) + '</span></div>' +
-          '<div style="display:flex;gap:6px">' +
-            '<button class="btn btn-xs" data-action="notif-send" data-id="' + esc(n.id) + '"' + (!canSend ? ' disabled' : '') + '>上报</button>' +
-            '<button class="btn btn-xs btn-danger-soft" data-action="notif-remove" data-id="' + esc(n.id) + '"' + (ro ? ' disabled' : '') + '>移除</button>' +
+        '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;flex-wrap:wrap">' +
+          '<div style="min-width:0">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              titleHtml +
+              '<span class="pill">#' + esc(n.seq_number) + ' ' + esc(n.operation) + '</span>' +
+              '<span class="pill ' + statusCls + '">' + esc(n.status) + '</span>' +
+              (!n.is_current_chip ? '<span class="pill">其他芯片</span>' : '') +
+              (!n.profile_present && rawLabel ? '<span class="pill">历史卡</span>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">' +
+            (canSend ? '<button class="btn btn-xs btn-primary" data-action="notif-send-remove" data-id="' + esc(n.id) + '">上报并删</button>' : '') +
+            (canSend ? '<button class="btn btn-xs" data-action="notif-send" data-id="' + esc(n.id) + '">仅上报</button>' : '') +
+            '<button class="btn btn-xs btn-danger-soft" data-action="notif-remove" data-id="' + esc(n.id) + '"' + (ro || busy ? ' disabled' : '') + '>删除</button>' +
           '</div>' +
         '</div>' +
-        '<div class="hint mono">ICCID：' + esc(maskStr(n.iccid, 4, 4)) + ' · ' + esc(n.address) + '</div>' +
-        (n.last_error ? '<div class="hint" style="color:var(--red)">' + esc(n.last_error) + '</div>' : '') +
+        '<div class="hint mono" style="margin-top:4px;word-break:break-all">' + metaParts.join(' · ') + '</div>' +
+        (n.last_error
+          ? '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap">' +
+              '<div class="hint" style="color:var(--red);margin:0">' + esc(n.last_error) + '</div>' +
+              (!ro && !busy ? '<button class="btn btn-xs" data-action="notif-remove-local" data-id="' + esc(n.id) + '">仅删本机记录</button>' : '') +
+            '</div>'
+          : '') +
       '</div>';
-    }).join('') : '<div class="empty">暂无 eUICC 通知记录</div>';
+    }).join('') : '<div class="empty">' + (list.length ? '当前筛选下无通知记录' : '暂无 eUICC 通知记录') + '</div>';
 
+    const subtitle = totalCount > 0 ? ('（待发 ' + pendingCount + ' / 共 ' + totalCount + ' 条）') : '';
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">eUICC 通知队列</h3><div style="display:flex;gap:6px"><button class="btn btn-xs" data-action="notif-refresh"' + (ro ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div></div>' +
-      body +
+      '<div class="modal-head"><h3 class="modal-title">eUICC 通知队列' + subtitle + '</h3><div style="display:flex;gap:6px"><button class="btn btn-xs" data-action="notif-refresh"' + (ro || busy ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div></div>' +
+      roBanner + busyBanner + confirmBanner + toolbar +
+      '<div style="max-height:58vh;overflow-y:auto;padding-right:2px">' + body + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">关闭</button></div>',
       'notifications'
     );
@@ -1665,26 +1745,118 @@ html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
           toast('已永久删除 Profile');
           await fetchSnapshot(true);
           break;
-        case 'open-notifications': openNotificationsModal(); break;
+        case 'open-notifications':
+          STATE.notifConfirmClearAll = false;
+          openNotificationsModal();
+          break;
+        case 'notif-filter':
+          STATE.notifFilter = btn.getAttribute('data-val') || 'all';
+          openNotificationsModal();
+          break;
         case 'notif-refresh':
-          btn.disabled = true;
-          await api('POST', '/api/notifications/refresh');
-          await fetchSnapshot(true);
-          if(STATE.activeModal === 'notifications') openNotificationsModal();
+          STATE.notifBusyText = '正在从 eUICC 芯片读取通知…';
+          openNotificationsModal();
+          try {
+            await api('POST', '/api/notifications/refresh');
+            await fetchSnapshot(true);
+            toast('已刷新通知队列');
+          } finally {
+            STATE.notifBusyText = '';
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
+          break;
+        case 'notif-send-remove':
+          STATE.notifBusyText = '正在上报通知并从芯片移除…';
+          openNotificationsModal();
+          try {
+            const res = await api('POST', '/api/notifications/send', { id: btn.getAttribute('data-id'), remove_after_send: true });
+            toast(res && res.removed ? '已上报并从芯片移除' : '已上报通知');
+          } catch(e) {
+            toast('操作失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
           break;
         case 'notif-send':
-          btn.disabled = true;
-          await api('POST', '/api/notifications/send', { id: btn.getAttribute('data-id') });
-          toast('已发送通知上报');
-          await fetchSnapshot(true);
-          if(STATE.activeModal === 'notifications') openNotificationsModal();
+          STATE.notifBusyText = '正在向运营商上报通知…';
+          openNotificationsModal();
+          try {
+            await api('POST', '/api/notifications/send', { id: btn.getAttribute('data-id'), remove_after_send: false });
+            toast('已上报通知（记录保留为已发）');
+          } catch(e) {
+            toast('上报失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
           break;
         case 'notif-remove':
-          btn.disabled = true;
-          await api('POST', '/api/notifications/remove', { id: btn.getAttribute('data-id') });
-          toast('已移除通知');
-          await fetchSnapshot(true);
-          if(STATE.activeModal === 'notifications') openNotificationsModal();
+          STATE.notifBusyText = '正在删除通知…';
+          openNotificationsModal();
+          try {
+            await api('POST', '/api/notifications/remove', { id: btn.getAttribute('data-id'), force_local: false });
+            toast('已删除通知');
+          } catch(e) {
+            toast('卡内删除失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
+          break;
+        case 'notif-remove-local':
+          STATE.notifBusyText = '正在清除本机记录…';
+          openNotificationsModal();
+          try {
+            await api('POST', '/api/notifications/remove', { id: btn.getAttribute('data-id'), force_local: true });
+            toast('已清除本机通知记录');
+          } catch(e) {
+            toast('清除失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
+          break;
+        case 'notif-clear-sent':
+          STATE.notifBusyText = '正在批量清理已发通知…';
+          openNotificationsModal();
+          try {
+            const r = await api('POST', '/api/notifications/remove-batch', { scope: 'sent' });
+            toast(r.failed > 0 ? ('已清理 ' + r.removed + ' 条，失败 ' + r.failed + ' 条') : ('已批量清理 ' + r.removed + ' 条已发通知'));
+          } catch(e) {
+            toast('批量清理失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
+          break;
+        case 'notif-clear-all-ask':
+          STATE.notifConfirmClearAll = true;
+          openNotificationsModal();
+          break;
+        case 'notif-clear-all-cancel':
+          STATE.notifConfirmClearAll = false;
+          openNotificationsModal();
+          break;
+        case 'notif-clear-all-confirm':
+          STATE.notifConfirmClearAll = false;
+          STATE.notifBusyText = '正在从 eUICC 芯片批量清空全部通知…';
+          openNotificationsModal();
+          try {
+            const r = await api('POST', '/api/notifications/remove-batch', { scope: 'all' });
+            toast(r.failed > 0 ? ('已清空 ' + r.removed + ' 条，失败 ' + r.failed + ' 条') : ('已清空全部 ' + r.removed + ' 条通知'));
+          } catch(e) {
+            toast('清空失败：' + (e.message || e));
+          } finally {
+            STATE.notifBusyText = '';
+            await fetchSnapshot(true);
+            if(STATE.activeModal === 'notifications') openNotificationsModal();
+          }
           break;
 
         case 'sms-filter':

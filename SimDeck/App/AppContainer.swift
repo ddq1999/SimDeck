@@ -57,8 +57,42 @@ final class AppContainer: ObservableObject {
         // Start USB smartcard monitoring centrally and keep VoWiFi per-card policy/identity synced
         // regardless of which tab is mounted (supports headless Gateway, Patrol, Telegram & StandbyDock).
         if !inMemory {
+            backfillMetadataFromStoredCards()
             usbReader.startMonitoring()
             setupReaderVoWiFiSync()
+        }
+    }
+
+    /// Non-destructively backfills missing phone numbers/nicknames/carriers from SwiftData `SimCardRecord`
+    /// into `ProfileMetadataStore` so eUICC notifications and Web Console always display saved phone numbers.
+    private func backfillMetadataFromStoredCards() {
+        guard let modelContainer else { return }
+        let ctx = ModelContext(modelContainer)
+        guard let cards = try? ctx.fetch(FetchDescriptor<SimCardRecord>()) else { return }
+        let store = ProfileMetadataStore.shared
+        for card in cards {
+            let digits = card.iccid.filter(\.isNumber)
+            guard digits.count >= 10 else { continue }
+            var meta = store.metadata(for: digits) ?? ProfileMetadata()
+            var changed = false
+            let nick = card.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let carrier = card.carrier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let phone = card.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+            if meta.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !nick.isEmpty {
+                meta.nickname = nick
+                changed = true
+            }
+            if meta.carrier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !carrier.isEmpty {
+                meta.carrier = carrier
+                changed = true
+            }
+            if meta.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !phone.isEmpty {
+                meta.phoneNumber = phone
+                changed = true
+            }
+            if changed {
+                store.setMetadata(meta, for: digits)
+            }
         }
     }
 

@@ -1,13 +1,41 @@
 import SwiftUI
 
 struct NotificationsSheet: View {
+    @EnvironmentObject private var container: AppContainer
     @ObservedObject var usbReader: USBSmartCardReaderManager
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @ObservedObject private var privacyManager = PrivacyManager.shared
     @Environment(\.dismiss) private var dismiss
     @State private var deletingNotification: EUICCNotificationRecord?
+    @State private var showClearAllConfirm = false
+    @State private var showClearSentConfirm = false
+
+    private var sentNotifications: [EUICCNotificationRecord] {
+        usbReader.notifications.filter { $0.status == .sent }
+    }
+
+    private var isBusyAny: Bool {
+        usbReader.activeNotificationID != nil ||
+        usbReader.isRefreshingNotifications ||
+        usbReader.isBatchRemovingNotifications ||
+        usbReader.isBusy ||
+        usbReader.isDownloading
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if usbReader.isBatchRemovingNotifications {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在批量清理卡内通知，请稍候…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 if usbReader.notifications.isEmpty {
                     ContentUnavailableView(
                         "暂无通知记录",
@@ -21,29 +49,52 @@ struct NotificationsSheet: View {
                             notificationRow(item)
                         }
                     } footer: {
-                        Text("安装、启用、停用、删除 Profile 后卡上产生的通知可手动发送给运营商（SM-DP+）；每条都在本机留存，只有你手动删除才会消失。")
+                        Text("安装、启用、停用、删除 Profile 后卡上产生的通知可手动发送给运营商（SM-DP+），也支持「上报并删除」或从右上角菜单一键批量清理卡内积压通知。")
                     }
                 }
             }
-            .navigationTitle("通知记录")
+            .navigationTitle("通知记录 (\(usbReader.notifications.count))")
             .navigationBarTitleDisplayMode(.inline)
-            .interactiveDismissDisabled(usbReader.activeNotificationID != nil)
+            .interactiveDismissDisabled(usbReader.activeNotificationID != nil || usbReader.isBatchRemovingNotifications)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
-                        .disabled(usbReader.activeNotificationID != nil)
+                        .disabled(usbReader.activeNotificationID != nil || usbReader.isBatchRemovingNotifications)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await usbReader.refreshNotifications() }
-                    } label: {
-                        if usbReader.isRefreshingNotifications {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "arrow.clockwise")
+                    HStack(spacing: 12) {
+                        if !usbReader.notifications.isEmpty {
+                            Menu {
+                                if !sentNotifications.isEmpty {
+                                    Button {
+                                        showClearSentConfirm = true
+                                    } label: {
+                                        Label("清理已发通知 (\(sentNotifications.count))", systemImage: "checkmark.circle")
+                                    }
+                                }
+                                Button(role: .destructive) {
+                                    showClearAllConfirm = true
+                                } label: {
+                                    Label("清空全部通知 (\(usbReader.notifications.count))", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                            .disabled(isBusyAny)
+                            .accessibilityLabel("批量清理通知")
                         }
+
+                        Button {
+                            Task { await usbReader.refreshNotifications() }
+                        } label: {
+                            if usbReader.isRefreshingNotifications {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .disabled(isBusyAny || usbReader.connectedSlotName == nil)
                     }
-                    .disabled(usbReader.isRefreshingNotifications || usbReader.activeNotificationID != nil || usbReader.isBusy || usbReader.connectedSlotName == nil)
                 }
             }
             .task {
@@ -62,7 +113,13 @@ struct NotificationsSheet: View {
             ) { item in
                 Button("删除通知 #\(item.seqNumber)", role: .destructive) {
                     deletingNotification = nil
-                    Task { await usbReader.removeNotification(item) }
+                    Task { await usbReader.removeNotification(item, forceLocalOnly: false) }
+                }
+                if item.isOnCard && item.lastError != nil {
+                    Button("仅从本机移除（跳过芯片）", role: .destructive) {
+                        deletingNotification = nil
+                        Task { await usbReader.removeNotification(item, forceLocalOnly: true) }
+                    }
                 }
                 Button("取消", role: .cancel) {
                     deletingNotification = nil
@@ -72,21 +129,73 @@ struct NotificationsSheet: View {
                      ? "该通知尚未发送给运营商，删除后将从卡内一并清除且无法恢复。"
                      : "将清除该通知记录（若仍在当前芯片内则同步从卡内删除）。")
             }
+            .confirmationDialog(
+                "批量清理已发通知？",
+                isPresented: $showClearSentConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清理 \(sentNotifications.count) 条已发通知", role: .destructive) {
+                    let targets = sentNotifications
+                    Task { await usbReader.removeNotifications(targets) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将同步从当前 eUICC 芯片移除这些已上报的通知，释放芯片存储空间。")
+            }
+            .confirmationDialog(
+                "清空全部 \(usbReader.notifications.count) 条通知？",
+                isPresented: $showClearAllConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清空全部通知（含卡内）", role: .destructive) {
+                    let targets = usbReader.notifications
+                    Task { await usbReader.removeNotifications(targets) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将同步向当前 eUICC 芯片下发删除指令并清除所有本机历史记录，未发送的待发通知删除后不可恢复。")
+            }
         }
     }
 
     @ViewBuilder
     private func notificationRow(_ item: EUICCNotificationRecord) -> some View {
+        let _ = metadataStore.items
+        let info = usbReader.notificationIdentity(
+            for: item.iccid,
+            activeVoWiFiPhone: container.voWiFiManager.currentPhoneNumber
+        )
         let isWorking = usbReader.activeNotificationID == item.id
         let isCurrentChip = !usbReader.euiccInfo.eid.isEmpty && item.eid == usbReader.euiccInfo.eid
+        let primaryLabel: String = {
+            if !info.displayLabel.isEmpty {
+                return privacyManager.isPrivacyMaskEnabled
+                    ? CountryCardTheme.maskPhoneNumber(info.displayLabel)
+                    : info.displayLabel
+            }
+            if !item.iccid.isEmpty {
+                return "已删卡 / 尾号 \(item.iccid.suffix(4))"
+            }
+            return "未知卡片"
+        }()
+
         HStack(spacing: 12) {
-            Text(item.flagEmoji)
+            Text(info.flag)
                 .font(.title2)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(item.operation.rawValue)
+                    Text(primaryLabel)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(info.displayLabel.isEmpty ? .secondary : .primary)
+                        .lineLimit(1)
+                    Text(item.operation.rawValue)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(Capsule())
                     statusBadge(item.status)
                     if !isCurrentChip {
                         Text("其他芯片")
@@ -98,8 +207,12 @@ struct NotificationsSheet: View {
                             .clipShape(Capsule())
                     }
                 }
-                if !item.iccid.isEmpty {
-                    Text(item.iccid)
+                if !info.carrier.isEmpty || !item.iccid.isEmpty {
+                    let iccidStr = privacyManager.isPrivacyMaskEnabled
+                        ? privacyManager.maskIdentifier(item.iccid, keepPrefix: 4, keepSuffix: 4)
+                        : item.iccid
+                    let sub = [info.carrier, iccidStr].filter { !$0.isEmpty }.joined(separator: " · ")
+                    Text(sub)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -126,16 +239,24 @@ struct NotificationsSheet: View {
             if isWorking {
                 ProgressView()
             } else {
-                let anyBusy = usbReader.activeNotificationID != nil || usbReader.isRefreshingNotifications || usbReader.isBusy
+                let anyBusy = isBusyAny
                 HStack(spacing: 14) {
-                    if item.isOnCard && isCurrentChip {
-                        Button {
-                            Task { await usbReader.sendNotification(item) }
+                    if item.isOnCard && isCurrentChip && item.status != .sent {
+                        Menu {
+                            Button {
+                                Task { await usbReader.sendNotification(item, removeAfterSend: true) }
+                            } label: {
+                                Label("上报并从卡内删除", systemImage: "paperplane.fill")
+                            }
+                            Button {
+                                Task { await usbReader.sendNotification(item, removeAfterSend: false) }
+                            } label: {
+                                Label("仅上报（保留记录）", systemImage: "paperplane")
+                            }
                         } label: {
                             Image(systemName: "paperplane")
                                 .foregroundStyle(anyBusy ? Color.secondary : Color.blue)
                         }
-                        .buttonStyle(.plain)
                         .disabled(anyBusy)
                     }
                     Button(role: .destructive) {
