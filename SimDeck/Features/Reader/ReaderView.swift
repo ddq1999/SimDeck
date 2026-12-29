@@ -35,6 +35,7 @@ struct ReaderView: View {
     @State private var cardSyncToast: String?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var patrolScheduler = ProfilePatrolScheduler.shared
+    @ObservedObject private var voDiag = VoWiFiDiagnosticsTracker.shared
 
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -172,12 +173,26 @@ struct ReaderView: View {
                 usbReader.startMonitoring()
                 bleReader.ensureInitialized()
                 voWiFiManager.loadCachedRealEPDGIP(for: usbReader.usimIdentity)
+                voWiFiManager.loadPolicy(
+                    iccid: usbReader.profiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
+                    identity: usbReader.usimIdentity
+                )
             }
             .onChange(of: usbReader.usimIdentity) { _, newIdentity in
                 voWiFiManager.handleIdentityChanged(newIdentity)
+                voWiFiManager.loadPolicy(
+                    iccid: usbReader.profiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
+                    identity: newIdentity
+                )
                 if let newIdentity {
                     Task { await voWiFiManager.refreshRealEPDGIP(for: newIdentity) }
                 }
+            }
+            .onChange(of: usbReader.profiles) { _, newProfiles in
+                voWiFiManager.loadPolicy(
+                    iccid: newProfiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
+                    identity: usbReader.usimIdentity
+                )
             }
             .sheet(isPresented: $showingScanner) {
                 DownloadESIMSheet(
@@ -656,6 +671,27 @@ struct ReaderView: View {
                             .font(.caption2.weight(isStageActive || isStageFailed ? .semibold : .regular))
                             .foregroundStyle(isStageFailed ? .red : (isStageActive ? Color.accentColor : (isStageDone ? .primary : .secondary)))
                     }
+                }
+            }
+
+            if isReady {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    HStack(spacing: 10) {
+                        Text("Wi-Fi 接入 · 已连续注册 \(voDiag.formattedUptime(at: ctx.date)) · 重连 \(voDiag.reconnectCount) 次")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 6) {
+                            Label("语音", systemImage: "phone.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.green)
+                            Label("短信", systemImage: "message.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             }
             .animation(.easeInOut(duration: 0.22), value: voWiFiManager.completedStageIndex)

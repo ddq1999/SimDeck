@@ -27,13 +27,42 @@ struct VoWiFiConfigSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("可选：自定义 IMEI（仅存本机，留空使用默认）", text: $voWiFiManager.customIMEI)
-                        .keyboardType(.numberPad)
-                        .font(.footnote.monospaced())
+                    HStack(spacing: 8) {
+                        Image(systemName: "simcard.2.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text(voWiFiManager.activePolicyLabel)
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Text("自动按卡记忆")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
-                    Text("设备标识 (IMEI)")
+                    Text("卡策略作用域")
+                }
+
+                Section {
+                    Picker("VoWiFi 终端机型", selection: $voWiFiManager.deviceModelPreset) {
+                        ForEach(VoWiFiDeviceModelPreset.allCases) { model in
+                            Text(model.displayName).tag(model)
+                        }
+                    }
+                    if voWiFiManager.deviceModelPreset == .custom {
+                        TextField("可选：自定义 15 位 IMEI（仅存本机，留空使用默认）", text: $voWiFiManager.customIMEI)
+                            .keyboardType(.numberPad)
+                            .font(.footnote.monospaced())
+                    } else {
+                        let gen = voWiFiManager.effectiveIMEI(for: identity)
+                        LabeledContent("机型模拟 IMEI") {
+                            Text(gen.count >= 8 ? "\(gen.prefix(8))•••\(gen.suffix(4))" : gen)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("设备标识 (IMEI / 终端机型)")
                 } footer: {
-                    Text("部分运营商在认证阶段会核对设备标识；如不需要可留空，仅保存在本机。")
+                    Text("按当前 SIM 卡独立保存。选择预设机型会为该卡生成固定且通过 Luhn 校验的 15 位 IMEI（用于 IKEv2 DEVICE_IDENTITY 与 SIP +sip.instance）；也可切回「自定义」手动填写或留空。")
                 }
 
                 Section("IMS") {

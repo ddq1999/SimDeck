@@ -10,18 +10,27 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var completedStageIndex: Int = -1
     @Published private(set) var activeStage: VoWiFiStage?
     @Published private(set) var failedStage: VoWiFiStage?
-    @Published var customEPDGOverride = ""
-    @Published var customIMSDomain = ""
-    @Published var customPCSCFOverride = ""
-    @Published var customAPN = "ims"
+    @Published var customEPDGOverride = "" { didSet { saveCurrentPolicyIfActive() } }
+    @Published var customIMSDomain = "" { didSet { saveCurrentPolicyIfActive() } }
+    @Published var customPCSCFOverride = "" { didSet { saveCurrentPolicyIfActive() } }
+    @Published var customAPN = "ims" { didSet { saveCurrentPolicyIfActive() } }
+    @Published var deviceModelPreset: VoWiFiDeviceModelPreset = .custom { didSet { saveCurrentPolicyIfActive() } }
     @Published var customIMEI = "" {
         didSet {
             UserDefaults.standard.set(customIMEI, forKey: Self.customIMEIKey)
+            saveCurrentPolicyIfActive()
         }
     }
-    @Published var customSMSC = ""
-    @Published var keepaliveSeconds = 20
-    @Published var useDoHBypassFakeIP = false
+    @Published var customSMSC = "" { didSet { saveCurrentPolicyIfActive() } }
+    @Published var keepaliveSeconds = 20 { didSet { saveCurrentPolicyIfActive() } }
+    @Published var useDoHBypassFakeIP = false { didSet { saveCurrentPolicyIfActive() } }
+    @Published var socks5ProxyEnabled = false { didSet { saveCurrentPolicyIfActive() } }
+    @Published var socks5ProxyHost = "" { didSet { saveCurrentPolicyIfActive() } }
+    @Published var socks5ProxyPort = 1080 { didSet { saveCurrentPolicyIfActive() } }
+    @Published var socks5ProxyUsername = "" { didSet { saveCurrentPolicyIfActive() } }
+    @Published private(set) var activePolicyKey: String = ""
+    @Published private(set) var activePolicyLabel: String = "全局默认"
+    private var isLoadingPolicy = false
     @Published var enableBackgroundKeepAlive = true
     @Published var autoReconnectEnabled: Bool = false {
         didSet {
@@ -166,6 +175,79 @@ final class VoWiFiManager: ObservableObject {
         cachedRealEPDGIP = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)") ?? ""
     }
 
+    func loadPolicy(iccid: String?, identity: USIMIdentity?) {
+        let key = VoWiFiCardPolicyStore.makeKey(iccid: iccid, plmn: identity?.plmn)
+        guard key != activePolicyKey else { return }
+        activePolicyKey = key
+        if let iccid, iccid.filter(\.isNumber).count >= 10 {
+            activePolicyLabel = "按卡保存 · ICCID 尾号 \(iccid.suffix(4))"
+        } else if let plmn = identity?.plmn, !plmn.isEmpty {
+            activePolicyLabel = "按运营商保存 · PLMN \(plmn)"
+        } else {
+            activePolicyLabel = "全局默认"
+        }
+
+        isLoadingPolicy = true
+        defer { isLoadingPolicy = false }
+        if let saved = VoWiFiCardPolicyStore.shared.policy(forKey: key) {
+            customEPDGOverride = saved.customEPDGOverride
+            customIMSDomain = saved.customIMSDomain
+            customPCSCFOverride = saved.customPCSCFOverride
+            customAPN = saved.customAPN.isEmpty ? "ims" : saved.customAPN
+            customSMSC = saved.customSMSC
+            deviceModelPreset = saved.deviceModelPreset
+            customIMEI = saved.customIMEI
+            useDoHBypassFakeIP = saved.useDoHBypassFakeIP
+            keepaliveSeconds = (10...60).contains(saved.keepaliveSeconds) ? saved.keepaliveSeconds : 20
+            socks5ProxyEnabled = saved.socks5Enabled
+            socks5ProxyHost = saved.socks5Host
+            socks5ProxyPort = (1...65535).contains(saved.socks5Port) ? saved.socks5Port : 1080
+            socks5ProxyUsername = saved.socks5Username
+        } else {
+            customEPDGOverride = ""
+            customIMSDomain = ""
+            customPCSCFOverride = ""
+            customAPN = "ims"
+            customSMSC = ""
+            deviceModelPreset = .custom
+            customIMEI = UserDefaults.standard.string(forKey: Self.customIMEIKey) ?? ""
+            useDoHBypassFakeIP = false
+            keepaliveSeconds = 20
+            socks5ProxyEnabled = false
+            socks5ProxyHost = ""
+            socks5ProxyPort = 1080
+            socks5ProxyUsername = ""
+        }
+    }
+
+    private func saveCurrentPolicyIfActive() {
+        guard !isLoadingPolicy, !activePolicyKey.isEmpty else { return }
+        let policy = VoWiFiCardPolicy(
+            customEPDGOverride: customEPDGOverride,
+            customIMSDomain: customIMSDomain,
+            customPCSCFOverride: customPCSCFOverride,
+            customAPN: customAPN,
+            customSMSC: customSMSC,
+            deviceModelPreset: deviceModelPreset,
+            customIMEI: customIMEI,
+            useDoHBypassFakeIP: useDoHBypassFakeIP,
+            keepaliveSeconds: keepaliveSeconds,
+            socks5Enabled: socks5ProxyEnabled,
+            socks5Host: socks5ProxyHost,
+            socks5Port: socks5ProxyPort,
+            socks5Username: socks5ProxyUsername
+        )
+        VoWiFiCardPolicyStore.shared.save(policy, forKey: activePolicyKey)
+    }
+
+    func effectiveIMEI(for identity: USIMIdentity?) -> String {
+        if deviceModelPreset != .custom {
+            let seed = activePolicyKey.isEmpty ? (identity?.imsi ?? "simdeck") : activePolicyKey
+            return deviceModelPreset.deterministicIMEI(seed: seed)
+        }
+        return customIMEI.filter(\.isNumber)
+    }
+
     func effectiveEPDGHost(for identity: USIMIdentity?) -> String {
         let override = customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         if !override.isEmpty { return override }
@@ -194,7 +276,8 @@ final class VoWiFiManager: ObservableObject {
         identity: USIMIdentity?,
         usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult,
         preserveLogs: Bool = false,
-        generation: UInt64? = nil
+        generation: UInt64? = nil,
+        isReconnect: Bool = false
     ) async {
         let gen: UInt64
         if let provided = generation {
@@ -256,6 +339,8 @@ final class VoWiFiManager: ObservableObject {
         }
 
         // Stage 1: Resolve ePDG FQDN
+        VoWiFiDiagnosticsTracker.shared.recordHandshakeStarted(plmn: identity.plmn, isReconnect: isReconnect)
+        let activeIMEI = effectiveIMEI(for: identity)
         activeStage = .resolve
         let targetHost = effectiveEPDGHost(for: identity)
         statusSummary = "正在解析 ePDG: \(targetHost)…"
@@ -282,6 +367,7 @@ final class VoWiFiManager: ObservableObject {
             isEnabled = false
             statusSummary = error.localizedDescription
             log("❌ \(error.localizedDescription)")
+            VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: error.localizedDescription)
             return
         }
 
@@ -325,7 +411,7 @@ final class VoWiFiManager: ObservableObject {
                 serverIP: primaryIP,
                 port: port,
                 identity: identity,
-                customIMEI: customIMEI,
+                customIMEI: activeIMEI,
                 apn: customAPN,
                 usimAuth: { rand, autn in
                     await MainActor.run {
@@ -430,7 +516,7 @@ final class VoWiFiManager: ObservableObject {
                     tunnel: resolvedTunnel,
                     identity: identity,
                     homeDomainOverride: customIMSDomain,
-                    customIMEI: customIMEI,
+                    customIMEI: activeIMEI,
                     customSMSC: customSMSC,
                     usimAuth: usimAuth,
                     log: log
@@ -455,6 +541,7 @@ final class VoWiFiManager: ObservableObject {
                     self.currentPhoneNumber = Self.extractPhoneNumber(from: reg.associatedURI)
                     self.completedStageIndex = VoWiFiStage.ready.rawValue
                     self.activeStage = nil
+                    VoWiFiDiagnosticsTracker.shared.recordHandshakeSucceeded(plmn: identity.plmn, isReconnect: isReconnect)
                     let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
                     self.statusSummary = "✅ IMS 已注册就绪！\(innerDisplay)\(uriPart)"
                     log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
@@ -533,6 +620,7 @@ final class VoWiFiManager: ObservableObject {
                     self.activeStage = nil
                     self.statusSummary = "ESP 隧道已通，但 IMS 注册失败：\(error.localizedDescription)"
                     log("❌ IMS 注册失败：\(error.localizedDescription)")
+                    VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: "IMS: \(error.localizedDescription)")
                 }
                 return
             } catch {
@@ -561,6 +649,7 @@ final class VoWiFiManager: ObservableObject {
         let finalMsg = lastError?.localizedDescription ?? "IKEv2/EAP-AKA 隧道建立失败"
         statusSummary = finalMsg
         log("❌ 最终失败：\(finalMsg)")
+        VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: finalMsg)
     }
 
     @discardableResult
@@ -892,6 +981,7 @@ final class VoWiFiManager: ObservableObject {
         }
         statusSummary = "连接已断开：\(reason)"
         appendLogLine("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
+        VoWiFiDiagnosticsTracker.shared.recordUnexpectedDisconnect(plmn: droppedPLMN, reason: reason)
 
         if willAutoReconnect, let savedIdentity = lastIdentity, let savedAuth = lastUSIMAuth {
             scheduleAutoReconnect(
@@ -935,7 +1025,7 @@ final class VoWiFiManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
                 guard !Task.isCancelled, self.autoReconnectEnabled else { return }
 
-                await self.startHandshake(identity: identity, usimAuth: usimAuth, preserveLogs: true)
+                await self.startHandshake(identity: identity, usimAuth: usimAuth, preserveLogs: true, isReconnect: true)
                 if self.imsRegistration != nil {
                     self.appendLogLine("[\(Self.timestamp())] ✅ 自动重连成功（第 \(attempt) 次）")
                     TelegramBotController.shared.notifyVoWiFiReconnected(
@@ -1006,6 +1096,7 @@ final class VoWiFiManager: ObservableObject {
         imsRegistration = nil
         negotiatedIKESummary = "自动协商 (CBC/GCM-16 + SHA1/256/384 + MODP/ECP)"
         negotiatedESPSummary = "自动协商 (CBC/GCM-16 + SHA1/256/384)"
+        let stoppedPLMN = currentPLMN
         currentPhoneNumber = ""
         currentPLMN = ""
         currentIMSI = ""
@@ -1016,6 +1107,7 @@ final class VoWiFiManager: ObservableObject {
         activeStage = nil
         failedStage = nil
         statusSummary = "已停止"
+        VoWiFiDiagnosticsTracker.shared.recordManualStop(plmn: stoppedPLMN)
         logs.append("[\(Self.timestamp())] 已手动断开 VoWiFi 会话")
     }
 

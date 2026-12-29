@@ -375,5 +375,18 @@ final class SimDeckCoreLogicTests: XCTestCase {
             fallbackDomain: "ims.mnc066.mcc515.3gppnetwork.org"
         )
         XCTAssertEqual(ackTarget, "sip:ipsmgw@ims.mnc066.mcc515.3gppnetwork.org")
+
+        // Verify VoWiFiDeviceModelPreset deterministic Luhn-valid 15-digit IMEI & per-card key
+        let imei1 = VoWiFiDeviceModelPreset.iPhone17.deterministicIMEI(seed: "iccid:89636626000100204295")
+        let imei2 = VoWiFiDeviceModelPreset.iPhone17.deterministicIMEI(seed: "iccid:89636626000100204295")
+        XCTAssertEqual(imei1.count, 15)
+        XCTAssertEqual(imei1, imei2)
+        XCTAssertTrue(imei1.hasPrefix(VoWiFiDeviceModelPreset.iPhone17.tacPrefix))
+        XCTAssertEqual(
+            Int(String(imei1.last!)),
+            VoWiFiDeviceModelPreset.luhnCheckDigit(for14Digits: String(imei1.prefix(14)))
+        )
+        XCTAssertEqual(VoWiFiCardPolicyStore.makeKey(iccid: "8963 6626 0001 0020 4295", plmn: "51566"), "iccid:89636626000100204295")
+        XCTAssertEqual(VoWiFiCardPolicyStore.makeKey(iccid: "", plmn: "51566"), "plmn:51566")
     }
 }

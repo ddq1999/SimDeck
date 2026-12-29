@@ -3,9 +3,95 @@ import SwiftUI
 struct VoWiFiView: View {
     @ObservedObject var usbReader: USBSmartCardReaderManager
     @ObservedObject var voWiFiManager: VoWiFiManager
+    @ObservedObject private var diag = VoWiFiDiagnosticsTracker.shared
 
     var body: some View {
         List {
+                Section {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                diagMetric(
+                                    title: "连接成功率",
+                                    value: diag.totalAttempts > 0 ? String(format: "%.0f%%", diag.successRatePercent) : "—",
+                                    sub: "\(diag.successfulAttempts)/\(diag.totalAttempts)"
+                                )
+                                diagMetric(
+                                    title: "注册耗时",
+                                    value: diag.avgRegistrationSeconds.map { String(format: "%.2fs", $0) } ?? "—",
+                                    sub: diag.lastRegistrationMs.map { String(format: "最近 %.2fs", Double($0) / 1000.0) } ?? "无采样"
+                                )
+                                diagMetric(
+                                    title: "断线次数",
+                                    value: "\(diag.disconnectCount)",
+                                    sub: diag.disconnectCount == 0 ? "无中断" : "重连 \(diag.reconnectCount) 次"
+                                )
+                                diagMetric(
+                                    title: "IMS 在线率",
+                                    value: String(format: "%.1f%%", diag.imsUptimePercent(now: ctx.date)),
+                                    sub: voWiFiManager.isReady ? diag.formattedUptime(at: ctx.date) : "离线"
+                                )
+                            }
+
+                            if !diag.segments.isEmpty {
+                                let recent = Array(diag.segments.suffix(24))
+                                let totalDur = max(1.0, recent.reduce(0.0) { $0 + $1.durationSeconds(now: ctx.date) })
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("状态时序（近 \(recent.count) 段）")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(voWiFiManager.isReady ? "● 已注册" : "○ 未注册")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(voWiFiManager.isReady ? .green : .secondary)
+                                    }
+                                    GeometryReader { geo in
+                                        HStack(spacing: 1.5) {
+                                            ForEach(recent) { seg in
+                                                let ratio = seg.durationSeconds(now: ctx.date) / totalDur
+                                                RoundedRectangle(cornerRadius: 3)
+                                                    .fill(segmentColor(seg.state))
+                                                    .frame(width: max(4, geo.size.width * ratio - 1.5))
+                                            }
+                                        }
+                                    }
+                                    .frame(height: 10)
+
+                                    ForEach(Array(recent.suffix(4).reversed())) { seg in
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(segmentColor(seg.state))
+                                                .frame(width: 6, height: 6)
+                                            Text("\(seg.startedAt.formatted(date: .omitted, time: .standard))–\((seg.endedAt ?? ctx.date).formatted(date: .omitted, time: .standard))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            Text(seg.detail)
+                                                .font(.caption2)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } header: {
+                    HStack {
+                        Text("VoWiFi 诊断与状态时序")
+                        Spacer()
+                        if diag.totalAttempts > 0 || !diag.segments.isEmpty {
+                            Button("重置统计") {
+                                diag.resetStats()
+                            }
+                            .font(.caption)
+                            .textCase(nil)
+                        }
+                    }
+                }
+
                 Section("当前卡身份 (USIM)") {
                     if let identity = usbReader.usimIdentity {
                         LabeledContent("PLMN", value: identity.plmn)
@@ -133,6 +219,33 @@ struct VoWiFiView: View {
             }
             .navigationTitle("VoWiFi 诊断")
             .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func diagMetric(title: String, value: String, sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(sub)
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func segmentColor(_ state: VoWiFiTimelineSegment.State) -> Color {
+        switch state {
+        case .online: return .green
+        case .connecting: return .orange
+        case .disconnected: return .red
+        case .offline: return .gray.opacity(0.4)
+        }
     }
 
     private func maskNAI(_ nai: String) -> String {
