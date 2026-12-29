@@ -37,7 +37,13 @@ final class LocalGatewayServer: ObservableObject {
         didSet { UserDefaults.standard.set(Int(port), forKey: Keys.port) }
     }
     @Published var allowWriteActions: Bool = false {
-        didSet { UserDefaults.standard.set(allowWriteActions, forKey: Keys.allowWrite) }
+        didSet {
+            UserDefaults.standard.set(allowWriteActions, forKey: Keys.allowWrite)
+            if isRunning {
+                let protoTag = LocalTLSManager.shared.mode.shortBadge
+                statusText = "运行中（\(protoTag) · \(allowWriteActions ? "读写模式" : "仅只读模式")）"
+            }
+        }
     }
     @Published var autoStopDuration: AutoStopDuration = .minutes30 {
         didSet { UserDefaults.standard.set(autoStopDuration.rawValue, forKey: Keys.autoStop) }
@@ -50,11 +56,37 @@ final class LocalGatewayServer: ObservableObject {
     @Published private(set) var localAddresses: [String] = []
     @Published private(set) var accessToken: String = ""
 
+    private final class ConnectionRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [ObjectIdentifier: NWConnection] = [:]
+
+        func insert(_ conn: NWConnection) {
+            lock.lock()
+            items[ObjectIdentifier(conn)] = conn
+            lock.unlock()
+        }
+
+        func remove(_ conn: NWConnection) {
+            lock.lock()
+            items.removeValue(forKey: ObjectIdentifier(conn))
+            lock.unlock()
+        }
+
+        func cancelAll() {
+            lock.lock()
+            let all = Array(items.values)
+            items.removeAll()
+            lock.unlock()
+            for c in all { c.cancel() }
+        }
+    }
+
     private let keychain = KeychainStore(service: "com.example.simdeck.localgateway")
     private var listener: NWListener?
     private var restartTask: Task<Void, Never>?
     private var serverGeneration: UInt64 = 0
     private let netQueue = DispatchQueue(label: "com.example.simdeck.localgateway.net", qos: .userInitiated)
+    private let connections = ConnectionRegistry()
     private var autoStopTask: Task<Void, Never>?
     private weak var usbReader: USBSmartCardReaderManager?
     private weak var voWiFiManager: VoWiFiManager?
@@ -129,6 +161,8 @@ final class LocalGatewayServer: ObservableObject {
         restartTask = nil
         clearAuthLockouts()
         refreshLocalAddresses()
+        usbReader?.startMonitoring()
+        syncActiveCardPolicy()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             statusText = "无效端口 \(port)"
             return
@@ -155,14 +189,22 @@ final class LocalGatewayServer: ObservableObject {
                     case .failed(let err):
                         self.isStarting = false
                         self.isRunning = false
+                        self.autoStopTask?.cancel()
+                        self.autoStopTask = nil
+                        self.autoStopAt = nil
                         self.statusText = "监听失败：\(err.localizedDescription)"
                         self.listener?.cancel()
                         self.listener = nil
+                        self.connections.cancelAll()
                         self.stopKeepAliveIfIdle()
                     case .cancelled:
                         self.isStarting = false
                         self.isRunning = false
+                        self.autoStopTask?.cancel()
+                        self.autoStopTask = nil
+                        self.autoStopAt = nil
                         self.statusText = "已关闭（零开放端口）"
+                        self.connections.cancelAll()
                         self.stopKeepAliveIfIdle()
                     default:
                         break
@@ -185,7 +227,7 @@ final class LocalGatewayServer: ObservableObject {
 
     func restartIfRunning() {
         guard isRunning || isStarting else { return }
-        stop()
+        stop(preserveKeepAlive: true)
         let gen = serverGeneration
         isStarting = true
         statusText = "正在平滑重启以应用新证书…"
@@ -197,7 +239,7 @@ final class LocalGatewayServer: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(preserveKeepAlive: Bool = false) {
         serverGeneration &+= 1
         restartTask?.cancel()
         restartTask = nil
@@ -207,10 +249,22 @@ final class LocalGatewayServer: ObservableObject {
         let old = listener
         listener = nil
         old?.cancel()
+        connections.cancelAll()
         isStarting = false
         isRunning = false
         statusText = "已关闭（零开放端口）"
-        stopKeepAliveIfIdle()
+        if !preserveKeepAlive {
+            stopKeepAliveIfIdle()
+        }
+    }
+
+    private func syncActiveCardPolicy() {
+        guard let mgr = voWiFiManager else { return }
+        let iccid = usbReader?.profiles.first(where: \.isEnabled)?.iccid ?? usbReader?.fallbackICCID
+        mgr.loadPolicy(iccid: iccid, identity: usbReader?.usimIdentity)
+        if let id = usbReader?.usimIdentity {
+            mgr.loadCachedRealEPDGIP(for: id)
+        }
     }
 
     private func stopKeepAliveIfIdle() {
@@ -240,20 +294,44 @@ final class LocalGatewayServer: ObservableObject {
             connection.cancel()
             return
         }
+        connections.insert(connection)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            if case .cancelled = state, let conn = connection {
+                self?.connections.remove(conn)
+            } else if case .failed = state, let conn = connection {
+                self?.connections.remove(conn)
+                conn.cancel()
+            }
+        }
         connection.start(queue: netQueue)
-        receiveHTTPRequest(on: connection, remoteIP: remoteIP, accumulated: Data())
+        // 15s idle read deadline prevents leaked speculative browser preconnect sockets
+        let idleTimeout = DispatchWorkItem { [weak self, weak connection] in
+            guard let conn = connection else { return }
+            self?.connections.remove(conn)
+            conn.cancel()
+        }
+        netQueue.asyncAfter(deadline: .now() + 15.0, execute: idleTimeout)
+        receiveHTTPRequest(on: connection, remoteIP: remoteIP, accumulated: Data(), readTimeout: idleTimeout)
     }
 
-    nonisolated private func receiveHTTPRequest(on conn: NWConnection, remoteIP: String, accumulated: Data) {
+    nonisolated private func receiveHTTPRequest(
+        on conn: NWConnection,
+        remoteIP: String,
+        accumulated: Data,
+        readTimeout: DispatchWorkItem
+    ) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
-            guard let self else { conn.cancel(); return }
+            guard let self else { readTimeout.cancel(); conn.cancel(); return }
             if error != nil {
+                readTimeout.cancel()
+                self.connections.remove(conn)
                 conn.cancel()
                 return
             }
             var buf = accumulated
             if let data { buf.append(data) }
             if buf.count > 65_536 {
+                readTimeout.cancel()
                 self.sendResponse(on: conn, status: "413 Payload Too Large", contentType: "application/json", body: Data("{\"error\":\"payload_too_large\"}".utf8))
                 return
             }
@@ -261,9 +339,24 @@ final class LocalGatewayServer: ObservableObject {
             if let range = buf.range(of: sep) {
                 let headerBytes = buf.subdata(in: 0..<range.lowerBound)
                 let bodyBytes = buf.subdata(in: range.upperBound..<buf.count)
-                let headerStr = String(data: headerBytes, encoding: .utf8) ?? ""
-                let contentLen = Self.parseContentLength(from: headerStr)
-                if bodyBytes.count >= contentLen || isComplete {
+                let headerStr = String(data: headerBytes, encoding: .utf8) ?? String(data: headerBytes, encoding: .isoLatin1) ?? ""
+                if Self.isChunkedTransferEncoding(headerStr) {
+                    readTimeout.cancel()
+                    self.sendResponse(on: conn, status: "501 Not Implemented", contentType: "application/json", body: Data("{\"error\":\"chunked_encoding_not_supported\"}".utf8))
+                    return
+                }
+                guard let contentLen = Self.parseContentLengthStrict(from: headerStr) else {
+                    readTimeout.cancel()
+                    self.sendResponse(on: conn, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"invalid_content_length\"}".utf8))
+                    return
+                }
+                if contentLen > 65_536 {
+                    readTimeout.cancel()
+                    self.sendResponse(on: conn, status: "413 Payload Too Large", contentType: "application/json", body: Data("{\"error\":\"payload_too_large\"}".utf8))
+                    return
+                }
+                if bodyBytes.count >= contentLen {
+                    readTimeout.cancel()
                     let finalBody = contentLen > 0 ? bodyBytes.prefix(contentLen) : Data()
                     Task { @MainActor in
                         await self.handleRequest(
@@ -275,11 +368,18 @@ final class LocalGatewayServer: ObservableObject {
                     }
                     return
                 }
+                if isComplete {
+                    readTimeout.cancel()
+                    self.sendResponse(on: conn, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"truncated_request_body\"}".utf8))
+                    return
+                }
             }
             if isComplete {
+                readTimeout.cancel()
+                self.connections.remove(conn)
                 conn.cancel()
             } else {
-                self.receiveHTTPRequest(on: conn, remoteIP: remoteIP, accumulated: buf)
+                self.receiveHTTPRequest(on: conn, remoteIP: remoteIP, accumulated: buf, readTimeout: readTimeout)
             }
         }
     }
@@ -297,6 +397,10 @@ final class LocalGatewayServer: ObservableObject {
         }
         let method = String(parts[0]).uppercased()
         let rawPath = String(parts[1])
+        guard rawPath.hasPrefix("/") else {
+            sendResponse(on: connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"invalid_request_target\"}".utf8))
+            return
+        }
         let comps = URLComponents(string: "http://local" + rawPath)
         let path = comps?.path ?? (rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath)
         var queryParams: [String: String] = [:]
@@ -315,12 +419,13 @@ final class LocalGatewayServer: ObservableObject {
 
         // Serve static HTML web console shell without sensitive data (browser prompts user for Bearer token)
         if (method == "GET" || method == "HEAD") && (path == "/" || path == "/index.html") {
-            let htmlBody = method == "HEAD" ? Data() : Data(LocalGatewayWebConsole.html.utf8)
+            let fullHTML = Data(LocalGatewayWebConsole.html.utf8)
             sendResponse(
                 on: connection,
                 status: "200 OK",
                 contentType: "text/html; charset=utf-8",
-                body: htmlBody,
+                body: method == "HEAD" ? Data() : fullHTML,
+                overrideContentLength: method == "HEAD" ? fullHTML.count : nil,
                 extraHeaders: ["Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'"]
             )
             return
@@ -344,7 +449,7 @@ final class LocalGatewayServer: ObservableObject {
         let now = Date()
         if let rec = failureByIP[remoteIP], let lockedUntil = rec.lockedUntil {
             if lockedUntil > now {
-                let left = Int(lockedUntil.timeIntervalSince(now))
+                let left = max(1, Int(ceil(lockedUntil.timeIntervalSince(now))))
                 sendJSON(on: connection, status: "429 Too Many Requests", object: ["error": "locked", "retry_after_seconds": left])
                 return
             } else {
@@ -385,6 +490,7 @@ final class LocalGatewayServer: ObservableObject {
 
         switch (method, path) {
         case ("GET", "/api/snapshot"):
+            syncActiveCardPolicy()
             let prof = buildProfilesPayload()
             let payload: [String: Any] = [
                 "status": buildStatusPayload(),
@@ -424,7 +530,9 @@ final class LocalGatewayServer: ObservableObject {
                 return
             }
             let fileURL = CallRecorder.shared.fileURL(for: item)
-            guard let wavData = try? Data(contentsOf: fileURL) else {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                  let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+                  fileSize > 0 else {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "recording_file_missing"])
                 return
             }
@@ -433,12 +541,13 @@ final class LocalGatewayServer: ObservableObject {
             if queryParams["download"] == "1" {
                 extra.append("Content-Disposition: attachment; filename=\"\(safeName.isEmpty ? "recording.wav" : safeName)\"")
             }
-            sendResponse(on: connection, status: "200 OK", contentType: "audio/wav", body: wavData, extraHeaders: extra)
+            streamFileResponse(on: connection, fileURL: fileURL, fileSize: fileSize, contentType: "audio/wav", extraHeaders: extra)
 
         case ("GET", "/api/notifications"):
             sendJSON(on: connection, status: "200 OK", object: ["notifications": buildNotificationsPayload()])
 
         case ("GET", "/api/config"):
+            syncActiveCardPolicy()
             sendJSON(on: connection, status: "200 OK", object: buildConfigPayload())
 
         case ("GET", "/api/logs"):
@@ -449,7 +558,15 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
                 return
             }
-            usbReader?.refresh()
+            guard let reader = usbReader else {
+                sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
+                return
+            }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
+            reader.refresh()
             sendJSON(on: connection, status: "200 OK", object: ["ok": true])
 
         case ("POST", "/api/sms/mark-read"):
@@ -477,7 +594,12 @@ final class LocalGatewayServer: ObservableObject {
                 return
             }
             let ok = await mgr.sendSMS(to: to, text: text)
-            sendJSON(on: connection, status: ok ? "200 OK" : "502 Bad Gateway", object: ["ok": ok, "to": to])
+            if ok {
+                sendJSON(on: connection, status: "200 OK", object: ["ok": true, "to": to])
+            } else {
+                let reason = mgr.smsStore.messages.last(where: { $0.direction == .outgoing && $0.peer == to })?.status ?? "短信发送失败"
+                sendJSON(on: connection, status: "502 Bad Gateway", object: ["ok": false, "to": to, "error": reason])
+            }
 
         case ("POST", "/api/profiles/switch"):
             guard allowWriteActions else {
@@ -491,17 +613,23 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
             let autoVo = (json["auto_vowifi"] as? Bool) ?? false
-            if autoVo, let mgr = voWiFiManager, mgr.isToggleOn {
+            // Always tear down previous card's VoWiFi tunnel before switching active SIM profile
+            if let mgr = voWiFiManager, mgr.isToggleOn {
                 mgr.stop()
             }
             await reader.setProfileEnabled(target, enabled: true)
-            if let err = reader.lastError {
-                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+            let switchedOK = reader.profiles.first(where: \.isEnabled)?.iccid == iccid
+            if !switchedOK {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": reader.lastError ?? "切卡失败"])
                 return
             }
+            syncActiveCardPolicy()
             if autoVo, let mgr = voWiFiManager, let id = reader.usimIdentity {
-                mgr.loadPolicy(iccid: iccid, identity: id)
                 mgr.toggle(enabled: true, identity: id) { rand, autn in
                     try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
                 }
@@ -520,14 +648,19 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
             if let mgr = voWiFiManager, mgr.isToggleOn {
                 mgr.stop()
             }
             await reader.setProfileEnabled(target, enabled: false)
-            if let err = reader.lastError {
-                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+            if reader.profiles.first(where: { $0.iccid == iccid })?.isEnabled == true {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": reader.lastError ?? "停用失败"])
                 return
             }
+            syncActiveCardPolicy()
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid])
 
         case ("POST", "/api/profiles/rename"):
@@ -541,6 +674,10 @@ final class LocalGatewayServer: ObservableObject {
                   let reader = usbReader,
                   let target = reader.profiles.first(where: { $0.iccid == iccid }) else {
                 sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_rename_params"])
+                return
+            }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
                 return
             }
             await reader.setNickname(nickname, for: target)
@@ -565,13 +702,17 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
             guard !target.isEnabled else {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "cannot_delete_enabled_profile"])
                 return
             }
             await reader.deleteProfile(target)
-            if let err = reader.lastError {
-                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+            if reader.profiles.contains(where: { $0.iccid == iccid }) {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": reader.lastError ?? "删除失败"])
                 return
             }
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid])
@@ -589,7 +730,7 @@ final class LocalGatewayServer: ObservableObject {
                 return
             }
             guard !reader.isBusy, !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "reader_busy"])
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙或正在写卡中"])
                 return
             }
             let cc = (json["confirmation_code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -603,7 +744,15 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
                 return
             }
-            await usbReader?.refreshNotifications()
+            guard let reader = usbReader else {
+                sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
+                return
+            }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
+            await reader.refreshNotifications()
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "notifications": buildNotificationsPayload()])
 
         case ("POST", "/api/notifications/send"):
@@ -618,8 +767,17 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
                 return
             }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
             await reader.sendNotification(rec)
-            sendJSON(on: connection, status: "200 OK", object: ["ok": reader.lastError == nil, "error": reader.lastError ?? ""])
+            let updated = reader.notifications.first(where: { $0.id == id })
+            if let err = updated?.lastError, !err.isEmpty {
+                sendJSON(on: connection, status: "502 Bad Gateway", object: ["ok": false, "error": err])
+            } else {
+                sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+            }
 
         case ("POST", "/api/notifications/remove"):
             guard allowWriteActions else {
@@ -633,6 +791,10 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
                 return
             }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
             await reader.removeNotification(rec)
             sendJSON(on: connection, status: "200 OK", object: ["ok": true])
 
@@ -644,6 +806,13 @@ final class LocalGatewayServer: ObservableObject {
             guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let mgr = voWiFiManager else {
                 sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_config_payload"])
+                return
+            }
+            syncActiveCardPolicy()
+            if let expectedKey = json["expected_policy_key"] as? String,
+               !expectedKey.isEmpty,
+               expectedKey != mgr.activePolicyKey {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "当前激活卡片已切换（策略作用域已变），请刷新后再保存"])
                 return
             }
             if let presetRaw = json["device_model_preset"] as? String,
@@ -664,8 +833,12 @@ final class LocalGatewayServer: ObservableObject {
             if let v = json["socks5_host"] as? String { mgr.socks5ProxyHost = v }
             if let v = json["socks5_port"] as? Int, (1...65535).contains(v) { mgr.socks5ProxyPort = v }
             if let v = json["socks5_username"] as? String { mgr.socks5ProxyUsername = v }
-            if let pwd = json["socks5_password"] as? String, !mgr.activePolicyKey.isEmpty {
-                VoWiFiCardPolicyStore.shared.setSocks5Password(pwd, forKey: mgr.activePolicyKey)
+            if !mgr.activePolicyKey.isEmpty {
+                if (json["clear_socks5_password"] as? Bool) == true {
+                    VoWiFiCardPolicyStore.shared.setSocks5Password("", forKey: mgr.activePolicyKey)
+                } else if let pwd = json["socks5_password"] as? String, !pwd.isEmpty {
+                    VoWiFiCardPolicyStore.shared.setSocks5Password(pwd, forKey: mgr.activePolicyKey)
+                }
             }
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "config": buildConfigPayload()])
 
@@ -674,12 +847,14 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
                 return
             }
+            syncActiveCardPolicy()
             let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
             let host = (json["socks5_host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (voWiFiManager?.socks5ProxyHost ?? "")
             let portVal = (json["socks5_port"] as? Int) ?? (voWiFiManager?.socks5ProxyPort ?? 1080)
             let user = (json["socks5_username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (voWiFiManager?.socks5ProxyUsername ?? "")
             let pwdInput = (json["socks5_password"] as? String) ?? ""
-            let savedPwd = (voWiFiManager?.activePolicyKey.isEmpty == false)
+            let clearPwd = (json["clear_socks5_password"] as? Bool) == true
+            let savedPwd = (!clearPwd && voWiFiManager?.activePolicyKey.isEmpty == false)
                 ? VoWiFiCardPolicyStore.shared.socks5Password(forKey: voWiFiManager!.activePolicyKey)
                 : ""
             let cfg = SOCKS5ProxyConfig(
@@ -705,16 +880,24 @@ final class LocalGatewayServer: ObservableObject {
                 return
             }
             guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                  let num = (json["number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !num.isEmpty,
+                  let rawNum = (json["number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   let mgr = voWiFiManager, mgr.isReady else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "vowifi_not_ready_or_empty_number"])
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "VoWiFi 未就绪或号码为空"])
+                return
+            }
+            guard !mgr.callState.isActive else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "当前已有进行中的通话，请先挂断"])
+                return
+            }
+            let dialable = rawNum.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+            guard dialable.contains(where: \.isNumber) else {
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "号码格式无效（缺少数字）"])
                 return
             }
             Task { @MainActor in
-                await mgr.makeCall(to: num)
+                await mgr.makeCall(to: dialable)
             }
-            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "number": num])
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "number": dialable])
 
         case ("POST", "/api/calls/hangup"):
             guard allowWriteActions else {
@@ -736,10 +919,19 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "slot_not_found"])
                 return
             }
+            guard !reader.isBusy && !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+                return
+            }
             if let mgr = voWiFiManager, mgr.isToggleOn {
                 mgr.stop()
             }
             await reader.switchToSlot(slotName)
+            if let err = reader.lastError {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+                return
+            }
+            syncActiveCardPolicy()
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "slot_name": slotName])
 
         case ("POST", "/api/vowifi/start"):
@@ -751,7 +943,7 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "no_usim_identity"])
                 return
             }
-            mgr.loadPolicy(iccid: reader.profiles.first(where: \.isEnabled)?.iccid ?? reader.fallbackICCID, identity: id)
+            syncActiveCardPolicy()
             mgr.toggle(enabled: true, identity: id) { rand, autn in
                 try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
             }
@@ -770,8 +962,13 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
                 return
             }
-            let msg = ProfilePatrolScheduler.shared.startPatrol(trigger: "局域网 Web 控制台")
-            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "message": msg])
+            let scheduler = ProfilePatrolScheduler.shared
+            let msg = scheduler.startPatrol(trigger: "局域网 Web 控制台")
+            if scheduler.isPatrolling {
+                sendJSON(on: connection, status: "200 OK", object: ["ok": true, "message": msg])
+            } else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["ok": false, "error": msg])
+            }
 
         case ("POST", "/api/patrol/stop"):
             guard allowWriteActions else {
@@ -1036,12 +1233,14 @@ final class LocalGatewayServer: ObservableObject {
         status: String,
         contentType: String,
         body: Data,
+        overrideContentLength: Int? = nil,
         extraHeaders: [String] = []
     ) {
+        let contentLength = overrideContentLength ?? body.count
         var headers = [
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
-            "Content-Length: \(body.count)",
+            "Content-Length: \(contentLength)",
             "Connection: close",
             "Cache-Control: no-store",
             "X-Content-Type-Options: nosniff",
@@ -1052,34 +1251,142 @@ final class LocalGatewayServer: ObservableObject {
         headers.append("")
         var resp = Data(headers.joined(separator: "\r\n").utf8)
         resp.append(body)
-        // Flush body first, then send TLS close_notify + TCP FIN, and wait for client EOF (or 3s cap)
-        // so larger HTML/WAV payloads never get truncated with ERR_CONNECTION_CLOSED over TLS / Tailscale.
-        let q = netQueue
-        conn.send(content: resp, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { sendErr in
+        let totalBytes = resp.count
+        conn.send(content: resp, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] sendErr in
+            guard let self else { conn.cancel(); return }
             if sendErr != nil {
+                self.connections.remove(conn)
                 conn.cancel()
                 return
             }
-            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 16) { _, _, _, _ in
-                    conn.cancel()
-                }
-                q.asyncAfter(deadline: .now() + 3.0) {
-                    conn.cancel()
-                }
-            })
+            self.finishGracefulClose(on: conn, totalBytes: totalBytes)
         })
     }
 
-    nonisolated static func parseContentLength(from headerText: String) -> Int {
+    /// Streams a WAV/binary file off `@MainActor` in 64KB chunks to avoid large memory spikes.
+    nonisolated private func streamFileResponse(
+        on conn: NWConnection,
+        fileURL: URL,
+        fileSize: Int,
+        contentType: String,
+        extraHeaders: [String] = []
+    ) {
+        var headers = [
+            "HTTP/1.1 200 OK",
+            "Content-Type: \(contentType)",
+            "Content-Length: \(fileSize)",
+            "Connection: close",
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+        ]
+        headers.append(contentsOf: extraHeaders)
+        headers.append("")
+        headers.append("")
+        let headerData = Data(headers.joined(separator: "\r\n").utf8)
+
+        netQueue.async { [weak self] in
+            guard let self else { conn.cancel(); return }
+            guard let fh = try? FileHandle(forReadingFrom: fileURL) else {
+                self.sendResponse(on: conn, status: "404 Not Found", contentType: "application/json", body: Data("{\"error\":\"recording_file_missing\"}".utf8))
+                return
+            }
+            final class FileHandleBox: @unchecked Sendable {
+                let handle: FileHandle
+                init(_ handle: FileHandle) { self.handle = handle }
+            }
+            let box = FileHandleBox(fh)
+
+            @Sendable func sendNextChunk() {
+                let chunk: Data
+                do {
+                    chunk = try box.handle.read(upToCount: 65_536) ?? Data()
+                } catch {
+                    try? box.handle.close()
+                    self.connections.remove(conn)
+                    conn.cancel()
+                    return
+                }
+                if chunk.isEmpty {
+                    try? box.handle.close()
+                    self.finishGracefulClose(on: conn, totalBytes: fileSize)
+                    return
+                }
+                conn.send(content: chunk, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] err in
+                    guard let self else { try? box.handle.close(); conn.cancel(); return }
+                    if err != nil {
+                        try? box.handle.close()
+                        self.connections.remove(conn)
+                        conn.cancel()
+                        return
+                    }
+                    sendNextChunk()
+                })
+            }
+
+            conn.send(content: headerData, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] err in
+                guard let self else { try? box.handle.close(); conn.cancel(); return }
+                if err != nil {
+                    try? box.handle.close()
+                    self.connections.remove(conn)
+                    conn.cancel()
+                    return
+                }
+                sendNextChunk()
+            })
+        }
+    }
+
+    nonisolated private func finishGracefulClose(on conn: NWConnection, totalBytes: Int) {
+        let q = netQueue
+        let deadlineSec = min(60.0, max(4.0, Double(totalBytes) / 65_536.0))
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self else { conn.cancel(); return }
+            let cancelWork = DispatchWorkItem { [weak self] in
+                self?.connections.remove(conn)
+                conn.cancel()
+            }
+            q.asyncAfter(deadline: .now() + deadlineSec, execute: cancelWork)
+
+            @Sendable func drainUntilEOF() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] _, _, isComplete, err in
+                    if isComplete || err != nil {
+                        cancelWork.cancel()
+                        self?.connections.remove(conn)
+                        conn.cancel()
+                    } else {
+                        drainUntilEOF()
+                    }
+                }
+            }
+            drainUntilEOF()
+        })
+    }
+
+    nonisolated static func isChunkedTransferEncoding(_ headerText: String) -> Bool {
+        for line in headerText.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("transfer-encoding:") && lower.contains("chunked") {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func parseContentLengthStrict(from headerText: String) -> Int? {
         for line in headerText.components(separatedBy: "\r\n") {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
                 let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                return max(0, Int(raw) ?? 0)
+                guard let val = Int(raw), val >= 0 else { return nil }
+                return val
             }
         }
         return 0
+    }
+
+    nonisolated static func parseContentLength(from headerText: String) -> Int {
+        parseContentLengthStrict(from: headerText) ?? 0
     }
 
     nonisolated static func extractRemoteIP(_ endpoint: NWEndpoint) -> String {
@@ -1096,30 +1403,42 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     nonisolated static func isPrivateNetworkIP(_ rawIP: String) -> Bool {
-        let ip = rawIP.lowercased().replacingOccurrences(of: "::ffff:", with: "")
-        if ip == "127.0.0.1" || ip == "::1" || ip == "localhost" { return true }
-        if ip.hasPrefix("10.") || ip.hasPrefix("192.168.") { return true }
-        if ip.hasPrefix("172.") {
-            let parts = ip.split(separator: ".")
-            if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
-                return true
+        let trimmed = rawIP.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed == "localhost" { return true }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &addr4) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            return isPrivateIPv4(ip)
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &addr6) == 1 {
+            let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            // Loopback ::1
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true }
+            // IPv4-mapped IPv6 ::ffff:0:0/96
+            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+                let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isPrivateIPv4(v4)
             }
+            // Unique Local Address fc00::/7
+            if (bytes[0] & 0xFE) == 0xFC { return true }
+            // Link-local fe80::/10
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
         }
-        // RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
-        if ip.hasPrefix("100.") {
-            let parts = ip.split(separator: ".")
-            if parts.count == 4, let second = Int(parts[1]), (64...127).contains(second) {
-                return true
-            }
-        }
-        // RFC 2544 local TUN/VPN virtual interface (198.18.0.0/15, e.g. Shadowrocket/Clash) & RFC 3927 link-local
-        if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") || ip.hasPrefix("169.254.") {
-            return true
-        }
-        // IPv6 ULA (fc00::/7) or link-local (fe80::/10)
-        if ip.hasPrefix("fc") || ip.hasPrefix("fd") || ip.hasPrefix("fe80:") {
-            return true
-        }
+        return false
+    }
+
+    nonisolated private static func isPrivateIPv4(_ ip: UInt32) -> Bool {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        if a == 127 { return true }                       // 127.0.0.0/8 loopback
+        if a == 10 { return true }                        // 10.0.0.0/8 RFC 1918
+        if a == 192 && b == 168 { return true }           // 192.168.0.0/16 RFC 1918
+        if a == 172 && (16...31).contains(b) { return true } // 172.16.0.0/12 RFC 1918
+        if a == 100 && (64...127).contains(b) { return true } // 100.64.0.0/10 Tailscale / CGNAT
+        if a == 198 && (b == 18 || b == 19) { return true }   // 198.18.0.0/15 Shadowrocket/Clash TUN
+        if a == 169 && b == 254 { return true }           // 169.254.0.0/16 link-local
         return false
     }
 
@@ -1134,24 +1453,37 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     private static func discoverPrivateIPv4Addresses() -> [String] {
-        var result: [String] = []
+        var lanIPs: [String] = []
+        var tailscaleIPs: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
         defer { freeifaddrs(ifaddr) }
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
             defer { ptr = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0 else { continue }
             guard let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
             let name = String(cString: current.pointee.ifa_name)
             guard name.hasPrefix("en") || name.hasPrefix("utun") else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                 let ip = String(cString: host)
-                if isPrivateNetworkIP(ip) && !result.contains(ip) {
-                    result.append(ip)
+                // Exclude loopback (127.x), APIPA (169.254.x), and local proxy TUN Fake-IP (198.18/19.x) from advertised LAN addresses
+                var a4 = in_addr()
+                guard inet_pton(AF_INET, ip, &a4) == 1 else { continue }
+                let v4 = UInt32(bigEndian: a4.s_addr)
+                let a = (v4 >> 24) & 0xFF
+                let b = (v4 >> 16) & 0xFF
+                let isRFC1918 = (a == 10) || (a == 192 && b == 168) || (a == 172 && (16...31).contains(b))
+                let isTailscale = (a == 100 && (64...127).contains(b))
+                if isRFC1918 && !lanIPs.contains(ip) {
+                    lanIPs.append(ip)
+                } else if isTailscale && !tailscaleIPs.contains(ip) {
+                    tailscaleIPs.append(ip)
                 }
             }
         }
-        return result
+        return lanIPs + tailscaleIPs
     }
 }

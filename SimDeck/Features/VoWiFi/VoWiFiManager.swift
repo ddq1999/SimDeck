@@ -17,7 +17,9 @@ final class VoWiFiManager: ObservableObject {
     @Published var deviceModelPreset: VoWiFiDeviceModelPreset = .custom { didSet { saveCurrentPolicyIfActive() } }
     @Published var customIMEI = "" {
         didSet {
-            UserDefaults.standard.set(customIMEI, forKey: Self.customIMEIKey)
+            if !isLoadingPolicy && (activePolicyKey.isEmpty || activePolicyKey == "global") {
+                UserDefaults.standard.set(customIMEI, forKey: Self.customIMEIKey)
+            }
             saveCurrentPolicyIfActive()
         }
     }
@@ -100,11 +102,11 @@ final class VoWiFiManager: ObservableObject {
     private static let autoReconnectMaxKey = "simdeck.vowifi.auto_reconnect_max.v1"
 
     init() {
-        customIMEI = UserDefaults.standard.string(forKey: Self.customIMEIKey) ?? ""
         autoReconnectEnabled = UserDefaults.standard.bool(forKey: Self.autoReconnectKey)
         let savedMax = UserDefaults.standard.integer(forKey: Self.autoReconnectMaxKey)
         autoReconnectMaxAttempts = (1...5).contains(savedMax) ? savedMax : 3
         loadCallHistory()
+        loadPolicy(iccid: nil, identity: nil)
     }
 
     func toggle(

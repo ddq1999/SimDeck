@@ -33,11 +33,14 @@ final class GatewayClient {
     }
 
     func probe(endpoint: GatewayEndpoint) async -> GatewayHealthResult {
-        guard let url = URL(string: endpoint.baseURLString) else {
-            return GatewayHealthResult(isReachable: false, statusCode: nil, latencyMs: 0, message: "无效的 URL 地址")
+        guard let url = URL(string: endpoint.baseURLString),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty else {
+            return GatewayHealthResult(isReachable: false, statusCode: nil, latencyMs: 0, message: "无效的 HTTP/HTTPS 地址")
         }
 
-        var request = URLRequest(url: url, timeoutInterval: 6)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         request.httpMethod = "GET"
         if endpoint.requiresToken, let token = loadToken(for: endpoint.id), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -48,12 +51,25 @@ final class GatewayClient {
             let (_, response) = try await session.data(for: request)
             let latency = Int(Date().timeIntervalSince(start) * 1000)
             let code = (response as? HTTPURLResponse)?.statusCode
-            let ok = (code.map { (200...499).contains($0) }) ?? true
+            let ok: Bool = {
+                guard let code else { return true }
+                if endpoint.requiresToken && (code == 401 || code == 403) {
+                    return false
+                }
+                return (200...399).contains(code)
+            }()
+            let msg: String = {
+                guard let code else { return "已连通 · \(latency) ms" }
+                if endpoint.requiresToken && (code == 401 || code == 403) {
+                    return "认证失败 (HTTP \(code)) · \(latency) ms"
+                }
+                return "HTTP \(code) · \(latency) ms"
+            }()
             return GatewayHealthResult(
                 isReachable: ok,
                 statusCode: code,
                 latencyMs: latency,
-                message: code.map { "HTTP \($0) · \(latency) ms" } ?? "已连通 · \(latency) ms"
+                message: msg
             )
         } catch {
             let latency = Int(Date().timeIntervalSince(start) * 1000)

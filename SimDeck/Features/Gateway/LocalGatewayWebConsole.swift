@@ -81,7 +81,7 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .ico-lg{width:19px;height:19px}
 
 /* Login Screen */
-.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-wrap{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px}
 .login-card{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:28px 24px;box-shadow:var(--shadow-lg)}
 .login-logo{width:44px;height:44px;border-radius:12px;background:var(--ink);color:var(--ink-text);display:flex;align-items:center;justify-content:center;margin-bottom:14px}
 .login-title{font-size:20px;font-weight:700;letter-spacing:-.3px;margin:0 0 6px}
@@ -153,6 +153,7 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 /* Top Bar (iPad & iPhone) */
 .topbar{display:none;position:sticky;top:0;z-index:40;background:var(--glass);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--border);padding:10px 14px}
 .topbar-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.ipad-poll{display:none;width:96px;padding:5px 7px;font-size:12px}
 .ipad-tabs{display:none;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
 .ipad-tabs::-webkit-scrollbar{display:none}
 .tab-chip{padding:6px 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);font-size:12.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -174,10 +175,10 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .stack{display:flex;flex-direction:column;gap:14px}
 .ro-banner{background:var(--surface);color:var(--text-2);border:1px solid var(--border);border-left:3px solid var(--amber);border-radius:10px;padding:9px 13px;font-size:12.5px;display:flex;align-items:center;gap:8px;margin-bottom:14px}
 
-/* IMS Hero Stepper */
+/* IMS Hero Stepper (5 real handshake stages: resolve/ike/auth/tunnel/ims) */
 .ims-title{font-size:21px;font-weight:700;letter-spacing:-.4px;margin:0 0 4px}
 .ims-sub{font-size:12.5px;color:var(--muted);margin-bottom:16px}
-.stepper{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;position:relative;margin:14px 0 18px}
+.stepper{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;position:relative;margin:14px 0 18px}
 .step-item{display:flex;flex-direction:column;align-items:center;position:relative;z-index:1}
 .step-line{position:absolute;top:12px;left:50%;right:-50%;height:1.5px;background:var(--border-strong);z-index:0}
 .step-item:last-child .step-line{display:none}
@@ -186,7 +187,7 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .step-item.done .step-dot{background:var(--green);border-color:var(--green);color:#fff}
 .step-item.active .step-dot{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 0 0 4px var(--accent-soft)}
 .step-item.fail .step-dot{background:var(--red);border-color:var(--red);color:#fff}
-.step-lbl{font-size:11.5px;font-weight:500;color:var(--muted);margin-top:6px;text-align:center}
+.step-lbl{font-size:11px;font-weight:500;color:var(--muted);margin-top:6px;text-align:center}
 .step-item.done .step-lbl,.step-item.active .step-lbl{color:var(--text)}
 .step-item.fail .step-lbl{color:var(--red)}
 .cap-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:12px;border-top:1px solid var(--border);flex-wrap:wrap}
@@ -209,10 +210,11 @@ button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit
 .timeline-bar{display:flex;height:11px;border-radius:999px;overflow:hidden;background:var(--surface-3);gap:1px;margin:12px 0 8px}
 .tl-seg{height:100%;min-width:4px;transition:opacity .15s}
 .tl-seg:hover{opacity:.8}
-.tl-seg.registered{background:var(--green)}
-.tl-seg.connecting,.tl-seg.reconnecting{background:var(--amber)}
-.tl-seg.disconnected{background:#cbd5e1}
-html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
+.tl-seg.online{background:var(--green)}
+.tl-seg.connecting{background:var(--amber)}
+.tl-seg.disconnected{background:var(--red)}
+.tl-seg.offline{background:#cbd5e1}
+html[data-theme="dark"] .tl-seg.offline{background:#3f4758}
 .tl-legend{display:flex;align-items:center;gap:14px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
 .tl-events{margin-top:10px;display:flex;flex-direction:column;gap:5px}
 .tl-evt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:9px;background:var(--surface-2);font-size:12px}
@@ -232,7 +234,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
 .copy-btn:hover{background:var(--surface-3);color:var(--text)}
 
 /* SMS Dual Pane */
-.sms-shell{display:grid;grid-template-columns:310px minmax(0,1fr);border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);overflow:hidden;min-height:560px;max-height:74vh;box-shadow:var(--shadow)}
+.sms-shell{display:grid;grid-template-columns:310px minmax(0,1fr);border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);overflow:hidden;height:min(74vh,680px);min-height:460px;box-shadow:var(--shadow)}
 .sms-left{border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
 .sms-left-top{padding:11px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
 .seg-tabs{display:flex;background:var(--surface-3);padding:3px;border-radius:9px;gap:2px}
@@ -277,7 +279,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
 .modal-title{font-size:15.5px;font-weight:700;margin:0}
 .modal-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 
-/* Mobile Floating Bottom Tab Bar (Minimalist Glass Pill) */
+/* Mobile Floating Bottom Tab Bar */
 .mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;background:var(--glass);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid var(--border);border-radius:999px;padding:5px 6px;box-shadow:var(--shadow-lg);gap:2px;max-width:calc(100vw - 20px)}
 .mnav-btn{border:none;background:transparent;color:var(--muted);border-radius:999px;padding:6px 12px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:600;cursor:pointer;position:relative;min-width:58px;transition:background .12s,color .12s}
 .mnav-btn.active{background:var(--surface-3);color:var(--text)}
@@ -295,13 +297,15 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   .sidebar{display:none}
   .topbar{display:block}
   .ipad-tabs{display:flex}
+  .ipad-poll{display:inline-block}
   .main{padding:16px 16px 32px}
   .grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
   .sms-shell{grid-template-columns:265px minmax(0,1fr)}
 }
 @media (max-width:767px){
-  .ipad-tabs{display:none}
+  .ipad-tabs,.ipad-poll{display:none}
   .mobile-nav{display:flex}
+  .input,.select,.textarea{font-size:16px}
   .main{padding:12px 12px calc(92px + env(safe-area-inset-bottom))}
   .grid-2{grid-template-columns:1fr}
   .grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -309,7 +313,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   .ims-title{font-size:18.5px}
   .prof-row{flex-direction:column;align-items:stretch;gap:10px}
   .prof-acts{justify-content:flex-start}
-  .sms-shell{grid-template-columns:1fr;max-height:none;min-height:66vh}
+  .sms-shell{grid-template-columns:1fr;height:calc(100dvh - 196px - env(safe-area-inset-bottom));min-height:380px}
   .sms-shell.thread-open .sms-left{display:none}
   .sms-shell:not(.thread-open) .sms-right{display:none}
   .sms-back{display:inline-flex}
@@ -409,6 +413,12 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:6px">
+        <select id="tbPollSelect" class="select ipad-poll" aria-label="刷新频率">
+          <option value="5000">刷新 5s</option>
+          <option value="10000" selected>刷新 10s</option>
+          <option value="30000">刷新 30s</option>
+          <option value="0">手动</option>
+        </select>
         <button class="btn btn-icon btn-sm" data-action="toggle-mask" id="tbMaskBtn" title="隐私打码"></button>
         <button class="btn btn-icon btn-sm" data-action="toggle-theme" id="tbThemeBtn" title="切换主题"></button>
         <button class="btn btn-icon btn-sm" data-action="refresh-now" title="立即刷新">
@@ -453,7 +463,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     <svg class="ico ico-lg" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
     <span>通话</span>
   </button>
-  <button class="mnav-btn" data-action="open-more-sheet">
+  <button class="mnav-btn" id="mMoreBtn" data-action="open-more-sheet">
     <svg class="ico ico-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>
     <span>更多</span>
   </button>
@@ -498,20 +508,25 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     pollTimer: null,
     tickTimer: null,
     inFlight: false,
+    pendingRefresh: false,
     lastSyncAt: 0,
     snap: null,
     smsFilter: 'all',
     smsSearch: '',
     selectedPeer: '',
     mobileThreadOpen: false,
+    smsDrafts: {},
     callsSubTab: 'history',
     activeAudioURL: null,
     playingRecId: '',
+    dialDraft: '',
     logSource: 'vowifi',
     logFilter: '',
     configDirty: false,
-    smsDraft: '',
-    dialDraft: ''
+    editingPolicyKey: '',
+    composing: false,
+    activeModal: '',
+    backdropMouseDown: false
   };
 
   const $ = (id) => document.getElementById(id);
@@ -528,18 +543,47 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   function maskStr(s, head, tail){
     const str = String(s || '');
     if(!STATE.mask || !str) return str;
-    if(str.length <= (head + tail + 2)) return '••••••';
+    if(str.length <= (head + tail + 2)){
+      if(str.length <= 4) return '••••';
+      return str.slice(0, 2) + '•••' + str.slice(-2);
+    }
     return str.slice(0, head) + '•••' + str.slice(-tail);
   }
 
   function maskTitle(s){
     const str = String(s || '');
     if(!STATE.mask || !str) return str;
-    return str.replace(/\+?\d[\d\s-]{6,}\d/g, m => {
-      const compact = m.replace(/\s+/g, '');
+    return str.replace(/\+?\d[\d\s\-()]{6,}\d/g, m => {
+      const compact = m.replace(/[\s\-()]+/g, '');
       if(compact.length <= 7) return '••••••';
+      if(compact.length <= 10) return compact.slice(0, 2) + '•••' + compact.slice(-2);
       return compact.slice(0, 4) + '•••' + compact.slice(-4);
     });
+  }
+
+  async function copyText(val){
+    const str = String(val || '');
+    if(window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'){
+      try{
+        await navigator.clipboard.writeText(str);
+        return true;
+      }catch(_){}
+    }
+    try{
+      const ta = document.createElement('textarea');
+      ta.value = str;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    }catch(_){
+      return false;
+    }
   }
 
   function toast(msg){
@@ -579,6 +623,11 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     return h + '时' + (m % 60) + '分';
   }
 
+  function fmtLatency(sec){
+    if(typeof sec !== 'number' || sec <= 0) return '--';
+    return sec >= 1 ? (sec.toFixed(2) + ' s') : (Math.round(sec * 1000) + ' ms');
+  }
+
   function applyTheme(){
     document.documentElement.setAttribute('data-theme', STATE.theme);
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -591,6 +640,25 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   function applyMaskBtn(){
     if($('pcMaskBtn')) $('pcMaskBtn').innerHTML = (STATE.mask ? ICONS.eyeOff : ICONS.eye) + '<span>' + (STATE.mask ? '已打码' : '打码') + '</span>';
     if($('tbMaskBtn')) $('tbMaskBtn').innerHTML = STATE.mask ? ICONS.eyeOff : ICONS.eye;
+  }
+
+  function syncPollSelectors(){
+    const v = String(STATE.pollMs);
+    if($('pollSelect')) $('pollSelect').value = v;
+    if($('tbPollSelect')) $('tbPollSelect').value = v;
+  }
+
+  function releaseAudioPlayer(){
+    if(STATE.activeAudioURL){
+      URL.revokeObjectURL(STATE.activeAudioURL);
+      STATE.activeAudioURL = null;
+    }
+    STATE.playingRecId = '';
+  }
+
+  function isAudioPlaying(){
+    const el = document.querySelector('.rec-audio');
+    return !!(el && !el.paused && !el.ended);
   }
 
   async function api(method, path, body){
@@ -611,7 +679,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       throw Object.assign(new Error('令牌无效或已轮换，请重新登录'), { status: 401, data });
     }
     if(resp.status === 429){
-      throw Object.assign(new Error('失败次数过多，已锁定 ' + (data.retry_after_seconds || 600) + ' 秒'), { status: 429, data });
+      const waitSec = (data.retry_after_seconds != null) ? data.retry_after_seconds : 120;
+      throw Object.assign(new Error('失败次数过多，已锁定 ' + waitSec + ' 秒'), { status: 429, data });
     }
     if(!resp.ok){
       throw Object.assign(new Error(data.error || ('请求失败 (' + resp.status + ')')), { status: resp.status, data });
@@ -620,15 +689,21 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   }
 
   async function fetchSnapshot(silent){
-    if(STATE.inFlight || !STATE.token) return;
+    if(!STATE.token) return;
+    if(STATE.inFlight){
+      STATE.pendingRefresh = true;
+      return;
+    }
     STATE.inFlight = true;
     try{
       const data = await api('GET', '/api/snapshot');
       STATE.snap = data;
       STATE.lastSyncAt = Date.now();
       updateChrome();
-      if(!(STATE.tab === 'config' && STATE.configDirty)){
-        renderTab();
+      const skipConfig = STATE.tab === 'config' && STATE.configDirty;
+      const skipAudio = STATE.tab === 'calls' && STATE.callsSubTab === 'recordings' && isAudioPlaying();
+      if(!skipConfig && !skipAudio){
+        renderTab(true);
       }
       scheduleNextPoll();
     }catch(err){
@@ -645,6 +720,10 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       scheduleNextPoll(true);
     }finally{
       STATE.inFlight = false;
+      if(STATE.pendingRefresh && STATE.token){
+        STATE.pendingRefresh = false;
+        fetchSnapshot(true);
+      }
     }
   }
 
@@ -666,8 +745,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       const diag = STATE.snap.diagnostics || {};
       const st = STATE.snap.status || {};
       const upEl = $('liveUptimeText');
-      if(upEl && st.vowifi_online && diag.registered_since){
-        const since = new Date(diag.registered_since).getTime();
+      if(upEl && st.vowifi_online && diag.connected_since){
+        const since = new Date(diag.connected_since).getTime();
         if(!isNaN(since)){
           upEl.textContent = fmtHMS((Date.now() - since) / 1000);
         }
@@ -714,48 +793,65 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   }
 
   function setTab(tab){
+    if(STATE.tab === 'calls' && tab !== 'calls') releaseAudioPlayer();
     STATE.tab = tab;
     STATE.configDirty = false;
     document.querySelectorAll('[data-tab]').forEach(el => {
       el.classList.toggle('active', el.getAttribute('data-tab') === tab);
     });
-    renderTab();
+    if($('mMoreBtn')){
+      $('mMoreBtn').classList.toggle('active', tab === 'config' || tab === 'automation');
+    }
+    renderTab(false);
   }
 
-  function renderTab(){
+  function renderTab(isBackgroundRefresh){
     if(!STATE.snap){
       $('mainContent').innerHTML = '<div class="card empty">正在加载设备快照…</div>';
       return;
     }
     const activeEl = document.activeElement;
     const focusId = activeEl && activeEl.id ? activeEl.id : '';
-    const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
-    if($('smsReplyInput')) STATE.smsDraft = $('smsReplyInput').value;
+
+    // Avoid tearing down DOM inputs when user is actively typing on background poll
+    if(isBackgroundRefresh){
+      if(STATE.tab === 'sms' && (focusId === 'smsSearchInput' || focusId === 'smsReplyInput')){
+        updateSMSListsInPlace();
+        return;
+      }
+      if(STATE.tab === 'automation' && focusId === 'logFilterInput'){
+        updateLogsInPlace();
+        return;
+      }
+      if(STATE.tab === 'calls' && focusId === 'dialNumberInput'){
+        return;
+      }
+    }
+
+    if($('smsReplyInput') && STATE.selectedPeer){
+      STATE.smsDrafts[STATE.selectedPeer] = $('smsReplyInput').value;
+    }
     if($('dialNumberInput')) STATE.dialDraft = $('dialNumberInput').value;
 
     switch(STATE.tab){
       case 'overview': renderOverview(); break;
       case 'esim': renderESIM(); break;
-      case 'sms': renderSMS(); break;
+      case 'sms': renderSMS(isBackgroundRefresh); break;
       case 'calls': renderCalls(); break;
       case 'config': renderConfig(); break;
-      case 'automation': renderAutomation(); break;
+      case 'automation': renderAutomation(isBackgroundRefresh); break;
       default: renderOverview();
     }
 
-    if($('smsReplyInput') && STATE.smsDraft){
-      $('smsReplyInput').value = STATE.smsDraft;
-      updateSMSSegHint(STATE.smsDraft);
+    if($('smsReplyInput') && STATE.selectedPeer){
+      const draft = STATE.smsDrafts[STATE.selectedPeer] || '';
+      if(draft){
+        $('smsReplyInput').value = draft;
+        updateSMSSegHint(draft);
+      }
     }
     if($('dialNumberInput') && STATE.dialDraft){
       $('dialNumberInput').value = STATE.dialDraft;
-    }
-    if(focusId && $(focusId) && ['smsSearchInput','smsReplyInput','dialNumberInput','logFilterInput'].includes(focusId)){
-      const target = $(focusId);
-      target.focus();
-      if(selStart !== null && typeof target.setSelectionRange === 'function'){
-        try { target.setSelectionRange(selStart, selStart); } catch(_) {}
-      }
     }
   }
 
@@ -764,21 +860,21 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     const st = STATE.snap.status || {};
     const diag = STATE.snap.diagnostics || {};
     const slots = STATE.snap.slots || [];
-    const stages = ['身份','安全隧道','鉴权','注册'];
+    const stages = ['解析','IKE','鉴权','隧道','IMS'];
     const completed = typeof st.completed_stage === 'number' ? st.completed_stage : -1;
     const activeSt = typeof st.active_stage === 'number' ? st.active_stage : -1;
     const failedSt = typeof st.failed_stage === 'number' ? st.failed_stage : -1;
 
-    let uptimeStr = '00:00:00';
-    if(st.vowifi_online && diag.registered_since){
-      const since = new Date(diag.registered_since).getTime();
+    let uptimeStr = diag.uptime_text || '00:00:00';
+    if(st.vowifi_online && diag.connected_since){
+      const since = new Date(diag.connected_since).getTime();
       if(!isNaN(since)) uptimeStr = fmtHMS((Date.now() - since)/1000);
     }
 
     const stepHtml = stages.map((lbl, idx) => {
       let cls = 'step-item';
       let icon = String(idx + 1);
-      if(st.vowifi_online || idx <= completed){ cls += ' done'; icon = '✓'; }
+      if(st.vowifi_online || completed >= 5 || idx <= completed){ cls += ' done'; icon = '✓'; }
       else if(idx === failedSt){ cls += ' fail'; icon = '!'; }
       else if(idx === activeSt){ cls += ' active'; icon = '•'; }
       return '<div class="' + cls + '"><div class="step-line"></div><div class="step-dot">' + icon + '</div><div class="step-lbl">' + lbl + '</div></div>';
@@ -790,20 +886,27 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
         ? '<span class="pill amber"><span class="dot"></span>连接中</span>'
         : '<span class="pill">未连接</span>');
 
-    const segs = diag.timeline || [];
+    const segs = diag.segments || [];
     const totalDur = segs.reduce((a,s) => a + Math.max(1, s.duration_seconds || 1), 0) || 1;
+    const stateLabel = (stKey, fallback) => {
+      if(fallback) return fallback;
+      if(stKey === 'online') return '已注册';
+      if(stKey === 'connecting') return '握手中';
+      if(stKey === 'disconnected') return '已断线';
+      return '未启用';
+    };
     const tlBars = segs.length
       ? segs.map(s => {
           const pct = Math.max(1.5, ((s.duration_seconds || 1) / totalDur) * 100);
-          const lbl = s.state === 'registered' ? '已注册' : (s.state === 'connecting' || s.state === 'reconnecting' ? '重连/握手中' : '已断开');
-          return '<div class="tl-seg ' + esc(s.state) + '" style="width:' + pct.toFixed(2) + '%" title="' + esc(lbl + ' · ' + fmtDur(s.duration_seconds) + (s.reason ? ' · ' + s.reason : '')) + '"></div>';
+          const lbl = stateLabel(s.state, s.label);
+          return '<div class="tl-seg ' + esc(s.state || 'offline') + '" style="width:' + pct.toFixed(2) + '%" title="' + esc(lbl + ' · ' + fmtDur(s.duration_seconds) + (s.detail ? ' · ' + s.detail : '')) + '"></div>';
         }).join('')
-      : '<div class="tl-seg disconnected" style="width:100%" title="暂无历史记录"></div>';
+      : '<div class="tl-seg offline" style="width:100%" title="暂无历史记录"></div>';
 
     const recentEvents = segs.slice(-6).reverse().map(s => {
-      const badgeCls = s.state === 'registered' ? 'green' : (s.state === 'disconnected' ? '' : 'amber');
-      const lbl = s.state === 'registered' ? '已注册' : (s.state === 'reconnecting' ? '自动重连' : (s.state === 'connecting' ? '连接中' : '断开'));
-      return '<div class="tl-evt"><div style="display:flex;align-items:center;gap:8px;min-width:0"><span class="pill ' + badgeCls + '">' + lbl + '</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(s.reason || '状态切换') + '</span></div><span class="mono" style="color:var(--muted);flex:0 0 auto">' + esc(fmtTime(s.started_at)) + ' · ' + esc(fmtDur(s.duration_seconds)) + '</span></div>';
+      const badgeCls = s.state === 'online' ? 'green' : (s.state === 'disconnected' ? 'red' : (s.state === 'connecting' ? 'amber' : ''));
+      const lbl = stateLabel(s.state, s.label);
+      return '<div class="tl-evt"><div style="display:flex;align-items:center;gap:8px;min-width:0"><span class="pill ' + badgeCls + '">' + esc(lbl) + '</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(s.detail || '状态切换') + '</span></div><span class="mono" style="color:var(--muted);flex:0 0 auto">' + esc(fmtTime(s.started_at)) + ' · ' + esc(fmtDur(s.duration_seconds)) + '</span></div>';
     }).join('');
 
     const nvKB = typeof st.free_nv_kb === 'number' && st.free_nv_kb >= 0 ? st.free_nv_kb : null;
@@ -815,13 +918,16 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
         ).join('') + '</div>'
       : '';
 
-    const roHtml = !st.allow_write ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，如需启停 VoWiFi、切卡或发短信，请在 iPad 网关页开启「允许写入控制」。</span></div>' : '';
+    const roHtml = !st.allow_write ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，如需启停 VoWiFi、切卡或发短信，请在 iPad 网关页开启「允许写操作」。</span></div>' : '';
 
     const voBtn = st.vowifi_online || st.vowifi_running || st.vowifi_reconnecting
       ? '<button class="btn btn-danger-soft btn-sm" data-action="vowifi-stop"' + (!st.allow_write ? ' disabled' : '') + '>' + ICONS.stop + '<span>断开 VoWiFi</span></button>'
       : '<button class="btn btn-primary btn-sm" data-action="vowifi-start"' + (!st.allow_write || !st.reader_connected ? ' disabled' : '') + '>' + ICONS.play + '<span>启动 VoWiFi</span></button>';
 
     const activeTitleDisplay = maskTitle(st.active_profile || st.slot_display_name || 'SimDeck 网关');
+    const phoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '未知';
+    const iccidDisplay = st.active_iccid ? maskStr(st.active_iccid, 6, 4) : '-';
+    const eidDisplay = st.eid ? maskStr(st.eid, 6, 4) : '-';
 
     $('mainContent').innerHTML = roHtml +
       '<div class="page-head">' +
@@ -843,13 +949,13 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             '<div class="card-head"><h2 class="card-title">IMS / VoWiFi</h2>' + imsPill + '</div>' +
             '<div class="ims-title">' + esc(maskTitle(st.active_profile || '未激活卡片') + ' VoWiFi') + '</div>' +
             '<div class="ims-sub">' + (st.vowifi_online
-              ? ('Wi-Fi 接入 · 已连续注册 <strong id="liveUptimeText" class="mono">' + uptimeStr + '</strong> · 重连 ' + (diag.reconnect_count || 0) + ' 次')
+              ? ('Wi-Fi 接入 · 已连续注册 <strong id="liveUptimeText" class="mono">' + esc(uptimeStr) + '</strong> · 重连 ' + (diag.reconnect_count || 0) + ' 次')
               : esc(st.vowifi_status || '未启动')) + '</div>' +
             '<div class="stepper">' + stepHtml + '</div>' +
             '<div class="cap-row">' +
               '<div class="cap-item">' + ICONS.phone + '<span>语音</span><span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
               '<div class="cap-item">' + ICONS.msg + '<span>短信</span><span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
-              '<div class="cap-item"><span>号码</span><span class="mono" style="font-weight:600;color:var(--text)">' + esc(maskStr(st.phone_number || '未知', 4, 4)) + '</span></div>' +
+              '<div class="cap-item"><span>号码</span><span class="mono" style="font-weight:600;color:var(--text)">' + esc(phoneDisplay) + '</span></div>' +
             '</div>' +
             (st.tunnel_ip ? '<div class="hint mono" style="margin-top:10px">隧道 ' + esc(st.tunnel_ip) + (st.tunnel_suite ? ' · ' + esc(st.tunnel_suite) : '') + '</div>' : '') +
           '</section>' +
@@ -862,9 +968,9 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
               '</div>' +
             '</div>' +
             '<div class="kv"><span class="kv-k">当前激活卡</span><span class="kv-v">' + esc((st.active_flag ? st.active_flag + ' ' : '') + maskTitle(st.active_profile || '无')) + '</span></div>' +
-            '<div class="kv"><span class="kv-k">ICCID</span><span class="kv-v mono">' + esc(maskStr(st.active_iccid || '-', 6, 4)) + (st.active_iccid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.active_iccid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
+            '<div class="kv"><span class="kv-k">ICCID</span><span class="kv-v mono">' + esc(iccidDisplay) + (st.active_iccid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.active_iccid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
             '<div class="kv"><span class="kv-k">读卡器</span><span class="kv-v">' + esc(st.slot_display_name || '未检测到 USB CCID') + '</span></div>' +
-            '<div class="kv"><span class="kv-k">eUICC EID</span><span class="kv-v mono">' + esc(maskStr(st.eid || '-', 6, 4)) + (st.eid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.eid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
+            '<div class="kv"><span class="kv-k">eUICC EID</span><span class="kv-v mono">' + esc(eidDisplay) + (st.eid ? '<button class="copy-btn" data-action="copy" data-val="' + esc(st.eid) + '" title="复制">' + ICONS.copy + '</button>' : '') + '</span></div>' +
             '<div class="kv"><span class="kv-k">待上报通知</span><span class="kv-v">' + (st.pending_notifications > 0 ? '<span class="pill amber">' + st.pending_notifications + ' 条待处理</span>' : '0 条') + '</span></div>' +
             (nvKB != null ? '<div style="margin-top:8px"><div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--muted)">芯片可用空间</span><strong class="mono">' + nvKB + ' KB' + (st.free_ram_kb >= 0 ? ' · RAM ' + st.free_ram_kb + ' KB' : '') + '</strong></div><div class="bar-track"><div class="bar-fill" style="width:' + nvPct + '%"></div></div></div>' : '') +
             slotPills +
@@ -877,13 +983,13 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             '<button class="btn btn-xs" data-action="diag-reset"' + (!st.allow_write ? ' disabled' : '') + '>重置统计</button>' +
           '</div>' +
           '<div class="grid-4">' +
-            '<div class="kpi"><div class="kpi-val" style="color:var(--green-text)">' + esc(String(diag.success_rate_percent ?? 100)) + '%</div><div class="kpi-lbl">连接成功率 (' + (diag.total_successes || 0) + '/' + (diag.total_attempts || 0) + ')</div></div>' +
-            '<div class="kpi"><div class="kpi-val">' + (diag.avg_latency_ms ? (diag.avg_latency_ms + ' ms') : '--') + '</div><div class="kpi-lbl">平均注册耗时</div></div>' +
+            '<div class="kpi"><div class="kpi-val" style="color:var(--green-text)">' + esc(String(diag.success_rate_percent ?? 0)) + '%</div><div class="kpi-lbl">连接成功率 (' + (diag.successful_attempts || 0) + '/' + (diag.total_attempts || 0) + ')</div></div>' +
+            '<div class="kpi"><div class="kpi-val">' + esc(fmtLatency(diag.avg_registration_seconds)) + '</div><div class="kpi-lbl">平均注册耗时</div></div>' +
             '<div class="kpi"><div class="kpi-val" style="color:' + ((diag.disconnect_count || 0) > 0 ? 'var(--amber)' : 'var(--text)') + '">' + (diag.disconnect_count || 0) + ' 次</div><div class="kpi-lbl">异常断线次数</div></div>' +
-            '<div class="kpi"><div class="kpi-val">' + esc(String(diag.uptime_percent ?? 0)) + '%</div><div class="kpi-lbl">IMS 在线占比</div></div>' +
+            '<div class="kpi"><div class="kpi-val">' + esc(String(diag.ims_uptime_percent ?? 0)) + '%</div><div class="kpi-lbl">24h IMS 在线率</div></div>' +
           '</div>' +
           '<div class="timeline-bar">' + tlBars + '</div>' +
-          '<div class="tl-legend"><span><span class="dot" style="color:var(--green)"></span> 已注册</span><span><span class="dot" style="color:var(--amber)"></span> 握手/重连</span><span><span class="dot" style="color:#94a3b8"></span> 未连接</span></div>' +
+          '<div class="tl-legend"><span><span class="dot" style="color:var(--green)"></span> 已注册</span><span><span class="dot" style="color:var(--amber)"></span> 握手中</span><span><span class="dot" style="color:var(--red)"></span> 断线</span><span><span class="dot" style="color:#94a3b8"></span> 未启用</span></div>' +
           (recentEvents ? '<div class="tl-events">' + recentEvents + '</div>' : '') +
         '</section>' +
       '</div>';
@@ -897,13 +1003,14 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     const pendingNotif = st.pending_notifications || 0;
     const ro = !st.allow_write;
 
-    const dlBanner = (dl.is_downloading || (dl.logs && dl.logs.length > 0 && (dl.error || dl.success)))
+    const showDlBanner = dl.is_downloading || Boolean(dl.error) || (dl.success && dl.logs && dl.logs.length > 0);
+    const dlBanner = showDlBanner
       ? '<section class="card" style="margin-bottom:14px;border-color:' + (dl.is_downloading ? 'var(--accent)' : (dl.error ? 'var(--red)' : 'var(--green)')) + '">' +
           '<div class="card-head" style="margin-bottom:8px">' +
             '<h3 class="card-title">' + (dl.is_downloading ? '正在写入 eSIM Profile…' : (dl.error ? '写卡失败：' + esc(dl.error) : '最近 eSIM 写卡成功')) + '</h3>' +
             (dl.is_downloading ? '<span class="pill blue">实时日志</span>' : '') +
           '</div>' +
-          '<div class="terminal" style="max-height:170px">' + esc((dl.logs || []).join('\n')) + '</div>' +
+          (dl.logs && dl.logs.length ? '<div class="terminal" style="max-height:170px">' + esc(dl.logs.join('\n')) + '</div>' : '') +
         '</section>'
       : '';
 
@@ -956,11 +1063,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   }
 
   // ==================== TAB 3: SMS CENTER ====================
-  function renderSMS(){
-    const st = STATE.snap.status || {};
-    const allMsgs = STATE.snap.messages || [];
-    const ro = !st.allow_write;
-
+  function buildSMSData(){
+    const allMsgs = (STATE.snap && STATE.snap.messages) || [];
     const groups = new Map();
     for(const m of allMsgs){
       const key = m.peer || '未知发件人';
@@ -984,8 +1088,12 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       STATE.selectedPeer = convs[0].peer;
     }
     const activeConv = convs.find(c => c.peer === STATE.selectedPeer) || null;
+    if(!activeConv) STATE.mobileThreadOpen = false;
+    return { allMsgs, convs, activeConv };
+  }
 
-    const convHtml = convs.length ? convs.map(c => {
+  function renderConvListHTML(convs){
+    return convs.length ? convs.map(c => {
       const latest = c.msgs[0];
       const title = c.contact ? (c.contact + ' (' + maskStr(c.peer, 4, 4) + ')') : maskStr(c.peer, 4, 4);
       const preview = STATE.mask ? '••••••（隐私打码已开启）' : (latest ? latest.body : '');
@@ -994,24 +1102,51 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:3px"><div class="conv-preview">' + esc(preview) + '</div>' + (c.unread ? '<span class="badge">' + c.unread + '</span>' : '') + '</div>' +
       '</div>';
     }).join('') : '<div class="empty">暂无符合条件的短信</div>';
+  }
+
+  function renderBubblesHTML(activeConv){
+    const chronological = activeConv.msgs.slice().reverse();
+    return chronological.map(m => {
+      const isOut = m.direction === 'outgoing' || m.direction === 'outbound' || m.direction === 'sent';
+      const bodyTxt = STATE.mask ? '••••••（点击右上角眼睛解除打码）' : (m.body || '');
+      return '<div class="bubble-row ' + (isOut ? 'out' : 'in') + '">' +
+        '<div class="bubble">' + esc(bodyTxt) + '</div>' +
+        '<div class="bubble-foot">' +
+          '<span>' + esc(fmtTime(m.timestamp)) + '</span>' +
+          (m.recipient_display ? '<span>· ' + esc(maskTitle(m.recipient_display)) + '</span>' : '') +
+          (m.status ? '<span>· ' + esc(m.status) + '</span>' : '') +
+          '<button class="copy-btn" data-action="copy" data-val="' + esc(m.body || '') + '">复制</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function updateSMSListsInPlace(){
+    const { convs, activeConv } = buildSMSData();
+    const listEl = document.querySelector('.conv-list');
+    if(listEl) listEl.innerHTML = renderConvListHTML(convs);
+    const msgEl = $('msgScroll');
+    if(msgEl && activeConv){
+      const nearBottom = (msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight) <= 48;
+      const prevTop = msgEl.scrollTop;
+      msgEl.innerHTML = renderBubblesHTML(activeConv);
+      msgEl.scrollTop = nearBottom ? msgEl.scrollHeight : prevTop;
+    }
+  }
+
+  function renderSMS(isBackgroundRefresh){
+    const st = STATE.snap.status || {};
+    const ro = !st.allow_write;
+    const prevScrollEl = $('msgScroll');
+    const wasNearBottom = !prevScrollEl || ((prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight) <= 48);
+    const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
+    const { allMsgs, convs, activeConv } = buildSMSData();
+    const convHtml = renderConvListHTML(convs);
+    const sendPhoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '当前卡';
 
     let rightHtml = '<div class="empty" style="margin:auto">选择左侧会话查看完整短信内容</div>';
     if(activeConv){
-      const chronological = activeConv.msgs.slice().reverse();
-      const bubbles = chronological.map(m => {
-        const isOut = m.direction === 'outbound' || m.direction === 'sent';
-        const bodyTxt = STATE.mask ? '••••••（点击右上角眼睛解除打码）' : (m.body || '');
-        return '<div class="bubble-row ' + (isOut ? 'out' : 'in') + '">' +
-          '<div class="bubble">' + esc(bodyTxt) + '</div>' +
-          '<div class="bubble-foot">' +
-            '<span>' + esc(fmtTime(m.timestamp)) + '</span>' +
-            (m.recipient_display ? '<span>· ' + esc(maskTitle(m.recipient_display)) + '</span>' : '') +
-            (m.status ? '<span>· ' + esc(m.status) + '</span>' : '') +
-            '<button class="copy-btn" data-action="copy" data-val="' + esc(m.body || '') + '">复制</button>' +
-          '</div>' +
-        '</div>';
-      }).join('');
-
       rightHtml =
         '<div class="sms-right-head">' +
           '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
@@ -1021,13 +1156,13 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           '</div>' +
           '<span class="pill">' + activeConv.msgs.length + ' 条</span>' +
         '</div>' +
-        '<div class="msg-scroll" id="msgScroll">' + bubbles + '</div>' +
+        '<div class="msg-scroll" id="msgScroll">' + renderBubblesHTML(activeConv) + '</div>' +
         '<div class="sms-compose">' +
           '<div class="compose-row">' +
             '<textarea id="smsReplyInput" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
             '<button class="btn btn-primary" data-action="send-reply" data-peer="' + esc(activeConv.peer) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
           '</div>' +
-          '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(maskStr(st.phone_number || '当前卡', 4, 4)) + '</span></div>' +
+          '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(sendPhoneDisplay) + '</span></div>' +
         '</div>';
     }
 
@@ -1039,7 +1174,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           '<button class="btn btn-primary btn-sm" data-action="open-new-sms"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.plus + '<span>新短信</span></button>' +
         '</div>' +
       '</div>' +
-      '<div class="sms-shell ' + (STATE.mobileThreadOpen ? 'thread-open' : '') + '">' +
+      '<div class="sms-shell ' + (STATE.mobileThreadOpen && activeConv ? 'thread-open' : '') + '">' +
         '<div class="sms-left">' +
           '<div class="sms-left-top">' +
             '<input id="smsSearchInput" class="input" style="padding:8px 10px" placeholder="搜索号码或短信内容…" value="' + esc(STATE.smsSearch) + '">' +
@@ -1054,7 +1189,9 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       '</div>';
 
     const scroll = $('msgScroll');
-    if(scroll) scroll.scrollTop = scroll.scrollHeight;
+    if(scroll){
+      scroll.scrollTop = (!isBackgroundRefresh || wasNearBottom) ? scroll.scrollHeight : prevScrollTop;
+    }
   }
 
   function updateSMSSegHint(text){
@@ -1076,7 +1213,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     const ro = !st.allow_write;
 
     const dialSection = live.is_active
-      ? '<div class="call-live"><div><div style="font-weight:700;font-size:15px">正在通话：' + esc(maskStr(live.remote_number || '未知号码', 4, 4)) + '</div><div style="font-size:12.5px;color:var(--green-text)">' + esc(live.label || '通话中') + '</div></div><button class="btn btn-danger btn-sm" data-action="call-hangup"' + (ro ? ' disabled' : '') + '>挂断</button></div>'
+      ? '<div class="call-live"><div><div style="font-weight:700;font-size:15px">正在通话：' + esc(live.remote_number ? maskStr(live.remote_number, 4, 4) : '未知号码') + '</div><div style="font-size:12.5px;color:var(--green-text)">' + esc(live.label || '通话中') + '</div></div><button class="btn btn-danger btn-sm" data-action="call-hangup"' + (ro ? ' disabled' : '') + '>挂断</button></div>'
       : '<section class="card"><div class="dial-bar"><input id="dialNumberInput" class="input mono" style="flex:1;min-width:180px" placeholder="输入目标号码（支持 + 国际区号）…"' + (ro || !st.vowifi_online ? ' disabled' : '') + '><button class="btn btn-primary" data-action="call-dial"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.phone + '<span>VoWiFi 拨号</span></button></div><div class="hint">' + (st.vowifi_online ? '通过当前 iPad 端 VoWiFi 隧道外呼（音频在 iPad 侧输出）。' : '请先在「设备」页启动 VoWiFi 注册后再拨号。') + '</div></section>';
 
     let listHtml = '';
@@ -1095,6 +1232,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     } else {
       listHtml = recs.length ? '<div class="stack">' + recs.map(r => {
         const isPlaying = STATE.playingRecId === r.id && STATE.activeAudioURL;
+        const trTxt = STATE.mask ? '••••••（隐私打码已开启）' : r.transcript;
+        const tlTxt = STATE.mask ? '••••••（隐私打码已开启）' : r.translation;
         return '<div class="rec-card">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
             '<div><div style="font-weight:600">' + esc(r.contact_name || maskStr(r.phone_number, 4, 4)) + ' <span class="pill">' + esc(r.formatted_duration) + '</span></div><div class="hint">' + esc(fmtTime(r.created_at)) + ' · ' + esc(r.file_name) + '</div></div>' +
@@ -1103,9 +1242,9 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
               '<button class="btn btn-xs" data-action="rec-download" data-id="' + esc(r.id) + '" data-name="' + esc(r.file_name) + '">' + ICONS.download + '<span>下载 WAV</span></button>' +
             '</div>' +
           '</div>' +
-          (isPlaying ? '<audio class="rec-audio" controls autoplay src="' + esc(STATE.activeAudioURL) + '"></audio>' : '') +
-          (r.transcript ? '<div class="rec-text"><strong>转写：</strong>' + esc(r.transcript) + '</div>' : '') +
-          (r.translation ? '<div class="rec-text"><strong>翻译：</strong>' + esc(r.translation) + '</div>' : '') +
+          (isPlaying ? '<audio id="activeRecAudio" class="rec-audio" controls playsinline src="' + esc(STATE.activeAudioURL) + '"></audio>' : '') +
+          (r.transcript ? '<div class="rec-text"><strong>转写：</strong>' + esc(trTxt) + '</div>' : '') +
+          (r.translation ? '<div class="rec-text"><strong>翻译：</strong>' + esc(tlTxt) + '</div>' : '') +
         '</div>';
       }).join('') + '</div>' : '<div class="card empty">暂无本地通话录音（在 iPad 通话界面点击录音后会自动同步到此处）。</div>';
     }
@@ -1126,12 +1265,13 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     const st = STATE.snap.status || {};
     const cfg = STATE.snap.config || {};
     const ro = !st.allow_write;
+    STATE.editingPolicyKey = cfg.policy_key || '';
     const models = (cfg.device_models || []).map(m =>
       '<option value="' + esc(m.id) + '"' + (m.id === cfg.device_model_preset ? ' selected' : '') + '>' + esc(m.name) + '</option>'
     ).join('');
 
     $('mainContent').innerHTML =
-      (ro ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，请在 iPad 端开启「允许写入控制」后再修改卡片策略。</span></div>' : '') +
+      (ro ? '<div class="ro-banner">' + ICONS.lock + '<span>当前为仅只读模式，请在 iPad 端开启「允许写操作」后再修改卡片策略。</span></div>' : '') +
       '<div class="page-head">' +
         '<div><h1 class="page-title">按卡 VoWiFi 策略</h1><div class="page-sub">当前作用域：<strong>' + esc(maskTitle(cfg.policy_label || '全局默认')) + '</strong>（切卡时自动记忆与恢复）</div></div>' +
         '<button class="btn btn-primary btn-sm" data-action="save-config"' + (ro ? ' disabled' : '') + '>' + ICONS.check + '<span>保存策略</span></button>' +
@@ -1171,21 +1311,38 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             '<div class="field"><label for="cfgS5User">用户名（可选）</label><input id="cfgS5User" class="input mono" value="' + esc(cfg.socks5_username || '') + '" placeholder="无认证可留空"></div>' +
             '<div class="field"><label for="cfgS5Pass">密码（存于 iPad Keychain）</label><input id="cfgS5Pass" class="input mono" type="password" value="" placeholder="' + (cfg.has_socks5_password ? '已安全保存（留空保持不变）' : '无认证可留空') + '"></div>' +
           '</div>' +
+          (cfg.has_socks5_password ? '<div class="check-row"><label for="cfgS5ClearPwd">保存时清除已保存的 SOCKS5 密码</label><label class="switch"><input id="cfgS5ClearPwd" type="checkbox"><span class="slider"></span></label></div>' : '') +
           '<div id="s5TestOut" class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由）。修改后重新连接 VoWiFi 生效。</div>' +
         '</section>' +
       '</form>';
   }
 
   // ==================== TAB 6: AUTOMATION & LOGS ====================
-  function renderAutomation(){
+  function getFilteredLogText(){
+    const logs = (STATE.snap && STATE.snap.logs) || {};
+    const rawLines = STATE.logSource === 'reader' ? (logs.reader || []) : (logs.vowifi || []);
+    const fk = STATE.logFilter.trim().toLowerCase();
+    const shownLines = fk ? rawLines.filter(l => String(l).toLowerCase().includes(fk)) : rawLines;
+    return shownLines.length ? shownLines.join('\n') : '暂无匹配日志';
+  }
+
+  function updateLogsInPlace(){
+    const term = $('logTerm');
+    if(!term) return;
+    const nearBottom = (term.scrollHeight - term.scrollTop - term.clientHeight) <= 48;
+    const prevTop = term.scrollTop;
+    term.textContent = getFilteredLogText();
+    term.scrollTop = nearBottom ? term.scrollHeight : prevTop;
+  }
+
+  function renderAutomation(isBackgroundRefresh){
     const st = STATE.snap.status || {};
     const auto = STATE.snap.automation || {};
     const logs = STATE.snap.logs || {};
     const ro = !st.allow_write;
-
-    const rawLines = STATE.logSource === 'reader' ? (logs.reader || []) : (logs.vowifi || []);
-    const fk = STATE.logFilter.trim().toLowerCase();
-    const shownLines = fk ? rawLines.filter(l => String(l).toLowerCase().includes(fk)) : rawLines;
+    const prevTerm = $('logTerm');
+    const wasNearBottom = !prevTerm || ((prevTerm.scrollHeight - prevTerm.scrollTop - prevTerm.clientHeight) <= 48);
+    const prevTop = prevTerm ? prevTerm.scrollTop : 0;
 
     $('mainContent').innerHTML =
       '<div class="page-head"><div><h1 class="page-title">自动化与实时日志</h1><div class="page-sub">多卡巡检、消息转发、证书自动续签与底层协议日志</div></div></div>' +
@@ -1227,20 +1384,24 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
               '<button class="btn btn-xs" data-action="copy-logs">' + ICONS.copy + '<span>复制日志</span></button>' +
             '</div>' +
           '</div>' +
-          '<div class="terminal" id="logTerm">' + esc(shownLines.length ? shownLines.join('\n') : '暂无匹配日志') + '</div>' +
+          '<div class="terminal" id="logTerm">' + esc(getFilteredLogText()) + '</div>' +
         '</section>' +
       '</div>';
 
     const term = $('logTerm');
-    if(term) term.scrollTop = term.scrollHeight;
+    if(term){
+      term.scrollTop = (!isBackgroundRefresh || wasNearBottom) ? term.scrollHeight : prevTop;
+    }
   }
 
   // ==================== MODALS ====================
-  function openModal(html){
+  function openModal(html, name){
+    STATE.activeModal = name || 'modal';
     $('modalBody').innerHTML = html;
     $('modalBackdrop').classList.remove('hidden');
   }
   function closeModal(){
+    STATE.activeModal = '';
     $('modalBackdrop').classList.add('hidden');
     $('modalBody').innerHTML = '';
   }
@@ -1251,7 +1412,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       '<div class="field"><label for="lpaInput">LPA 激活码</label><textarea id="lpaInput" class="textarea mono" placeholder="LPA:1$smdp.example.com$MATCHING-ID"></textarea></div>' +
       '<div class="field"><label for="lpaCC">确认码 Confirmation Code（可选）</label><input id="lpaCC" class="input mono" placeholder="无确认码请留空"></div>' +
       '<div class="hint">提交后将在 iPad 端后台向当前 USB 读卡器中的 eUICC 芯片执行下载，网页端每 2 秒自动同步写卡日志。</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-download">开始写卡</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-download">开始写卡</button></div>',
+      'download'
     );
   }
 
@@ -1259,41 +1421,45 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     openModal(
       '<div class="modal-head"><h3 class="modal-title">重命名 eSIM Profile</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="renameInput">新名称</label><input id="renameInput" class="input" value="' + esc(title) + '" maxlength="40"><div class="hint mono">ICCID：' + esc(maskStr(iccid, 6, 4)) + '</div></div>' +
-      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-rename" data-iccid="' + esc(iccid) + '">保存名称</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-rename" data-iccid="' + esc(iccid) + '">保存名称</button></div>',
+      'rename'
     );
   }
 
   function openDeleteModal(iccid, title){
     openModal(
       '<div class="modal-head"><h3 class="modal-title" style="color:var(--red)">永久删除 eSIM Profile</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
-      '<p style="margin:0 0 10px">确认要从 eUICC 芯片中永久删除 <strong>' + esc(title) + '</strong> 吗？</p>' +
-      '<div class="hint mono" style="margin-bottom:12px">ICCID：' + esc(iccid) + '</div>' +
+      '<p style="margin:0 0 10px">确认要从 eUICC 芯片中永久删除 <strong>' + esc(maskTitle(title)) + '</strong> 吗？</p>' +
+      '<div class="hint mono" style="margin-bottom:12px">ICCID：' + esc(maskStr(iccid, 6, 4)) + '</div>' +
       '<div class="ro-banner" style="border-left-color:var(--red);color:var(--red)">删除后不可恢复，请确认该号码无需再使用或支持重新下发二维码。</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-danger" data-action="submit-delete" data-iccid="' + esc(iccid) + '">确认删除</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-danger" data-action="submit-delete" data-iccid="' + esc(iccid) + '">确认删除</button></div>',
+      'delete'
     );
   }
 
   function openNotificationsModal(){
     const list = (STATE.snap && STATE.snap.notifications) || [];
     const ro = !(STATE.snap && STATE.snap.status && STATE.snap.status.allow_write);
-    const body = list.length ? list.map(n =>
-      '<div class="rec-card" style="margin-bottom:8px">' +
+    const body = list.length ? list.map(n => {
+      const canSend = !ro && n.is_current_chip && n.status !== '已发';
+      return '<div class="rec-card" style="margin-bottom:8px">' +
         '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
           '<div><strong>#' + esc(n.seq_number) + ' ' + esc(n.operation) + '</strong> <span class="pill">' + esc(n.status) + '</span></div>' +
           '<div style="display:flex;gap:6px">' +
-            '<button class="btn btn-xs" data-action="notif-send" data-id="' + esc(n.id) + '"' + (ro ? ' disabled' : '') + '>上报</button>' +
+            '<button class="btn btn-xs" data-action="notif-send" data-id="' + esc(n.id) + '"' + (!canSend ? ' disabled' : '') + '>上报</button>' +
             '<button class="btn btn-xs btn-danger-soft" data-action="notif-remove" data-id="' + esc(n.id) + '"' + (ro ? ' disabled' : '') + '>移除</button>' +
           '</div>' +
         '</div>' +
         '<div class="hint mono">ICCID：' + esc(maskStr(n.iccid, 4, 4)) + ' · ' + esc(n.address) + '</div>' +
         (n.last_error ? '<div class="hint" style="color:var(--red)">' + esc(n.last_error) + '</div>' : '') +
-      '</div>'
-    ).join('') : '<div class="empty">暂无 eUICC 通知记录</div>';
+      '</div>';
+    }).join('') : '<div class="empty">暂无 eUICC 通知记录</div>';
 
     openModal(
       '<div class="modal-head"><h3 class="modal-title">eUICC 通知队列</h3><div style="display:flex;gap:6px"><button class="btn btn-xs" data-action="notif-refresh"' + (ro ? ' disabled' : '') + '>' + ICONS.refresh + '<span>刷新</span></button><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div></div>' +
       body +
-      '<div class="modal-foot"><button class="btn" data-action="close-modal">关闭</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="close-modal">关闭</button></div>',
+      'notifications'
     );
   }
 
@@ -1302,7 +1468,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       '<div class="modal-head"><h3 class="modal-title">发送新短信</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="newSmsTo">收件人号码</label><input id="newSmsTo" class="input mono" placeholder="例如 +8613800138000"></div>' +
       '<div class="field"><label for="newSmsBody">短信内容</label><textarea id="newSmsBody" class="textarea" placeholder="输入短信内容…"></textarea></div>' +
-      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-new-sms">发送短信</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-new-sms">发送短信</button></div>',
+      'new-sms'
     );
   }
 
@@ -1319,12 +1486,14 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           '<option value="0"' + (STATE.pollMs===0?' selected':'') + '>手动</option>' +
         '</select></div>' +
         '<button class="btn btn-danger-soft btn-block" data-action="logout">退出登录</button>' +
-      '</div>'
+      '</div>',
+      'more'
     );
   }
 
   // ==================== ACTIONS & EVENTS ====================
   async function doLogin(){
+    if($('loginBtn').disabled) return;
     const tok = ($('tokenInput').value || '').trim();
     if(!tok){ $('loginErr').textContent = '请输入访问令牌'; return; }
     $('loginErr').textContent = '';
@@ -1342,11 +1511,15 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
       $('appShell').classList.remove('hidden');
       $('mobileNav').classList.remove('hidden');
       updateChrome();
-      renderTab();
+      renderTab(false);
       startUptimeTicker();
       scheduleNextPoll();
     }catch(err){
       STATE.token = '';
+      if(err.status === 401){
+        sessionStorage.removeItem('simdeck.token');
+        localStorage.removeItem('simdeck.token');
+      }
       $('loginErr').textContent = err.message || '连接失败';
     }finally{
       $('loginBtn').disabled = false;
@@ -1357,19 +1530,22 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   function doLogout(reason){
     clearTimeout(STATE.pollTimer);
     clearInterval(STATE.tickTimer);
-    if(STATE.activeAudioURL){ URL.revokeObjectURL(STATE.activeAudioURL); STATE.activeAudioURL = null; }
+    releaseAudioPlayer();
     STATE.token = '';
     STATE.snap = null;
+    STATE.pendingRefresh = false;
     sessionStorage.removeItem('simdeck.token');
     localStorage.removeItem('simdeck.token');
     closeModal();
     $('appShell').classList.add('hidden');
     $('mobileNav').classList.add('hidden');
     $('loginView').classList.remove('hidden');
+    if($('tokenInput')) $('tokenInput').value = '';
     $('loginErr').textContent = reason || '';
   }
 
   async function runAction(btn, action){
+    const origHTML = (btn && btn.tagName === 'BUTTON') ? btn.innerHTML : null;
     try{
       switch(action){
         case 'login': await doLogin(); break;
@@ -1384,7 +1560,9 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           localStorage.setItem('simdeck.mask', STATE.mask ? '1' : '0');
           applyMaskBtn();
           updateChrome();
-          renderTab();
+          if(!(STATE.tab === 'config' && STATE.configDirty)){
+            renderTab(false);
+          }
           break;
         case 'refresh-now':
           await fetchSnapshot(false);
@@ -1392,13 +1570,13 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           break;
         case 'copy': {
           const val = btn.getAttribute('data-val') || '';
-          if(navigator.clipboard) await navigator.clipboard.writeText(val);
-          toast('已复制到剪贴板');
+          const ok = await copyText(val);
+          toast(ok ? '已复制到剪贴板' : '复制失败，请手动长按选择复制');
           break;
         }
         case 'close-modal': closeModal(); break;
         case 'close-modal-backdrop':
-          if(btn === $('modalBackdrop')) closeModal();
+          if(btn === $('modalBackdrop') && STATE.backdropMouseDown) closeModal();
           break;
         case 'open-more-sheet': openMoreSheet(); break;
         case 'goto-tab-close':
@@ -1428,7 +1606,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           btn.disabled = true;
           await api('POST', '/api/slots/switch', { slot_name: btn.getAttribute('data-slot') });
           toast('已切换读卡器卡槽');
-          setTimeout(() => fetchSnapshot(true), 1000);
+          await fetchSnapshot(true);
           break;
         case 'diag-reset':
           await api('POST', '/api/diagnostics/reset');
@@ -1461,7 +1639,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           await api('POST', '/api/profiles/download', { lpa, confirmation_code: cc });
           closeModal();
           toast('已开始写入 eSIM，实时同步日志中…');
-          await fetchSnapshot(true);
+          setTimeout(() => fetchSnapshot(true), 500);
           break;
         }
         case 'open-rename':
@@ -1492,35 +1670,43 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           btn.disabled = true;
           await api('POST', '/api/notifications/refresh');
           await fetchSnapshot(true);
-          openNotificationsModal();
+          if(STATE.activeModal === 'notifications') openNotificationsModal();
           break;
         case 'notif-send':
           btn.disabled = true;
           await api('POST', '/api/notifications/send', { id: btn.getAttribute('data-id') });
           toast('已发送通知上报');
           await fetchSnapshot(true);
-          openNotificationsModal();
+          if(STATE.activeModal === 'notifications') openNotificationsModal();
           break;
         case 'notif-remove':
           btn.disabled = true;
           await api('POST', '/api/notifications/remove', { id: btn.getAttribute('data-id') });
           toast('已移除通知');
           await fetchSnapshot(true);
-          openNotificationsModal();
+          if(STATE.activeModal === 'notifications') openNotificationsModal();
           break;
 
         case 'sms-filter':
           STATE.smsFilter = btn.getAttribute('data-val') || 'all';
-          renderSMS();
+          renderSMS(false);
           break;
         case 'select-peer':
+          if($('smsReplyInput') && STATE.selectedPeer){
+            STATE.smsDrafts[STATE.selectedPeer] = $('smsReplyInput').value;
+          }
           STATE.selectedPeer = btn.getAttribute('data-peer') || '';
           STATE.mobileThreadOpen = true;
-          renderSMS();
+          renderSMS(false);
+          if($('smsReplyInput')){
+            const d = STATE.smsDrafts[STATE.selectedPeer] || '';
+            $('smsReplyInput').value = d;
+            updateSMSSegHint(d);
+          }
           break;
         case 'sms-back':
           STATE.mobileThreadOpen = false;
-          renderSMS();
+          renderSMS(false);
           break;
         case 'sms-mark-read':
           await api('POST', '/api/sms/mark-read');
@@ -1535,7 +1721,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           btn.disabled = true;
           await api('POST', '/api/sms/send', { to, text });
           inp.value = '';
-          STATE.smsDraft = '';
+          delete STATE.smsDrafts[to];
           toast('短信已提交发送');
           await fetchSnapshot(true);
           break;
@@ -1555,6 +1741,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
         }
 
         case 'calls-subtab':
+          releaseAudioPlayer();
           STATE.callsSubTab = btn.getAttribute('data-val') || 'history';
           renderCalls();
           break;
@@ -1563,18 +1750,21 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           if(!num){ toast('请输入拨号号码'); return; }
           btn.disabled = true;
           await api('POST', '/api/calls/dial', { number: num });
+          STATE.dialDraft = '';
           toast('正在发起 VoWiFi 呼叫…');
           setTimeout(() => fetchSnapshot(true), 800);
           break;
         }
         case 'redial': {
           const num = btn.getAttribute('data-num');
+          btn.disabled = true;
           await api('POST', '/api/calls/dial', { number: num });
-          toast('正在回拨 ' + num);
+          toast('正在回拨 ' + maskStr(num, 4, 4));
           setTimeout(() => fetchSnapshot(true), 800);
           break;
         }
         case 'call-hangup':
+          btn.disabled = true;
           await api('POST', '/api/calls/hangup');
           toast('已挂断通话');
           setTimeout(() => fetchSnapshot(true), 500);
@@ -1587,12 +1777,17 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             headers: { 'Authorization': 'Bearer ' + STATE.token },
             cache: 'no-store'
           });
+          if(resp.status === 401){ doLogout('令牌已失效，请重新登录'); return; }
           if(!resp.ok) throw new Error('录音加载失败 (' + resp.status + ')');
           const blob = await resp.blob();
-          if(STATE.activeAudioURL) URL.revokeObjectURL(STATE.activeAudioURL);
+          releaseAudioPlayer();
           STATE.activeAudioURL = URL.createObjectURL(blob);
           STATE.playingRecId = id;
           renderCalls();
+          const audioEl = $('activeRecAudio');
+          if(audioEl){
+            audioEl.play().catch(() => toast('音频已加载，请点击播放按钮'));
+          }
           break;
         }
         case 'rec-download': {
@@ -1603,6 +1798,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             headers: { 'Authorization': 'Bearer ' + STATE.token },
             cache: 'no-store'
           });
+          if(resp.status === 401){ doLogout('令牌已失效，请重新登录'); return; }
           if(!resp.ok) throw new Error('录音下载失败');
           const blob = await resp.blob();
           const url = URL.createObjectURL(blob);
@@ -1617,7 +1813,9 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
 
         case 'save-config': {
           btn.disabled = true;
+          const clearPwdEl = $('cfgS5ClearPwd');
           const payload = {
+            expected_policy_key: STATE.editingPolicyKey,
             device_model_preset: $('cfgPreset').value,
             custom_imei: $('cfgImei').value.trim(),
             custom_epdg: $('cfgEpdg').value.trim(),
@@ -1632,7 +1830,8 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             socks5_enabled: $('cfgS5En').checked,
             socks5_host: $('cfgS5Host').value.trim(),
             socks5_port: Math.max(1, Math.min(65535, parseInt($('cfgS5Port').value, 10) || 1080)),
-            socks5_username: $('cfgS5User').value.trim()
+            socks5_username: $('cfgS5User').value.trim(),
+            clear_socks5_password: !!(clearPwdEl && clearPwdEl.checked)
           };
           const pwd = $('cfgS5Pass').value;
           if(pwd) payload.socks5_password = pwd;
@@ -1648,11 +1847,13 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           if(!host){ toast('请先填写 SOCKS5 代理地址'); return; }
           btn.disabled = true;
           btn.textContent = '测试中…';
+          const clearPwdEl = $('cfgS5ClearPwd');
           const res = await api('POST', '/api/config/test-socks5', {
             socks5_host: host,
             socks5_port: parseInt($('cfgS5Port').value, 10) || 1080,
             socks5_username: $('cfgS5User').value.trim(),
-            socks5_password: $('cfgS5Pass').value
+            socks5_password: $('cfgS5Pass').value,
+            clear_socks5_password: !!(clearPwdEl && clearPwdEl.checked)
           });
           const out = $('s5TestOut');
           if(out){
@@ -1660,17 +1861,16 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
             out.style.color = res.ok ? 'var(--green-text)' : 'var(--red)';
           }
           toast(res.ok ? 'SOCKS5 UDP 连通成功' : 'SOCKS5 UDP 测试失败');
-          btn.disabled = false;
-          btn.textContent = '测试 UDP 连通性';
           break;
         }
 
-        case 'patrol-start':
+        case 'patrol-start': {
           btn.disabled = true;
-          await api('POST', '/api/patrol/start');
-          toast('已启动多卡巡检');
+          const res = await api('POST', '/api/patrol/start');
+          toast(res.message || '已启动多卡巡检');
           await fetchSnapshot(true);
           break;
+        }
         case 'patrol-stop':
           btn.disabled = true;
           await api('POST', '/api/patrol/stop');
@@ -1679,20 +1879,32 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
           break;
         case 'log-src':
           STATE.logSource = btn.getAttribute('data-val') || 'vowifi';
-          renderAutomation();
+          renderAutomation(false);
           break;
         case 'copy-logs': {
           const term = $('logTerm');
-          if(term && navigator.clipboard) await navigator.clipboard.writeText(term.textContent || '');
-          toast('日志已复制');
+          const ok = await copyText(term ? (term.textContent || '') : '');
+          toast(ok ? '日志已复制' : '复制失败，请手动选择复制');
           break;
         }
       }
     }catch(err){
       toast(err.message || '操作失败');
-      if(btn && btn.tagName === 'BUTTON') btn.disabled = false;
+    }finally{
+      if(btn && btn.tagName === 'BUTTON' && document.body.contains(btn)){
+        if(origHTML !== null && (action === 'rec-play' || action === 'test-socks5')){
+          btn.innerHTML = origHTML;
+        }
+        if(action !== 'login'){
+          btn.disabled = false;
+        }
+      }
     }
   }
+
+  document.addEventListener('mousedown', (e) => {
+    STATE.backdropMouseDown = (e.target === $('modalBackdrop'));
+  });
 
   document.addEventListener('click', (e) => {
     const tabBtn = e.target.closest('[data-tab]');
@@ -1707,21 +1919,38 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
     }
   });
 
+  document.addEventListener('compositionstart', () => { STATE.composing = true; });
+  document.addEventListener('compositionend', (e) => {
+    STATE.composing = false;
+    const t = e.target;
+    if(t.id === 'smsSearchInput'){ STATE.smsSearch = t.value; updateSMSListsInPlace(); }
+    else if(t.id === 'logFilterInput'){ STATE.logFilter = t.value; updateLogsInPlace(); }
+  });
+
   document.addEventListener('input', (e) => {
     const t = e.target;
-    if(t.id === 'smsSearchInput'){ STATE.smsSearch = t.value; renderTab(); }
-    else if(t.id === 'smsReplyInput'){ STATE.smsDraft = t.value; updateSMSSegHint(t.value); }
-    else if(t.id === 'dialNumberInput'){ STATE.dialDraft = t.value; }
-    else if(t.id === 'logFilterInput'){ STATE.logFilter = t.value; renderTab(); }
-    else if(t.closest('#cfgForm')){ STATE.configDirty = true; }
+    if(t.id === 'smsSearchInput'){
+      STATE.smsSearch = t.value;
+      if(!STATE.composing) updateSMSListsInPlace();
+    } else if(t.id === 'smsReplyInput'){
+      if(STATE.selectedPeer) STATE.smsDrafts[STATE.selectedPeer] = t.value;
+      updateSMSSegHint(t.value);
+    } else if(t.id === 'dialNumberInput'){
+      STATE.dialDraft = t.value;
+    } else if(t.id === 'logFilterInput'){
+      STATE.logFilter = t.value;
+      if(!STATE.composing) updateLogsInPlace();
+    } else if(t.closest('#cfgForm')){
+      STATE.configDirty = true;
+    }
   });
 
   document.addEventListener('change', (e) => {
     const t = e.target;
-    if(t.id === 'pollSelect' || t.id === 'mobilePollSel'){
+    if(t.id === 'pollSelect' || t.id === 'tbPollSelect' || t.id === 'mobilePollSel'){
       STATE.pollMs = parseInt(t.value, 10) || 0;
       localStorage.setItem('simdeck.poll', String(STATE.pollMs));
-      if($('pollSelect')) $('pollSelect').value = String(STATE.pollMs);
+      syncPollSelectors();
       scheduleNextPoll();
       toast(STATE.pollMs ? ('自动刷新已设为 ' + (STATE.pollMs/1000) + 's') : '已切换为手动刷新');
     } else if(t.closest('#cfgForm')){
@@ -1730,7 +1959,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
   });
 
   document.addEventListener('keydown', (e) => {
-    if(e.target.id === 'tokenInput' && e.key === 'Enter'){ doLogin(); }
+    if(e.target.id === 'tokenInput' && e.key === 'Enter' && !$('loginBtn').disabled){ doLogin(); }
     if(e.target.id === 'smsReplyInput' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
       const sendBtn = document.querySelector('[data-action="send-reply"]');
       if(sendBtn && !sendBtn.disabled) sendBtn.click();
@@ -1745,7 +1974,7 @@ html[data-theme="dark"] .tl-seg.disconnected{background:#3f4758}
 
   applyTheme();
   applyMaskBtn();
-  if($('pollSelect')) $('pollSelect').value = String(STATE.pollMs);
+  syncPollSelectors();
   const savedTok = sessionStorage.getItem('simdeck.token') || localStorage.getItem('simdeck.token') || '';
   if(savedTok){
     $('tokenInput').value = savedTok;

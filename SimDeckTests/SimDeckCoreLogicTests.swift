@@ -188,6 +188,10 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("10.0.0.5"))
         XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("172.16.8.1"))
         XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("100.100.12.34"))
+        XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("198.18.0.1"))
+        XCTAssertTrue(LocalGatewayServer.isPrivateNetworkIP("::ffff:c0a8:0101"))
+        XCTAssertFalse(LocalGatewayServer.isPrivateNetworkIP("10.evil.com"))
+        XCTAssertFalse(LocalGatewayServer.isPrivateNetworkIP("fc::1"))
         XCTAssertFalse(LocalGatewayServer.isPrivateNetworkIP("8.8.8.8"))
         XCTAssertFalse(LocalGatewayServer.isPrivateNetworkIP("172.32.0.1"))
 

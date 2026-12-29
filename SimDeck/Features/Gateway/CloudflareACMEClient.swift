@@ -99,16 +99,16 @@ final class CloudflareACMEClient: ObservableObject {
         guard autoRenewEnabled, !isWorking else { return }
         let tls = LocalTLSManager.shared
         guard tls.mode == .cloudflareACME, tls.hasACMECert, tls.acmeNeedsRenewalSoon else { return }
-        let cleanDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetDomain = (!tls.acmeDomain.isEmpty ? tls.acmeDomain : domain).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanDomain.isEmpty, !cleanToken.isEmpty else { return }
+        guard !targetDomain.isEmpty, !cleanToken.isEmpty else { return }
 
         let now = Date().timeIntervalSince1970
         let lastAttempt = UserDefaults.standard.double(forKey: Keys.lastAutoRenewAttempt)
         guard now - lastAttempt >= 12 * 3600 else { return }
         UserDefaults.standard.set(now, forKey: Keys.lastAutoRenewAttempt)
 
-        let ok = await issueCertificate()
+        let ok = await issueCertificate(domainOverride: targetDomain, forceProduction: true)
         let stamp = Date().formatted(date: .abbreviated, time: .shortened)
         if ok {
             LocalGatewayServer.shared.restartIfRunning()
@@ -137,6 +137,10 @@ final class CloudflareACMEClient: ObservableObject {
 
     /// Optional helper: upserts a DNS-only (grey cloud) A record pointing `domain` to the iPad's current LAN IPv4.
     func syncARecordToLANIP(_ lanIP: String) async {
+        guard !isWorking else {
+            lastStatus = "当前正在执行证书/DNS 任务，请稍候"
+            return
+        }
         let cleanDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanDomain.isEmpty, cleanDomain.contains("."), !cleanToken.isEmpty else {
@@ -162,9 +166,10 @@ final class CloudflareACMEClient: ObservableObject {
     }
 
     /// Runs the full ACME v2 DNS-01 issuance flow and installs the resulting full-chain certificate in Keychain.
-    func issueCertificate() async -> Bool {
+    func issueCertificate(domainOverride: String? = nil, forceProduction: Bool = false) async -> Bool {
         guard !isWorking else { return false }
-        let cleanDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveStaging = forceProduction ? false : useStaging
+        let cleanDomain = (domainOverride ?? domain).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanDomain.isEmpty, cleanDomain.contains("."), !cleanDomain.hasPrefix("*.") else {
             lastStatus = "请填写具体二级域名（例如 sim.example.com，暂不支持泛域名）"
@@ -183,10 +188,10 @@ final class CloudflareACMEClient: ObservableObject {
         var createdRecordID: String?
 
         do {
-            let directoryURL = useStaging
+            let directoryURL = effectiveStaging
                 ? "https://acme-staging-v02.api.letsencrypt.org/directory"
                 : "https://acme-v02.api.letsencrypt.org/directory"
-            log("1/9 连接 Let's Encrypt \(useStaging ? "测试环境 (Staging)" : "正式环境")…")
+            log("1/9 连接 Let's Encrypt \(effectiveStaging ? "测试环境 (Staging)" : "正式环境")…")
             let dir = try await fetchJSON(urlString: directoryURL)
             guard let newNonceURL = dir["newNonce"] as? String,
                   let newAccountURL = dir["newAccount"] as? String,
@@ -194,7 +199,7 @@ final class CloudflareACMEClient: ObservableObject {
                 throw ACMEClientError.acmeError("Directory 缺少关键接口地址")
             }
 
-            let acctKey = try loadOrCreateAccountKey(staging: useStaging)
+            let acctKey = try loadOrCreateAccountKey(staging: effectiveStaging)
             var nonce = try await fetchNonce(urlString: newNonceURL)
 
             log("2/9 注册/加载 ACME 账户…")
@@ -329,9 +334,10 @@ final class CloudflareACMEClient: ObservableObject {
                 await deleteCloudflareRecordBestEffort(zoneID: z, recordID: r, token: cleanToken)
                 createdRecordID = nil
             }
-            log("🎉 成功签发并安装 \(cleanDomain) 的 \(useStaging ? "测试" : "正式绿锁") HTTPS 证书！")
+            log("🎉 成功签发并安装 \(cleanDomain) 的 \(effectiveStaging ? "测试" : "正式绿锁") HTTPS 证书！")
             return true
         } catch {
+            LocalTLSManager.shared.discardPendingACMEKey()
             if let z = createdZoneID, let r = createdRecordID {
                 await deleteCloudflareRecordBestEffort(zoneID: z, recordID: r, token: cleanToken)
             }
@@ -409,8 +415,14 @@ final class CloudflareACMEClient: ObservableObject {
         }
         var listReq = URLRequest(url: listURL, timeoutInterval: 15)
         listReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (listData, _) = try await URLSession.shared.data(for: listReq)
-        let existingID = (((try? JSONSerialization.jsonObject(with: listData) as? [String: Any])?["result"] as? [[String: Any]])?.first?["id"] as? String)
+        let (listData, listResp) = try await URLSession.shared.data(for: listReq)
+        let listCode = (listResp as? HTTPURLResponse)?.statusCode ?? 0
+        guard let listJSON = try? JSONSerialization.jsonObject(with: listData) as? [String: Any],
+              (listJSON["success"] as? Bool) == true else {
+            let msg = (((try? JSONSerialization.jsonObject(with: listData) as? [String: Any])?["errors"] as? [[String: Any]])?.first?["message"] as? String) ?? "HTTP \(listCode)"
+            throw ACMEClientError.cloudflareError("查询已有 A 记录失败：\(msg)")
+        }
+        let existingID = ((listJSON["result"] as? [[String: Any]])?.first?["id"] as? String)
 
         let targetURLStr = existingID.map {
             "https://api.cloudflare.com/client/v4/zones/\(zoneID)/dns_records/\($0)"
@@ -441,11 +453,14 @@ final class CloudflareACMEClient: ObservableObject {
     }
 
     private func deleteCloudflareRecordBestEffort(zoneID: String, recordID: String, token: String) async {
-        guard let url = URL(string: "https://api.cloudflare.com/client/v4/zones/\(zoneID)/dns_records/\(recordID)") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.httpMethod = "DELETE"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        _ = try? await URLSession.shared.data(for: req)
+        // Run in a detached task so parent Task cancellation never leaks orphan _acme-challenge TXT records.
+        await Task.detached(priority: .utility) {
+            guard let url = URL(string: "https://api.cloudflare.com/client/v4/zones/\(zoneID)/dns_records/\(recordID)") else { return }
+            var req = URLRequest(url: url, timeoutInterval: 10)
+            req.httpMethod = "DELETE"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            _ = try? await URLSession.shared.data(for: req)
+        }.value
     }
 
     // MARK: - ACME v2 JWS / HTTP Helpers

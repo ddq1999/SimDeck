@@ -352,16 +352,32 @@ final class LocalTLSManager: ObservableObject {
     // MARK: - Option A: On-Device Self-Signed ECDSA P-256 Certificate
 
     func generateSelfSignedCertificate(lanIPs: [String]) throws {
-        let privKey = try generatePermanentECKey(tag: Keys.selfSignedTag)
-        let certDER = try DERBuilder.buildSelfSignedCertificate(
-            privateKey: privKey,
-            commonName: "SimDeck Local Gateway",
-            dnsNames: ["localhost", "simdeck.local"],
-            ipAddresses: lanIPs.isEmpty ? ["127.0.0.1"] : lanIPs
-        )
-        try storeCertificateInKeychain(der: certDER, label: Keys.selfSignedLabel)
-        keychain.set(certDER.base64EncodedString(), for: Keys.selfSignedDER)
-        selfSignedFingerprint = DERBuilder.sha256Fingerprint(certDER)
+        var ips = lanIPs
+        if !ips.contains("127.0.0.1") { ips.append("127.0.0.1") }
+        let activeTagKey = "simdeck.tls.selfsigned.active_key_tag.v1"
+        let previousTag = UserDefaults.standard.string(forKey: activeTagKey) ?? Keys.selfSignedTag
+        let stagingTag = "\(Keys.selfSignedTag).\(UUID().uuidString)"
+        let privKey = try generatePermanentECKey(tag: stagingTag)
+        do {
+            let certDER = try DERBuilder.buildSelfSignedCertificate(
+                privateKey: privKey,
+                commonName: "SimDeck Local Gateway",
+                dnsNames: ["localhost", "simdeck.local"],
+                ipAddresses: ips
+            )
+            try storeCertificateInKeychain(der: certDER, label: Keys.selfSignedLabel)
+            guard keychain.set(certDER.base64EncodedString(), for: Keys.selfSignedDER) else {
+                throw LocalTLSError.keychainError("保存自签证书 DER 失败")
+            }
+            UserDefaults.standard.set(stagingTag, forKey: activeTagKey)
+            if previousTag != stagingTag {
+                deletePermanentKey(tag: previousTag)
+            }
+            selfSignedFingerprint = DERBuilder.sha256Fingerprint(certDER)
+        } catch {
+            deletePermanentKey(tag: stagingTag)
+            throw error
+        }
     }
 
     func exportSelfSignedCERFile() -> URL? {
@@ -388,8 +404,10 @@ final class LocalTLSManager: ObservableObject {
             leafFP = "已验证"
         }
         let summary = "已导入（\(certs.count) 级证书链 · 指纹 \(leafFP.prefix(23))…）"
-        keychain.set(data.base64EncodedString(), for: Keys.p12B64)
-        keychain.set(password, for: Keys.p12Password)
+        guard keychain.set(data.base64EncodedString(), for: Keys.p12B64),
+              keychain.set(password, for: Keys.p12Password) else {
+            throw LocalTLSError.keychainError("写入 .p12 证书到 Keychain 失败")
+        }
         importedP12Summary = summary
         UserDefaults.standard.set(summary, forKey: Keys.p12Summary)
         return summary
@@ -407,7 +425,15 @@ final class LocalTLSManager: ObservableObject {
 
     private var pendingACMEKeyTag: String?
 
+    func discardPendingACMEKey() {
+        if let tag = pendingACMEKeyTag {
+            deletePermanentKey(tag: tag)
+            pendingACMEKeyTag = nil
+        }
+    }
+
     func prepareNewACMELeafKeyAndCSR(domain: String) throws -> Data {
+        discardPendingACMEKey()
         // Generate renewal key under a fresh tag so an aborted ACME run never destroys the currently active TLS key
         let stagingTag = "\(Keys.acmeKeyTag).\(UUID().uuidString)"
         let privKey = try generatePermanentECKey(tag: stagingTag)
@@ -420,6 +446,9 @@ final class LocalTLSManager: ObservableObject {
         guard let leafDER = ders.first else {
             throw LocalTLSError.certBuildFailed("ACME 返回的证书链为空")
         }
+        guard keychain.set(pem, for: Keys.acmeChainPEM) else {
+            throw LocalTLSError.keychainError("保存 ACME 证书链失败")
+        }
         try storeCertificateInKeychain(der: leafDER, label: Keys.acmeCertLabel)
         let activeTagKey = "simdeck.tls.acme.active_key_tag.v1"
         let previousTag = UserDefaults.standard.string(forKey: activeTagKey) ?? Keys.acmeKeyTag
@@ -427,14 +456,9 @@ final class LocalTLSManager: ObservableObject {
             UserDefaults.standard.set(newTag, forKey: activeTagKey)
             pendingACMEKeyTag = nil
             if previousTag != newTag {
-                let delOldKey: [String: Any] = [
-                    kSecClass as String: kSecClassKey,
-                    kSecAttrApplicationTag as String: Data(previousTag.utf8)
-                ]
-                SecItemDelete(delOldKey as CFDictionary)
+                deletePermanentKey(tag: previousTag)
             }
         }
-        keychain.set(pem, for: Keys.acmeChainPEM)
         acmeDomain = domain
         acmeFingerprint = DERBuilder.sha256Fingerprint(leafDER)
         // Let's Encrypt certificates are valid for 90 days
@@ -513,6 +537,14 @@ final class LocalTLSManager: ObservableObject {
     }
 
     // MARK: - Keychain Low-Level Helpers
+
+    private func deletePermanentKey(tag: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: Data(tag.utf8)
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
 
     private func generatePermanentECKey(tag: String) throws -> SecKey {
         let tagData = Data(tag.utf8)

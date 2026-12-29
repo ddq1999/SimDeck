@@ -16,6 +16,8 @@ struct LocalGatewayTLSSheet: View {
     @State private var statusBanner: String?
     @State private var statusIsError = false
     @State private var exportedCERURL: URL?
+    @State private var selectedSyncIP = ""
+    @State private var resumeServerAfterCertReady = false
 
     // P12 import state
     @State private var showP12Picker = false
@@ -33,8 +35,26 @@ struct LocalGatewayTLSSheet: View {
                             Text(m.title).tag(m)
                         }
                     }
-                    .onChange(of: tlsManager.mode) { _, _ in
-                        server.restartIfRunning()
+                    .onChange(of: tlsManager.mode) { _, newMode in
+                        let hasCertForMode: Bool = {
+                            switch newMode {
+                            case .off, .selfSigned: return true
+                            case .importedP12: return tlsManager.hasImportedP12
+                            case .cloudflareACME: return tlsManager.hasACMECert
+                            }
+                        }()
+                        if hasCertForMode {
+                            if server.isToggleOn {
+                                server.restartIfRunning()
+                            } else if resumeServerAfterCertReady {
+                                resumeServerAfterCertReady = false
+                                server.start()
+                            }
+                        } else if server.isToggleOn {
+                            resumeServerAfterCertReady = true
+                            statusIsError = false
+                            statusBanner = "已切换为「\(newMode.title)」，请先在下方导入或签发证书后自动启用。"
+                        }
                     }
                 } header: {
                     Text("HTTPS / TLS 传输加密")
@@ -106,8 +126,11 @@ struct LocalGatewayTLSSheet: View {
                         if tlsManager.hasImportedP12 {
                             Spacer()
                             Button("清除", role: .destructive) {
+                                let wasP12 = (tlsManager.mode == .importedP12)
                                 tlsManager.clearImportedP12()
-                                server.restartIfRunning()
+                                if !wasP12 {
+                                    server.restartIfRunning()
+                                }
                                 statusIsError = false
                                 statusBanner = "已清除导入的 .p12 证书"
                             }
@@ -145,25 +168,50 @@ struct LocalGatewayTLSSheet: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if let ip = server.localAddresses.first {
+                    if !server.localAddresses.isEmpty {
+                        if server.localAddresses.count > 1 {
+                            Picker("A 记录目标 IP", selection: $selectedSyncIP) {
+                                ForEach(server.localAddresses, id: \.self) { ip in
+                                    Text(ip.hasPrefix("100.") ? "\(ip) (Tailscale)" : "\(ip) (局域网)")
+                                        .tag(ip)
+                                }
+                            }
+                            .font(.caption)
+                        }
+                        let syncTarget = selectedSyncIP.isEmpty ? (server.localAddresses.first ?? "") : selectedSyncIP
                         Button {
                             Task {
-                                await acmeClient.syncARecordToLANIP(ip)
+                                await acmeClient.syncARecordToLANIP(syncTarget)
+                                if !acmeClient.lastStatus.isEmpty {
+                                    statusIsError = !acmeClient.lastStatus.hasPrefix("✅")
+                                    statusBanner = acmeClient.lastStatus
+                                }
                             }
                         } label: {
-                            Label("顺便同步 A 记录 → 本机 IP (\(ip)，仅 DNS 灰云)", systemImage: "network")
+                            Label("顺便同步 A 记录 → \(syncTarget)（仅 DNS 灰云）", systemImage: "network")
                                 .font(.caption)
                         }
-                        .disabled(acmeClient.isWorking)
+                        .disabled(acmeClient.isWorking || syncTarget.isEmpty)
                     }
 
                     Button {
                         Task {
+                            let wasACME = (tlsManager.mode == .cloudflareACME)
                             let ok = await acmeClient.issueCertificate()
                             if ok {
-                                server.restartIfRunning()
+                                if wasACME {
+                                    if server.isToggleOn {
+                                        server.restartIfRunning()
+                                    } else if resumeServerAfterCertReady {
+                                        resumeServerAfterCertReady = false
+                                        server.start()
+                                    }
+                                }
                                 statusIsError = false
                                 statusBanner = "✅ 绿锁证书已就绪，可通过 https://\(tlsManager.acmeDomain):\(server.port) 访问"
+                            } else if !acmeClient.lastStatus.isEmpty {
+                                statusIsError = true
+                                statusBanner = acmeClient.lastStatus
                             }
                         }
                     } label: {
@@ -233,6 +281,9 @@ struct LocalGatewayTLSSheet: View {
             }
             .onAppear {
                 server.refreshLocalAddresses()
+                if selectedSyncIP.isEmpty || !server.localAddresses.contains(selectedSyncIP) {
+                    selectedSyncIP = server.localAddresses.first ?? ""
+                }
                 if tlsManager.hasSelfSignedCert && exportedCERURL == nil {
                     exportedCERURL = tlsManager.exportSelfSignedCERFile()
                 }
@@ -294,7 +345,12 @@ struct LocalGatewayTLSSheet: View {
                                     let summary = try tlsManager.importP12(data: data, password: p12Password)
                                     tlsManager.mode = .importedP12
                                     if wasP12 {
-                                        server.restartIfRunning()
+                                        if server.isToggleOn {
+                                            server.restartIfRunning()
+                                        } else if resumeServerAfterCertReady {
+                                            resumeServerAfterCertReady = false
+                                            server.start()
+                                        }
                                     }
                                     statusIsError = false
                                     statusBanner = "✅ \(summary)"

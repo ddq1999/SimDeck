@@ -10,7 +10,7 @@ struct SimDeckApp: App {
     @StateObject private var lockWindowController = PrivacyOverlayWindowController()
 
     private var shouldShowLockOverlay: Bool {
-        privacyManager.isAppLockEnabled && (!privacyManager.isUnlocked || scenePhase != .active)
+        privacyManager.isAppLockEnabled && (!privacyManager.isUnlocked || (scenePhase != .active && !privacyManager.isAuthenticating))
     }
 
     var body: some Scene {
@@ -37,6 +37,10 @@ struct SimDeckApp: App {
                             if newPhase == .background {
                                 privacyManager.lockIfNeeded()
                             } else if newPhase == .active {
+                                LocalGatewayServer.shared.refreshLocalAddresses()
+                                Task {
+                                    await CloudflareACMEClient.shared.checkAndAutoRenewIfNeeded()
+                                }
                                 Task {
                                     await privacyManager.authenticateIfNeededForCurrentLockCycle()
                                 }
@@ -47,6 +51,9 @@ struct SimDeckApp: App {
                             syncLockWindow()
                         }
                         .onChange(of: privacyManager.isAppLockEnabled) { _, _ in
+                            syncLockWindow()
+                        }
+                        .onChange(of: privacyManager.isAuthenticating) { _, _ in
                             syncLockWindow()
                         }
                         .task {
@@ -81,9 +88,11 @@ private final class PrivacyOverlayWindowController: ObservableObject {
 
     func update(visible: Bool, privacyManager: PrivacyManager, isBackgroundObscured: Bool) {
         if !visible {
+            let scene = window?.windowScene
             window?.isHidden = true
             window = nil
             hostController = nil
+            scene?.windows.first(where: { !$0.isHidden })?.makeKey()
             return
         }
 
@@ -96,7 +105,9 @@ private final class PrivacyOverlayWindowController: ObservableObject {
             host.rootView = overlayView
             if win.isHidden {
                 win.isHidden = false
-                win.makeKeyAndVisible()
+                if !isBackgroundObscured {
+                    win.makeKeyAndVisible()
+                }
             }
             return
         }
@@ -115,7 +126,9 @@ private final class PrivacyOverlayWindowController: ObservableObject {
         win.backgroundColor = .clear
         win.rootViewController = host
         win.isHidden = false
-        win.makeKeyAndVisible()
+        if !isBackgroundObscured {
+            win.makeKeyAndVisible()
+        }
         self.hostController = host
         self.window = win
     }

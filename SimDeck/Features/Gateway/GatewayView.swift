@@ -9,13 +9,19 @@ struct GatewayView: View {
     @ObservedObject private var localTLS = LocalTLSManager.shared
     @Query(sort: \GatewayEndpoint.name) private var endpoints: [GatewayEndpoint]
 
-    @State private var showingAddGateway = false
+    private struct AddGatewayDraft: Identifiable {
+        let id = UUID()
+        let name: String
+        let url: String
+    }
+
+    @State private var addDraft: AddGatewayDraft?
     @State private var showingTLSSheet = false
-    @State private var addPresetName = ""
-    @State private var addPresetURL = "http://192.168.1.1:8080"
+    @State private var showRotateTokenConfirm = false
     @State private var probeResults: [UUID: GatewayHealthResult] = [:]
     @State private var probingIDs: Set<UUID> = []
     @State private var copiedBanner: String?
+    @State private var bannerClearTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -80,7 +86,7 @@ struct GatewayView: View {
                                 Spacer()
                                 Button("复制") {
                                     UIPasteboard.general.string = localServer.primaryURLString
-                                    copiedBanner = "已复制局域网地址"
+                                    showBanner("已复制局域网地址")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
@@ -92,13 +98,12 @@ struct GatewayView: View {
                                 Spacer()
                                 Button("复制 Token") {
                                     UIPasteboard.general.string = localServer.accessToken
-                                    copiedBanner = "已复制 Bearer Token（请妥善保管）"
+                                    showBanner("已复制 Bearer Token（请妥善保管）")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
                                 Button("重置") {
-                                    localServer.rotateToken()
-                                    copiedBanner = "已生成新 Token，旧 Token 立即失效"
+                                    showRotateTokenConfirm = true
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
@@ -112,7 +117,7 @@ struct GatewayView: View {
                                 if localServer.lockedIPCount > 0 {
                                     Button("解除 IP 锁定 (\(localServer.lockedIPCount))") {
                                         localServer.clearAuthLockouts()
-                                        copiedBanner = "已解除全部 IP 登录锁定"
+                                        showBanner("已解除全部 IP 登录锁定")
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
@@ -175,13 +180,12 @@ struct GatewayView: View {
                     if !bonjourBrowser.services.isEmpty {
                         ForEach(bonjourBrowser.services) { svc in
                             Button {
-                                addPresetName = svc.name
                                 let host = svc.name
                                     .lowercased()
                                     .replacingOccurrences(of: " ", with: "-")
                                     .filter { $0.isLetter || $0.isNumber || $0 == "-" }
-                                addPresetURL = host.isEmpty ? "http://192.168.1.1:8080" : "http://\(host).local:8080"
-                                showingAddGateway = true
+                                let url = host.isEmpty ? "http://192.168.1.1:8080" : "http://\(host).local:8080"
+                                addDraft = AddGatewayDraft(name: svc.name, url: url)
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: "wifi.router")
@@ -259,39 +263,61 @@ struct GatewayView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        addPresetName = ""
-                        addPresetURL = "http://192.168.1.1:8080"
-                        showingAddGateway = true
+                        addDraft = AddGatewayDraft(name: "", url: "http://192.168.1.1:8080")
                     } label: {
                         Image(systemName: "plus")
                     }
                 }
             }
-            .sheet(isPresented: $showingAddGateway) {
-                AddGatewaySheet(initialName: addPresetName, initialURL: addPresetURL)
+            .sheet(item: $addDraft) { draft in
+                AddGatewaySheet(initialName: draft.name, initialURL: draft.url)
             }
             .sheet(isPresented: $showingTLSSheet) {
                 LocalGatewayTLSSheet()
             }
+            .confirmationDialog("重置访问令牌", isPresented: $showRotateTokenConfirm, titleVisibility: .visible) {
+                Button("确认重置并使旧令牌失效", role: .destructive) {
+                    localServer.rotateToken()
+                    showBanner("已生成新 Token，旧 Token 立即失效")
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("重置后所有已登录的手机/电脑 Web 控制台都需要使用新令牌重新登录。")
+            }
             .onDisappear {
                 bonjourBrowser.stop()
+                bannerClearTask?.cancel()
             }
         }
     }
 
+    private func showBanner(_ text: String) {
+        copiedBanner = text
+        bannerClearTask?.cancel()
+        bannerClearTask = Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            copiedBanner = nil
+        }
+    }
+
     private func probe(_ endpoint: GatewayEndpoint) async {
-        probingIDs.insert(endpoint.id)
+        let endpointID = endpoint.id
+        probingIDs.insert(endpointID)
         let result = await container.gatewayClient.probe(endpoint: endpoint)
-        probeResults[endpoint.id] = result
+        probingIDs.remove(endpointID)
+        guard !endpoint.isDeleted else { return }
+        probeResults[endpointID] = result
         if result.isReachable {
             endpoint.lastConnectedAt = Date()
         }
-        probingIDs.remove(endpoint.id)
     }
 
     private func deleteEndpoints(at offsets: IndexSet) {
         for idx in offsets {
             let endpoint = endpoints[idx]
+            probeResults.removeValue(forKey: endpoint.id)
+            probingIDs.remove(endpoint.id)
             container.gatewayClient.saveToken("", for: endpoint.id)
             modelContext.delete(endpoint)
         }
@@ -333,14 +359,15 @@ private struct AddGatewaySheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
                         let endpoint = GatewayEndpoint(
-                            name: name.trimmingCharacters(in: .whitespaces),
-                            baseURLString: urlString.trimmingCharacters(in: .whitespaces),
-                            requiresToken: !token.isEmpty
+                            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                            baseURLString: urlString.trimmingCharacters(in: .whitespacesAndNewlines),
+                            requiresToken: !cleanToken.isEmpty
                         )
                         modelContext.insert(endpoint)
-                        if !token.isEmpty {
-                            container.gatewayClient.saveToken(token, for: endpoint.id)
+                        if !cleanToken.isEmpty {
+                            container.gatewayClient.saveToken(cleanToken, for: endpoint.id)
                         }
                         dismiss()
                     }
