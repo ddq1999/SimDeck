@@ -290,7 +290,12 @@ final class LocalGatewayServer: ObservableObject {
         }
         let method = String(parts[0]).uppercased()
         let rawPath = String(parts[1])
-        let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+        let comps = URLComponents(string: "http://local" + rawPath)
+        let path = comps?.path ?? (rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath)
+        var queryParams: [String: String] = [:]
+        for item in comps?.queryItems ?? [] {
+            queryParams[item.name] = item.value ?? ""
+        }
 
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
@@ -308,7 +313,7 @@ final class LocalGatewayServer: ObservableObject {
                 status: "200 OK",
                 contentType: "text/html; charset=utf-8",
                 body: Data(LocalGatewayWebConsole.html.utf8),
-                extraHeaders: ["Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"]
+                extraHeaders: ["Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'"]
             )
             return
         }
@@ -350,10 +355,16 @@ final class LocalGatewayServer: ObservableObject {
             let prof = buildProfilesPayload()
             let payload: [String: Any] = [
                 "status": buildStatusPayload(),
+                "diagnostics": VoWiFiDiagnosticsTracker.shared.snapshotDict(),
+                "config": buildConfigPayload(),
                 "profiles": prof["profiles"] ?? [],
                 "slots": prof["slots"] ?? [],
+                "download": buildDownloadStatePayload(),
+                "notifications": buildNotificationsPayload(),
                 "messages": buildSMSPayload()["messages"] ?? [],
                 "calls": buildCallsPayload()["calls"] ?? [],
+                "recordings": buildRecordingsPayload(),
+                "automation": buildAutomationPayload(),
                 "logs": buildLogsPayload()
             ]
             sendJSON(on: connection, status: "200 OK", object: payload)
@@ -370,8 +381,43 @@ final class LocalGatewayServer: ObservableObject {
         case ("GET", "/api/calls"):
             sendJSON(on: connection, status: "200 OK", object: buildCallsPayload())
 
+        case ("GET", "/api/recordings"):
+            sendJSON(on: connection, status: "200 OK", object: ["recordings": buildRecordingsPayload()])
+
+        case ("GET", "/api/recordings/audio"):
+            guard let idStr = queryParams["id"], let uuid = UUID(uuidString: idStr),
+                  let item = CallRecorder.shared.recordings.first(where: { $0.id == uuid }) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "recording_not_found"])
+                return
+            }
+            let fileURL = CallRecorder.shared.fileURL(for: item)
+            guard let wavData = try? Data(contentsOf: fileURL) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "recording_file_missing"])
+                return
+            }
+            let safeName = item.fileName.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".") }
+            var extra: [String] = []
+            if queryParams["download"] == "1" {
+                extra.append("Content-Disposition: attachment; filename=\"\(safeName.isEmpty ? "recording.wav" : safeName)\"")
+            }
+            sendResponse(on: connection, status: "200 OK", contentType: "audio/wav", body: wavData, extraHeaders: extra)
+
+        case ("GET", "/api/notifications"):
+            sendJSON(on: connection, status: "200 OK", object: ["notifications": buildNotificationsPayload()])
+
+        case ("GET", "/api/config"):
+            sendJSON(on: connection, status: "200 OK", object: buildConfigPayload())
+
         case ("GET", "/api/logs"):
             sendJSON(on: connection, status: "200 OK", object: buildLogsPayload())
+
+        case ("POST", "/api/reader/refresh"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            usbReader?.refresh()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
 
         case ("POST", "/api/sms/mark-read"):
             guard allowWriteActions else {
@@ -422,11 +468,206 @@ final class LocalGatewayServer: ObservableObject {
                 return
             }
             if autoVo, let mgr = voWiFiManager, let id = reader.usimIdentity {
+                mgr.loadPolicy(iccid: iccid, identity: id)
                 mgr.toggle(enabled: true, identity: id) { rand, autn in
                     try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
                 }
             }
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid, "auto_vowifi": autoVo])
+
+        case ("POST", "/api/profiles/disable"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let iccid = (json["iccid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let reader = usbReader,
+                  let target = reader.profiles.first(where: { $0.iccid == iccid }) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
+                return
+            }
+            if let mgr = voWiFiManager, mgr.isToggleOn {
+                mgr.stop()
+            }
+            await reader.setProfileEnabled(target, enabled: false)
+            if let err = reader.lastError {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+                return
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid])
+
+        case ("POST", "/api/profiles/rename"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let iccid = (json["iccid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let nickname = (json["nickname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let reader = usbReader,
+                  let target = reader.profiles.first(where: { $0.iccid == iccid }) else {
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_rename_params"])
+                return
+            }
+            await reader.setNickname(nickname, for: target)
+            if let err = reader.lastError {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+                return
+            }
+            var meta = ProfileMetadataStore.shared.metadata(for: iccid) ?? ProfileMetadata()
+            meta.nickname = nickname
+            ProfileMetadataStore.shared.setMetadata(meta, for: iccid)
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid, "nickname": nickname])
+
+        case ("POST", "/api/profiles/delete"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let iccid = (json["iccid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let reader = usbReader,
+                  let target = reader.profiles.first(where: { $0.iccid == iccid }) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
+                return
+            }
+            guard !target.isEnabled else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "cannot_delete_enabled_profile"])
+                return
+            }
+            await reader.deleteProfile(target)
+            if let err = reader.lastError {
+                sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": err])
+                return
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "iccid": iccid])
+
+        case ("POST", "/api/profiles/download"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let rawLPA = (json["lpa"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let parsed = LPAActivationCode.parse(rawLPA),
+                  let reader = usbReader else {
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_lpa_string"])
+                return
+            }
+            guard !reader.isBusy, !reader.isDownloading else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "reader_busy"])
+                return
+            }
+            let cc = (json["confirmation_code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor in
+                await reader.downloadProfile(lpa: parsed, confirmationCode: (cc?.isEmpty == false) ? cc : nil)
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "started": true, "smdp": parsed.smdpAddress])
+
+        case ("POST", "/api/notifications/refresh"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            await usbReader?.refreshNotifications()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "notifications": buildNotificationsPayload()])
+
+        case ("POST", "/api/notifications/send"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let id = json["id"] as? String,
+                  let reader = usbReader,
+                  let rec = reader.notifications.first(where: { $0.id == id }) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
+                return
+            }
+            await reader.sendNotification(rec)
+            sendJSON(on: connection, status: "200 OK", object: ["ok": reader.lastError == nil, "error": reader.lastError ?? ""])
+
+        case ("POST", "/api/notifications/remove"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let id = json["id"] as? String,
+                  let reader = usbReader,
+                  let rec = reader.notifications.first(where: { $0.id == id }) else {
+                sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
+                return
+            }
+            await reader.removeNotification(rec)
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+
+        case ("POST", "/api/config"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let mgr = voWiFiManager else {
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_config_payload"])
+                return
+            }
+            if let presetRaw = json["device_model_preset"] as? String,
+               let preset = VoWiFiDeviceModelPreset(rawValue: presetRaw) {
+                mgr.deviceModelPreset = preset
+            }
+            if let v = json["custom_imei"] as? String { mgr.customIMEI = v }
+            if let v = json["custom_epdg"] as? String { mgr.customEPDGOverride = v }
+            if let v = json["custom_ims_domain"] as? String { mgr.customIMSDomain = v }
+            if let v = json["custom_pcscf"] as? String { mgr.customPCSCFOverride = v }
+            if let v = json["custom_apn"] as? String { mgr.customAPN = v.isEmpty ? "ims" : v }
+            if let v = json["custom_smsc"] as? String { mgr.customSMSC = v }
+            if let v = json["use_doh_bypass"] as? Bool { mgr.useDoHBypassFakeIP = v }
+            if let v = json["keepalive_seconds"] as? Int, (10...60).contains(v) { mgr.keepaliveSeconds = v }
+            if let v = json["auto_reconnect_enabled"] as? Bool { mgr.autoReconnectEnabled = v }
+            if let v = json["auto_reconnect_max"] as? Int, (1...5).contains(v) { mgr.autoReconnectMaxAttempts = v }
+            if let v = json["socks5_enabled"] as? Bool { mgr.socks5ProxyEnabled = v }
+            if let v = json["socks5_host"] as? String { mgr.socks5ProxyHost = v }
+            if let v = json["socks5_port"] as? Int, (1...65535).contains(v) { mgr.socks5ProxyPort = v }
+            if let v = json["socks5_username"] as? String { mgr.socks5ProxyUsername = v }
+            if let pwd = json["socks5_password"] as? String, !mgr.activePolicyKey.isEmpty {
+                VoWiFiCardPolicyStore.shared.setSocks5Password(pwd, forKey: mgr.activePolicyKey)
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "config": buildConfigPayload()])
+
+        case ("POST", "/api/diagnostics/reset"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            VoWiFiDiagnosticsTracker.shared.resetStats()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+
+        case ("POST", "/api/calls/dial"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let num = (json["number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !num.isEmpty,
+                  let mgr = voWiFiManager, mgr.isReady else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "vowifi_not_ready_or_empty_number"])
+                return
+            }
+            Task { @MainActor in
+                await mgr.makeCall(to: num)
+            }
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "number": num])
+
+        case ("POST", "/api/calls/hangup"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            await voWiFiManager?.hangupCall()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
 
         case ("POST", "/api/slots/switch"):
             guard allowWriteActions else {
@@ -455,6 +696,7 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "no_usim_identity"])
                 return
             }
+            mgr.loadPolicy(iccid: reader.profiles.first(where: \.isEnabled)?.iccid ?? reader.fallbackICCID, identity: id)
             mgr.toggle(enabled: true, identity: id) { rand, autn in
                 try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
             }
@@ -501,21 +743,40 @@ final class LocalGatewayServer: ObservableObject {
         let patrol = ProfilePatrolScheduler.shared
         let autoStopLeft = autoStopAt.map { max(0, Int($0.timeIntervalSinceNow)) } ?? 0
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let freeNVKB = usbReader?.euiccInfo.freeNonVolatileBytes.map { $0 / 1024 } ?? -1
+        let freeRAMKB = usbReader?.euiccInfo.freeVolatileBytes.map { $0 / 1024 } ?? -1
+        let callState = voWiFiManager?.callState ?? .idle
+        let activeCallDict: [String: Any] = [
+            "is_active": callState.isActive,
+            "label": callState.statusLabel,
+            "remote_number": callState.remoteNumber
+        ]
         return [
             "reader_connected": usbReader?.connectedSlotName != nil,
+            "reader_busy": (usbReader?.isBusy == true) || (usbReader?.isDownloading == true),
             "slot_name": slotName,
             "slot_display_name": slotDisplay,
             "slots_count": usbReader?.slots.count ?? 0,
+            "eid": usbReader?.euiccInfo.eid ?? "",
+            "free_nv_kb": freeNVKB,
+            "free_ram_kb": freeRAMKB,
             "plmn": usbReader?.usimIdentity?.plmn ?? "",
             "active_profile": activeProfile.map { ProfileMetadataStore.shared.displayTitle(for: $0) } ?? "",
+            "active_flag": activeProfile.map { ProfileMetadataStore.shared.displayFlag(for: $0) } ?? "",
             "active_iccid": activeProfile?.iccid ?? "",
             "vowifi_online": voWiFiManager?.imsRegistration != nil,
             "vowifi_running": voWiFiManager?.isRunning ?? false,
             "vowifi_reconnecting": voWiFiManager?.isAutoReconnecting ?? false,
             "vowifi_status": voWiFiManager?.statusSummary ?? "未启动",
+            "completed_stage": voWiFiManager?.completedStageIndex ?? -1,
+            "active_stage": voWiFiManager?.activeStage?.rawValue ?? -1,
+            "failed_stage": voWiFiManager?.failedStage?.rawValue ?? -1,
             "tunnel_ip": tunnelIP,
             "tunnel_suite": tunnelSuite,
             "phone_number": voWiFiManager?.currentPhoneNumber ?? "",
+            "policy_label": voWiFiManager?.activePolicyLabel ?? "全局默认",
+            "pending_notifications": usbReader?.pendingNotificationCount ?? 0,
+            "active_call": activeCallDict,
             "allow_write": allowWriteActions,
             "patrolling": patrol.isPatrolling,
             "patrol_progress": patrol.isPatrolling ? "\(patrol.currentIndex)/\(patrol.totalCount)" : "",
@@ -526,6 +787,108 @@ final class LocalGatewayServer: ObservableObject {
             "auto_stop_in_seconds": autoStopLeft,
             "app_version": appVer,
             "tls_mode": LocalTLSManager.shared.mode.shortBadge
+        ]
+    }
+
+    private func buildConfigPayload() -> [String: Any] {
+        let mgr = voWiFiManager
+        let key = mgr?.activePolicyKey ?? ""
+        let effIMEI = mgr?.effectiveIMEI(for: usbReader?.usimIdentity) ?? ""
+        let maskedIMEI = effIMEI.count >= 12 ? "\(effIMEI.prefix(8))•••\(effIMEI.suffix(4))" : effIMEI
+        let models: [[String: String]] = VoWiFiDeviceModelPreset.allCases.map {
+            ["id": $0.rawValue, "name": $0.displayName]
+        }
+        return [
+            "policy_key": key,
+            "policy_label": mgr?.activePolicyLabel ?? "全局默认",
+            "device_model_preset": mgr?.deviceModelPreset.rawValue ?? "custom",
+            "effective_imei_masked": maskedIMEI,
+            "custom_imei": mgr?.customIMEI ?? "",
+            "custom_epdg": mgr?.customEPDGOverride ?? "",
+            "default_epdg": usbReader?.usimIdentity?.defaultEPDGHost ?? "",
+            "custom_ims_domain": mgr?.customIMSDomain ?? "",
+            "default_ims_domain": usbReader?.usimIdentity?.defaultIMSDomain ?? "",
+            "custom_pcscf": mgr?.customPCSCFOverride ?? "",
+            "custom_apn": mgr?.customAPN ?? "ims",
+            "custom_smsc": mgr?.customSMSC ?? "",
+            "use_doh_bypass": mgr?.useDoHBypassFakeIP ?? false,
+            "keepalive_seconds": mgr?.keepaliveSeconds ?? 20,
+            "auto_reconnect_enabled": mgr?.autoReconnectEnabled ?? false,
+            "auto_reconnect_max": mgr?.autoReconnectMaxAttempts ?? 3,
+            "socks5_enabled": mgr?.socks5ProxyEnabled ?? false,
+            "socks5_host": mgr?.socks5ProxyHost ?? "",
+            "socks5_port": mgr?.socks5ProxyPort ?? 1080,
+            "socks5_username": mgr?.socks5ProxyUsername ?? "",
+            "has_socks5_password": !key.isEmpty && !VoWiFiCardPolicyStore.shared.socks5Password(forKey: key).isEmpty,
+            "device_models": models
+        ]
+    }
+
+    private func buildDownloadStatePayload() -> [String: Any] {
+        [
+            "is_downloading": usbReader?.isDownloading ?? false,
+            "success": usbReader?.downloadSuccess ?? false,
+            "error": usbReader?.downloadError ?? "",
+            "logs": Array((usbReader?.downloadLogs ?? []).suffix(40))
+        ]
+    }
+
+    private func buildNotificationsPayload() -> [[String: Any]] {
+        let fmt = ISO8601DateFormatter()
+        let curEID = usbReader?.euiccInfo.eid ?? ""
+        return (usbReader?.notifications ?? []).prefix(40).map { n in
+            [
+                "id": n.id,
+                "seq_number": n.seqNumber,
+                "operation": n.operation.rawValue,
+                "status": n.status.rawValue,
+                "address": n.address,
+                "iccid": n.iccid,
+                "is_on_card": n.isOnCard,
+                "is_current_chip": !curEID.isEmpty && n.eid == curEID,
+                "last_error": n.lastError ?? "",
+                "timestamp": fmt.string(from: n.timestamp)
+            ]
+        }
+    }
+
+    private func buildRecordingsPayload() -> [[String: Any]] {
+        let fmt = ISO8601DateFormatter()
+        let contacts = ContactLookupStore.shared
+        return CallRecorder.shared.recordings.prefix(40).map { r in
+            [
+                "id": r.id.uuidString,
+                "phone_number": r.phoneNumber,
+                "contact_name": contacts.displayName(forPhoneNumber: r.phoneNumber) ?? "",
+                "duration_seconds": Int(r.durationSeconds.rounded()),
+                "formatted_duration": r.formattedDuration,
+                "file_name": r.fileName,
+                "transcript": r.transcript,
+                "translation": r.translation,
+                "created_at": fmt.string(from: r.createdAt)
+            ]
+        }
+    }
+
+    private func buildAutomationPayload() -> [String: Any] {
+        let patrol = ProfilePatrolScheduler.shared
+        let fwd = SMSForwarder.shared
+        let bot = TelegramBotController.shared
+        let acme = CloudflareACMEClient.shared
+        let tls = LocalTLSManager.shared
+        let fmt = ISO8601DateFormatter()
+        return [
+            "patrolling": patrol.isPatrolling,
+            "patrol_progress": patrol.isPatrolling ? "\(patrol.currentIndex)/\(patrol.totalCount)" : "",
+            "patrol_step": patrol.currentStepText,
+            "forward_enabled": fwd.isEnabled,
+            "active_channels": fwd.activeChannelCount,
+            "tg_polling": bot.isPolling,
+            "tg_status": bot.statusText,
+            "acme_auto_renew": acme.autoRenewEnabled,
+            "acme_domain": tls.acmeDomain,
+            "acme_expires_at": tls.acmeExpiresAt.map { fmt.string(from: $0) } ?? "",
+            "acme_summary": acme.lastAutoRenewSummary
         ]
     }
 

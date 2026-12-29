@@ -673,6 +673,9 @@ struct ReaderView: View {
                     }
                 }
             }
+            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.completedStageIndex)
+            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.activeStage)
+            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.failedStage)
 
             if isReady {
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -694,9 +697,6 @@ struct ReaderView: View {
                     .padding(.top, 2)
                 }
             }
-            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.completedStageIndex)
-            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.activeStage)
-            .animation(.easeInOut(duration: 0.22), value: voWiFiManager.failedStage)
 
             if isFailed, let failed = voWiFiManager.failedStage {
                 VStack(alignment: .leading, spacing: 8) {
