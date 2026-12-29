@@ -71,6 +71,7 @@ struct NotificationsSheet: View {
                                 Spacer()
                                 if !importantSendable.isEmpty {
                                     Button("一键上报并删") {
+                                        SimDeckHaptics.medium()
                                         let targets = importantSendable
                                         Task { await usbReader.sendNotificationsBatch(targets, removeAfterSend: true) }
                                     }
@@ -94,6 +95,7 @@ struct NotificationsSheet: View {
                                 Text("启用 / 停用（日常切卡 · \(toggleNotifications.count)）")
                                 Spacer()
                                 Button("一键清理") {
+                                    SimDeckHaptics.light()
                                     showClearToggleConfirm = true
                                 }
                                 .font(.caption.weight(.semibold))
@@ -155,6 +157,7 @@ struct NotificationsSheet: View {
                         }
 
                         Button {
+                            SimDeckHaptics.light()
                             Task { await usbReader.refreshNotifications() }
                         } label: {
                             if usbReader.isRefreshingNotifications {
@@ -207,6 +210,7 @@ struct NotificationsSheet: View {
                 titleVisibility: .visible
             ) {
                 Button("清理 \(toggleNotifications.count) 条启停通知", role: .destructive) {
+                    SimDeckHaptics.medium()
                     let targets = toggleNotifications
                     Task { await usbReader.removeNotifications(targets) }
                 }
@@ -239,6 +243,7 @@ struct NotificationsSheet: View {
                     }
                 }
                 Button("仍要清空全部（含卡内）", role: .destructive) {
+                    SimDeckHaptics.warning()
                     let targets = usbReader.notifications
                     Task { await usbReader.removeNotifications(targets) }
                 }

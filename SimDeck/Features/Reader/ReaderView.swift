@@ -32,7 +32,9 @@ struct ReaderView: View {
     @State private var pendingVaultCC = ""
     @State private var shouldOpenScannerAfterVault = false
     @State private var editingMetadataProfile: EUICCProfile?
+    @State private var switchingProfileICCID: String?
     @State private var cardSyncToast: String?
+    @State private var toastDismissTask: Task<Void, Never>?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var patrolScheduler = ProfilePatrolScheduler.shared
     @ObservedObject private var voDiag = VoWiFiDiagnosticsTracker.shared
@@ -199,6 +201,16 @@ struct ReaderView: View {
                     iccid: newProfiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
                     identity: usbReader.usimIdentity
                 )
+            }
+            .onChange(of: voWiFiManager.isReady) { wasReady, nowReady in
+                if !wasReady && nowReady {
+                    SimDeckHaptics.success()
+                }
+            }
+            .onChange(of: voWiFiManager.failedStage) { oldStage, newStage in
+                if oldStage == nil && newStage != nil {
+                    SimDeckHaptics.error()
+                }
             }
             .sheet(isPresented: $showingScanner) {
                 DownloadESIMSheet(
@@ -610,6 +622,7 @@ struct ReaderView: View {
                 Toggle("", isOn: Binding(
                     get: { voWiFiManager.isToggleOn },
                     set: { newVal in
+                        SimDeckHaptics.medium()
                         voWiFiManager.toggle(
                             enabled: newVal,
                             identity: usbReader.usimIdentity,
@@ -751,6 +764,7 @@ struct ReaderView: View {
                     }
                     HStack(spacing: 8) {
                         Button {
+                            SimDeckHaptics.medium()
                             voWiFiManager.toggle(
                                 enabled: true,
                                 identity: usbReader.usimIdentity,
@@ -768,7 +782,9 @@ struct ReaderView: View {
                         .disabled(usbReader.usimIdentity == nil)
 
                         Button {
-                            showVoWiFiLog = true
+                            withAnimation(SimDeckMotion.springSoft) {
+                                showVoWiFiLog = true
+                            }
                         } label: {
                             Label("查看日志", systemImage: "doc.text")
                                 .font(.caption.weight(.medium))
@@ -780,8 +796,10 @@ struct ReaderView: View {
                 }
                 .padding(10)
                 .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .transition(.opacity.combined(with: .move(edge: .top)))
             } else if voWiFiManager.needsReconnectAfterSwitch && !voWiFiManager.isToggleOn, usbReader.usimIdentity != nil {
                 Button {
+                    SimDeckHaptics.medium()
                     voWiFiManager.toggle(
                         enabled: true,
                         identity: usbReader.usimIdentity,
@@ -796,6 +814,7 @@ struct ReaderView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             } else if voWiFiManager.statusSummary != "未启动" {
                 Text(voWiFiManager.statusSummary)
                     .font(.caption2)
@@ -807,10 +826,7 @@ struct ReaderView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Spacer()
-                            Button("复制日志") {
-                                UIPasteboard.general.string = voWiFiManager.formattedLogs()
-                            }
-                            .font(.caption2)
+                            SimDeckCopyButton(textToCopy: voWiFiManager.formattedLogs(), label: "复制日志")
                         }
                         ForEach(Array(voWiFiManager.logs.enumerated()), id: \.offset) { _, line in
                             Text(line)
@@ -902,8 +918,28 @@ struct ReaderView: View {
                             profile: profile,
                             metadataStore: metadataStore,
                             isBusy: usbReader.isBusy,
+                            isSwitchingThis: switchingProfileICCID == profile.iccid,
                             onToggle: { newState in
-                                Task { await usbReader.setProfileEnabled(profile, enabled: newState) }
+                                SimDeckHaptics.medium()
+                                withAnimation(SimDeckMotion.springSoft) {
+                                    switchingProfileICCID = profile.iccid
+                                }
+                                Task {
+                                    await usbReader.setProfileEnabled(profile, enabled: newState)
+                                    await MainActor.run {
+                                        withAnimation(SimDeckMotion.springSoft) {
+                                            if switchingProfileICCID == profile.iccid {
+                                                switchingProfileICCID = nil
+                                            }
+                                        }
+                                        if usbReader.lastError == nil {
+                                            SimDeckHaptics.success()
+                                            showReaderToast(newState ? "已切换至「\(metadataStore.displayTitle(for: profile))」" : "已停用「\(metadataStore.displayTitle(for: profile))」")
+                                        } else {
+                                            SimDeckHaptics.error()
+                                        }
+                                    }
+                                }
                             }
                         )
                         .contextMenu {
@@ -923,6 +959,8 @@ struct ReaderView: View {
 
                             Button {
                                 UIPasteboard.general.string = profile.iccid
+                                SimDeckHaptics.light()
+                                showReaderToast("已复制 ICCID")
                             } label: {
                                 Label("复制 ICCID", systemImage: "doc.on.doc")
                             }
@@ -965,6 +1003,7 @@ struct ReaderView: View {
                     let title = usbReader.displaySlotName(slot.name)
 
                     Button {
+                        SimDeckHaptics.selection()
                         Task { await usbReader.switchToSlot(slot.name) }
                     } label: {
                         HStack(spacing: 8) {
@@ -1001,7 +1040,7 @@ struct ReaderView: View {
                                 .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.18), lineWidth: 0.75)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SimDeckPressButtonStyle(scale: 0.96))
                     .disabled(usbReader.isBusy)
                     .contextMenu {
                         Button {
@@ -1117,13 +1156,9 @@ struct ReaderView: View {
         DisclosureGroup("APDU 诊断日志（\(usbReader.debugLogs.count)）", isExpanded: $showDebugLog) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 12) {
-                    Button {
-                        UIPasteboard.general.string = usbReader.debugLogs.joined(separator: "\n")
-                    } label: {
-                        Label("复制日志", systemImage: "doc.on.doc")
-                            .font(.caption.weight(.medium))
-                    }
+                    SimDeckCopyButton(textToCopy: usbReader.debugLogs.joined(separator: "\n"), label: "复制日志")
                     Button(role: .destructive) {
+                        SimDeckHaptics.light()
                         usbReader.clearDebugLogs()
                     } label: {
                         Label("清空", systemImage: "trash")
@@ -1145,6 +1180,18 @@ struct ReaderView: View {
         }
         .padding(14)
         .simDeckCard()
+    }
+
+    private func showReaderToast(_ message: String) {
+        toastDismissTask?.cancel()
+        cardSyncToast = message
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            if cardSyncToast == message {
+                cardSyncToast = nil
+            }
+        }
     }
 
     private func importProfileToCards(_ profile: EUICCProfile) {
@@ -1178,8 +1225,8 @@ struct ReaderView: View {
             reminderLeadDays: 7
         )
         modelContext.insert(newCard)
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        cardSyncToast = "已将「\(nickname)」加入我的卡片"
+        SimDeckHaptics.success()
+        showReaderToast("已将「\(nickname)」加入我的卡片")
         Task { @MainActor in
             await container.reminderScheduler.scheduleReminder(for: newCard)
             if !carrier.isEmpty {
@@ -1188,10 +1235,6 @@ struct ReaderView: View {
                     carrier: carrier,
                     countryCode: iso
                 )
-            }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if cardSyncToast == "已将「\(nickname)」加入我的卡片" {
-                cardSyncToast = nil
             }
         }
     }
@@ -1243,6 +1286,7 @@ private struct ProfileTileView: View {
     let profile: EUICCProfile
     @ObservedObject var metadataStore: ProfileMetadataStore
     let isBusy: Bool
+    var isSwitchingThis: Bool = false
     let onToggle: (Bool) -> Void
 
     var body: some View {
@@ -1261,7 +1305,9 @@ private struct ProfileTileView: View {
                     Text(metadataStore.displayTitle(for: profile))
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    if profile.isEnabled {
+                    if isSwitchingThis {
+                        SimDeckStatusPill(title: "切换中", color: .blue, isPulsing: true)
+                    } else if profile.isEnabled {
                         SimDeckStatusPill(title: "使用中", color: .green)
                     }
                 }
@@ -1279,22 +1325,30 @@ private struct ProfileTileView: View {
 
             Spacer(minLength: 4)
 
-            Toggle("", isOn: Binding(
-                get: { profile.isEnabled },
-                set: { newValue in
-                    guard newValue != profile.isEnabled else { return }
-                    onToggle(newValue)
-                }
-            ))
-            .labelsHidden()
-            .disabled(isBusy)
+            if isSwitchingThis {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 51, height: 31)
+            } else {
+                Toggle("", isOn: Binding(
+                    get: { profile.isEnabled },
+                    set: { newValue in
+                        guard newValue != profile.isEnabled else { return }
+                        onToggle(newValue)
+                    }
+                ))
+                .labelsHidden()
+                .disabled(isBusy)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .simDeckCard(
             cornerRadius: 18,
-            borderColor: profile.isEnabled ? Color.green.opacity(0.45) : nil,
-            borderWidth: profile.isEnabled ? 1.4 : 0.75
+            borderColor: isSwitchingThis ? Color.accentColor.opacity(0.5) : (profile.isEnabled ? Color.green.opacity(0.45) : nil),
+            borderWidth: (isSwitchingThis || profile.isEnabled) ? 1.4 : 0.75
         )
+        .animation(SimDeckMotion.springSoft, value: isSwitchingThis)
+        .animation(SimDeckMotion.springSoft, value: profile.isEnabled)
     }
 }

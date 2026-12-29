@@ -332,11 +332,12 @@ struct MessagesView: View {
             .disabled(!isVoWiFiReady)
         }
         .contextMenu {
-            Button {
-                UIPasteboard.general.string = conv.peer
-            } label: {
-                Label("复制号码", systemImage: "doc.on.doc")
-            }
+                        Button {
+                            SimDeckHaptics.light()
+                            UIPasteboard.general.string = conv.peer
+                        } label: {
+                            Label("复制号码", systemImage: "doc.on.doc")
+                        }
             Button {
                 container.openDialer(number: conv.peer)
             } label: {
@@ -526,11 +527,13 @@ private struct SMSThreadView: View {
                                         .textSelection(.enabled)
                                         .contextMenu {
                                             Button {
+                                                SimDeckHaptics.light()
                                                 UIPasteboard.general.string = msg.body
                                             } label: {
                                                 Label("复制内容", systemImage: "doc.on.doc")
                                             }
                                             Button(role: .destructive) {
+                                                SimDeckHaptics.warning()
                                                 smsStore.deleteMessage(id: msg.id)
                                             } label: {
                                                 Label("删除此条", systemImage: "trash")
@@ -549,6 +552,7 @@ private struct SMSThreadView: View {
                     .frame(maxWidth: 780)
                     .frame(maxWidth: .infinity)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .onAppear {
                     if let last = threadMessages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
@@ -556,24 +560,32 @@ private struct SMSThreadView: View {
                 }
                 .onChange(of: threadMessages.count) { _, _ in
                     if let last = threadMessages.last {
-                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                        withAnimation(SimDeckMotion.outExpo) { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
             }
 
             Divider()
             if voWiFiManager.imsRegistration == nil {
-                HStack(spacing: 6) {
-                    Image(systemName: "wifi.slash")
-                        .font(.caption2)
-                    Text("VoWiFi 未连接，请先在「读卡器」开启 Wi-Fi 通话后发送")
-                        .font(.caption2)
-                    Spacer()
+                Button {
+                    SimDeckHaptics.selection()
+                    container.selectedTab = .reader
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wifi.slash")
+                            .font(.caption2)
+                        Text("VoWiFi 未连接，点此前往「读卡器」开启")
+                            .font(.caption2.weight(.medium))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10))
                 }
-                .foregroundStyle(.orange)
-                .padding(.horizontal)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.10))
+                .buttonStyle(.plain)
             } else if MessagesView.isLineMismatched(
                 convRecipient: recipient,
                 convPLMN: plmn,
@@ -601,7 +613,9 @@ private struct SMSThreadView: View {
                 TextField("输入短信内容…", text: $replyText, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
+                let canSend = !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && voWiFiManager.imsRegistration != nil
                 Button {
+                    SimDeckHaptics.light()
                     let text = replyText
                     replyText = ""
                     Task {
@@ -611,7 +625,9 @@ private struct SMSThreadView: View {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title2)
                 }
-                .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || voWiFiManager.imsRegistration == nil)
+                .buttonStyle(SimDeckPressButtonStyle(scale: 0.88))
+                .disabled(!canSend)
+                .animation(SimDeckMotion.spring, value: canSend)
             }
             .padding(.horizontal)
             .padding(.vertical, 10)
@@ -625,13 +641,10 @@ private struct SMSThreadView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    SimDeckCopyButton(textToCopy: peer)
                     Button {
-                        UIPasteboard.general.string = peer
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    Button {
+                        SimDeckHaptics.light()
                         container.openDialer(number: peer)
                     } label: {
                         Image(systemName: "phone")

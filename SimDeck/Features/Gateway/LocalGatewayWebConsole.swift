@@ -231,6 +231,11 @@ html[data-theme="dark"] .ambient-orb{opacity:.095}
 .grid-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .stack{display:flex;flex-direction:column;gap:14px}
 .ro-banner{background:var(--surface);color:var(--text-2);border:1px solid var(--border);border-left:3px solid var(--amber);border-radius:10px;padding:9px 13px;font-size:12.5px;display:flex;align-items:center;gap:8px;margin-bottom:14px}
+.net-banner{display:none;align-items:center;justify-content:space-between;gap:10px;background:var(--amber-soft);color:var(--amber);border:1px solid rgba(180,83,9,.22);border-radius:11px;padding:8px 13px;font-size:12.5px;font-weight:500;margin:14px auto 0;max-width:1268px;width:calc(100% - 52px);animation:pageFadeUp .24s var(--ease-out-expo) both}
+.net-banner.show{display:flex}
+.fail-box{margin-top:12px;padding:10px 12px;border-radius:11px;background:var(--red-soft);border:1px solid rgba(220,38,38,.22);display:flex;flex-direction:column;gap:8px}
+.fail-box-head{font-size:12.5px;font-weight:600;color:var(--red)}
+.fail-box-acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* IMS Hero Stepper (5 real handshake stages: resolve/ike/auth/tunnel/ims) */
 .ims-title{font-size:21px;font-weight:700;letter-spacing:-.4px;margin:0 0 4px}
@@ -367,7 +372,8 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 .modal-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 
 /* Mobile Floating Bottom Tab Bar (Liquid Glass + Sliding Pill) */
-.mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;border:1px solid var(--border);border-radius:999px;padding:5px 6px;gap:2px;max-width:calc(100vw - 20px)}
+.mobile-nav{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;border:1px solid var(--border);border-radius:999px;padding:5px 6px;gap:2px;max-width:calc(100vw - 20px);transition:transform .28s var(--ease-out-expo),opacity .2s ease}
+body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;pointer-events:none}
 .mnav-btn{position:relative;z-index:1;border:none;background:transparent;color:var(--muted);border-radius:999px;padding:6px 12px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:600;cursor:pointer;min-width:58px;transition:color .2s var(--ease-out-expo),transform .14s var(--ease-press)}
 .mnav-btn:active{transform:scale(.93)}
 .mnav-btn.active{background:var(--surface-3);color:var(--text)}
@@ -397,13 +403,19 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
   .mobile-nav{display:flex}
   .input,.select,.textarea{font-size:16px}
   .main{padding:12px 12px calc(92px + env(safe-area-inset-bottom))}
+  .net-banner{width:calc(100% - 24px);margin-top:10px}
+  body.kb-open .main{padding-bottom:12px}
   .grid-2{grid-template-columns:1fr}
   .grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
   .card{padding:14px}
   .ims-title{font-size:18.5px}
+  .btn-xs{min-height:32px;padding:5px 11px}
+  .copy-btn{min-width:28px;min-height:28px;justify-content:center}
+  .drag-handle{width:30px;height:36px}
   .prof-row{flex-direction:column;align-items:stretch;gap:10px}
-  .prof-acts{justify-content:flex-start}
-  .sms-shell{grid-template-columns:1fr;height:calc(100dvh - 196px - env(safe-area-inset-bottom));min-height:380px}
+  .prof-acts{justify-content:flex-start;gap:8px}
+  .sms-shell{grid-template-columns:1fr;height:calc(var(--vvh,100dvh) - 196px - env(safe-area-inset-bottom));min-height:360px}
+  body.kb-open .sms-shell.thread-open{height:calc(var(--vvh,100dvh) - 118px);min-height:260px}
   .sms-shell.thread-open .sms-left{display:none}
   .sms-shell:not(.thread-open) .sms-right{display:none}
   .sms-back{display:inline-flex}
@@ -462,7 +474,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     <div class="dev-box">
       <div class="dev-box-label">
         <span>当前设备</span>
-        <span class="pill green"><span class="dot"></span>实时</span>
+        <span class="pill green" id="sbLivePill"><span class="dot"></span>实时</span>
       </div>
       <div class="dev-name" id="sbDeviceName">未连接读卡器</div>
       <div class="dev-meta" id="sbDeviceMeta">等待同步…</div>
@@ -539,7 +551,13 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
   </header>
 
   <!-- Dynamic Main Workspace -->
-  <main class="main" id="mainContent"></main>
+  <div style="flex:1;min-width:0;display:flex;flex-direction:column">
+    <div id="netBanner" class="net-banner">
+      <span id="netBannerText">网络波动或 Tailscale 正在重连，稍后自动恢复同步…</span>
+      <button class="btn btn-xs" data-action="refresh-now">立即重试</button>
+    </div>
+    <main class="main" id="mainContent"></main>
+  </div>
 </div>
 
 <!-- iPhone Floating Bottom Pill Navigation -->
@@ -644,6 +662,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     isDragging: false,
     cancelDrag: null,
     lastBadgeSig: '',
+    syncFails: 0,
     segFrom: {}
   };
 
@@ -1057,6 +1076,27 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     return data;
   }
 
+  function updateNetHealthUI(){
+    const offline = STATE.syncFails >= 1;
+    const pill = $('sbLivePill');
+    if(pill){
+      pill.className = offline ? 'pill amber' : 'pill green';
+      pill.innerHTML = '<span class="dot"></span>' + (offline ? '重连中' : '实时');
+    }
+    const syncPill = $('liveSyncPill');
+    if(syncPill){
+      syncPill.className = offline ? 'pill amber' : 'pill green';
+    }
+    const banner = $('netBanner');
+    if(banner){
+      banner.classList.toggle('show', STATE.syncFails >= 2);
+      const txt = $('netBannerText');
+      if(txt && STATE.syncFails >= 2){
+        txt.textContent = '连接网关暂时中断（已尝试 ' + STATE.syncFails + ' 次），切网或 Tailscale 恢复后将自动续连…';
+      }
+    }
+  }
+
   async function fetchSnapshot(silent){
     if(!STATE.token) return false;
     if(STATE.inFlight){
@@ -1067,9 +1107,13 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     let ok = false;
     try{
       const data = await api('GET', '/api/snapshot');
+      const wasOffline = STATE.syncFails >= 2;
+      STATE.syncFails = 0;
       STATE.snap = data;
       STATE.lastSyncAt = Date.now();
       ok = true;
+      updateNetHealthUI();
+      if(wasOffline) toast('网关连接已恢复同步');
       updateChrome();
       const skipConfig = STATE.tab === 'config' && STATE.configDirty;
       const skipAudio = STATE.tab === 'calls' && STATE.callsSubTab === 'recordings' && isAudioPlaying();
@@ -1087,7 +1131,9 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
         if(!silent) toast(err.message || '请求过于频繁，请稍后重试');
         return false;
       }
-      if(!silent) toast(err.message || '同步失败');
+      STATE.syncFails++;
+      updateNetHealthUI();
+      if(!silent) toast(err.message || '同步失败，稍后自动重试');
       scheduleNextPoll(true);
     }finally{
       STATE.inFlight = false;
@@ -1171,6 +1217,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 
   function setTab(tab){
     if(STATE.cancelDrag) STATE.cancelDrag();
+    document.body.classList.remove('kb-open');
     if(STATE.tab === 'calls' && tab !== 'calls') releaseAudioPlayer();
     STATE.tab = tab;
     STATE.configDirty = false;
@@ -1192,8 +1239,10 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     const activeEl = document.activeElement;
     const focusId = activeEl && activeEl.id ? activeEl.id : '';
 
-    // Avoid tearing down DOM inputs when user is actively typing on background poll
+    // Avoid tearing down DOM inputs or active text selections on background poll
     if(isBackgroundRefresh){
+      const selTxt = window.getSelection ? String(window.getSelection()).trim() : '';
+      if(selTxt.length > 0) return;
       if(STATE.tab === 'sms' && (focusId === 'smsSearchInput' || focusId === 'smsReplyInput')){
         updateSMSListsInPlace();
         return;
@@ -1331,7 +1380,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           '<div class="page-sub">' + esc((st.slot_display_name || '未插卡') + (st.plmn ? ' · PLMN ' + st.plmn : '') + ' · 策略：' + maskTitle(st.policy_label || '全局默认')) + '</div>' +
         '</div>' +
         '<div class="head-actions">' +
-          '<span class="pill green"><span class="dot"></span><span id="liveSyncAgo">刚刚同步</span></span>' +
+          '<span class="pill ' + (STATE.syncFails >= 1 ? 'amber' : 'green') + '" id="liveSyncPill"><span class="dot"></span><span id="liveSyncAgo">' + (STATE.syncFails >= 1 ? '重连中…' : '刚刚同步') + '</span></span>' +
           (st.battery_percent >= 0 ? '<span class="pill">电量 ' + st.battery_percent + '%</span>' : '') +
           (st.auto_stop_in_seconds > 0 ? '<span class="pill">' + fmtDur(st.auto_stop_in_seconds) + '后关停</span>' : '') +
           voBtn +
@@ -1347,6 +1396,15 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
               ? ('Wi-Fi 接入 · 已连续注册 <strong class="mono">' + nfHTML(uptimeStr, 'uptime', 'liveUptimeText') + '</strong> · 重连 ' + (diag.reconnect_count || 0) + ' 次')
               : esc(st.vowifi_status || '未启动')) + '</div>' +
             '<div class="stepper">' + stepHtml + '</div>' +
+            (!st.vowifi_online && !st.vowifi_running && !st.vowifi_reconnecting && failedSt >= 0
+              ? '<div class="fail-box">' +
+                  '<div class="fail-box-head">在「' + esc(stages[failedSt] || '握手') + '」阶段中断：' + esc(st.vowifi_status || '连接失败') + '</div>' +
+                  '<div class="fail-box-acts">' +
+                    '<button class="btn btn-xs btn-danger" data-action="vowifi-start"' + (!st.allow_write || !st.reader_connected ? ' disabled' : '') + '>' + ICONS.refresh + '<span>重新连接</span></button>' +
+                    '<button class="btn btn-xs" data-tab="automation">查看协议日志</button>' +
+                  '</div>' +
+                '</div>'
+              : '') +
             '<div class="cap-row">' +
               '<div class="cap-item">' + ICONS.phone + '<span>语音</span><span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
               '<div class="cap-item">' + ICONS.msg + '<span>短信</span><span class="' + (st.vowifi_online ? 'cap-ok' : 'cap-no') + '">' + (st.vowifi_online ? '可用' : '不可用') + '</span></div>' +
@@ -1542,6 +1600,8 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     const st = STATE.snap.status || {};
     const ro = !st.allow_write;
     const prevScrollEl = $('msgScroll');
+    const prevConvEl = document.querySelector('.conv-list');
+    const prevConvTop = prevConvEl ? prevConvEl.scrollTop : 0;
     const wasNearBottom = !prevScrollEl || ((prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight) <= 48);
     const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
 
@@ -1595,6 +1655,10 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     const scroll = $('msgScroll');
     if(scroll){
       scroll.scrollTop = (!isBackgroundRefresh || wasNearBottom) ? scroll.scrollHeight : prevScrollTop;
+    }
+    const convListEl = document.querySelector('.conv-list');
+    if(convListEl && isBackgroundRefresh){
+      convListEl.scrollTop = prevConvTop;
     }
   }
 
@@ -2092,6 +2156,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 
   function doLogout(reason){
     if(STATE.cancelDrag) STATE.cancelDrag();
+    document.body.classList.remove('kb-open');
     clearTimeout(STATE.pollTimer);
     clearInterval(STATE.tickTimer);
     releaseAudioPlayer();
@@ -2099,6 +2164,8 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     STATE.snap = null;
     STATE.pendingRefresh = false;
     STATE.lastBadgeSig = '';
+    STATE.syncFails = 0;
+    updateNetHealthUI();
     sessionStorage.removeItem('simdeck.token');
     localStorage.removeItem('simdeck.token');
     closeModal();
@@ -2444,6 +2511,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           setBtnLoading(btn);
           await api('POST', '/api/sms/send', { to, text });
           inp.value = '';
+          inp.style.height = '42px';
           delete STATE.smsDrafts[to];
           setBtnDone(btn);
           toast('短信已提交发送');
@@ -2830,6 +2898,8 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
       if(!STATE.composing) updateSMSListsInPlace();
     } else if(t.id === 'smsReplyInput'){
       if(STATE.selectedPeer) STATE.smsDrafts[STATE.selectedPeer] = t.value;
+      t.style.height = 'auto';
+      t.style.height = Math.min(110, Math.max(42, t.scrollHeight)) + 'px';
       updateSMSSegHint(t.value);
     } else if(t.id === 'dialNumberInput'){
       STATE.dialDraft = t.value;
@@ -2856,11 +2926,53 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 
   document.addEventListener('keydown', (e) => {
     if(e.target.id === 'tokenInput' && e.key === 'Enter' && !$('loginBtn').disabled){ doLogin(); }
+    if(e.target.id === 'renameInput' && e.key === 'Enter'){
+      e.preventDefault();
+      const saveBtn = document.querySelector('[data-action="submit-rename"]');
+      if(saveBtn && !saveBtn.disabled) saveBtn.click();
+    }
     if(e.target.id === 'smsReplyInput' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
       const sendBtn = document.querySelector('[data-action="send-reply"]');
       if(sendBtn && !sendBtn.disabled) sendBtn.click();
     }
+    if(e.target.id === 'newSmsBody' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
+      const b = document.querySelector('[data-action="submit-new-sms"]');
+      if(b && !b.disabled) b.click();
+    }
+    if(e.target.id === 'lpaInput' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
+      const b = document.querySelector('[data-action="submit-download"]');
+      if(b && !b.disabled) b.click();
+    }
     if(e.key === 'Escape' && !$('modalBackdrop').classList.contains('hidden')) closeModal();
+  });
+
+  // Mobile soft keyboard viewport fit (hides floating bottom pill while typing on iPhone)
+  function syncVisualViewport(){
+    if(window.visualViewport){
+      document.documentElement.style.setProperty('--vvh', Math.round(window.visualViewport.height) + 'px');
+    }
+  }
+  if(window.visualViewport){
+    syncVisualViewport();
+    window.visualViewport.addEventListener('resize', syncVisualViewport);
+  }
+  let kbTimer = null;
+  const isTextField = (el) => !!(el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox','radio','button','submit'].includes(el.type))));
+  document.addEventListener('focusin', (e) => {
+    if(window.innerWidth <= 767 && isTextField(e.target)){
+      clearTimeout(kbTimer);
+      document.body.classList.add('kb-open');
+      syncVisualViewport();
+    }
+  });
+  document.addEventListener('focusout', () => {
+    clearTimeout(kbTimer);
+    kbTimer = setTimeout(() => {
+      if(!isTextField(document.activeElement)){
+        document.body.classList.remove('kb-open');
+        syncVisualViewport();
+      }
+    }, 120);
   });
 
   document.addEventListener('visibilitychange', () => {

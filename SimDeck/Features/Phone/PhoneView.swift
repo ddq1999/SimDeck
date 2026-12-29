@@ -163,11 +163,19 @@ struct PhoneView: View {
             Spacer()
             SimDeckStatusPill(
                 title: voWiFiManager.isReady ? "已连接" : (voWiFiManager.isRunning ? "连接中" : "未连接"),
-                color: voWiFiManager.isReady ? .green : (voWiFiManager.isRunning ? .blue : .secondary)
+                color: voWiFiManager.isReady ? .green : (voWiFiManager.isRunning ? .blue : .secondary),
+                isPulsing: voWiFiManager.isRunning
             )
         }
         .padding(14)
         .simDeckCard()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !voWiFiManager.isReady && !voWiFiManager.isRunning {
+                SimDeckHaptics.selection()
+                container.selectedTab = .reader
+            }
+        }
     }
 
     private func incomingCallCard(caller: String) -> some View {
@@ -181,6 +189,7 @@ struct PhoneView: View {
                 .minimumScaleFactor(0.7)
             HStack(spacing: 24) {
                 Button {
+                    SimDeckHaptics.medium()
                     Task { await voWiFiManager.hangupCall() }
                 } label: {
                     Label("拒接", systemImage: "phone.down.fill")
@@ -192,6 +201,7 @@ struct PhoneView: View {
                 .tint(.red)
 
                 Button {
+                    SimDeckHaptics.success()
                     Task { await voWiFiManager.answerCall() }
                 } label: {
                     Label("接听", systemImage: "phone.fill")
@@ -215,7 +225,8 @@ struct PhoneView: View {
                         .fill(voWiFiManager.callState.isActive ? Color.green : Color.secondary)
                         .frame(width: 8, height: 8)
                     Text(activeCallSubtitle)
-                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .font(.subheadline.weight(.medium))
+                        .simDeckNumericFlow(value: activeCallSubtitle)
                         .foregroundStyle(.secondary)
                 }
                 Text(voWiFiManager.callState.remoteNumber)
@@ -249,6 +260,7 @@ struct PhoneView: View {
                     label: "静音",
                     active: voWiFiManager.isCallMuted
                 ) {
+                    SimDeckHaptics.light()
                     voWiFiManager.toggleMute()
                 }
 
@@ -257,7 +269,8 @@ struct PhoneView: View {
                     label: "按键",
                     active: showInCallDTMF
                 ) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    SimDeckHaptics.light()
+                    withAnimation(SimDeckMotion.springSoft) {
                         showInCallDTMF.toggle()
                     }
                 }
@@ -267,10 +280,12 @@ struct PhoneView: View {
                     label: "免提",
                     active: voWiFiManager.isCallSpeaker
                 ) {
+                    SimDeckHaptics.light()
                     voWiFiManager.toggleSpeaker()
                 }
 
                 Button {
+                    SimDeckHaptics.medium()
                     Task { await voWiFiManager.hangupCall() }
                 } label: {
                     VStack(spacing: 6) {
@@ -293,6 +308,7 @@ struct PhoneView: View {
             // Secondary row: local recording & live speech caption/translation
             HStack(spacing: 12) {
                 Button {
+                    SimDeckHaptics.medium()
                     if callRecorder.isRecording {
                         callRecorder.stopRecording(
                             finalTranscript: callTranslator.liveTranscript,
@@ -307,8 +323,9 @@ struct PhoneView: View {
                         Image(systemName: callRecorder.isRecording ? "stop.circle.fill" : "record.circle")
                         if callRecorder.isRecording {
                             let s = Int(callRecorder.recordingDuration)
-                            Text(String(format: "停止 %02d:%02d", s / 60, s % 60))
-                                .monospacedDigit()
+                            let recTime = String(format: "停止 %02d:%02d", s / 60, s % 60)
+                            Text(recTime)
+                                .simDeckNumericFlow(value: recTime)
                         } else {
                             Text("本地录音")
                         }
@@ -320,9 +337,10 @@ struct PhoneView: View {
                     .background(callRecorder.isRecording ? Color.red : Color.red.opacity(0.12))
                     .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SimDeckPressButtonStyle(scale: 0.95))
 
                 Button {
+                    SimDeckHaptics.light()
                     if callTranslator.isLiveActive {
                         callTranslator.stopLive()
                     } else {
@@ -340,7 +358,7 @@ struct PhoneView: View {
                     .background(callTranslator.isLiveActive ? Color.blue : Color.blue.opacity(0.12))
                     .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SimDeckPressButtonStyle(scale: 0.95))
             }
             .padding(.top, 2)
 
