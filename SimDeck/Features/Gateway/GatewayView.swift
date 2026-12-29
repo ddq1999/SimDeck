@@ -47,7 +47,9 @@ struct GatewayView: View {
                         Toggle("", isOn: Binding(
                             get: { localServer.isToggleOn },
                             set: { on in
-                                if on { localServer.start() } else { localServer.stop() }
+                                withAnimation(SimDeckMotion.springSoft) {
+                                    if on { localServer.start() } else { localServer.stop() }
+                                }
                             }
                         ))
                         .labelsHidden()
@@ -263,7 +265,6 @@ struct GatewayView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .animation(SimDeckMotion.springSoft, value: localServer.isRunning)
             .navigationTitle("网关")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

@@ -67,12 +67,13 @@ struct SimDeckGlassModifier: ViewModifier {
 struct SimDeckShimmerModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var active: Bool = true
-    @State private var phase: CGFloat = -1.2
+    @State private var phase: CGFloat = -0.85
 
     func body(content: Content) -> some View {
+        let shouldRun = active && !reduceMotion
         content
             .overlay {
-                if active && !reduceMotion {
+                if shouldRun {
                     GeometryReader { geo in
                         let w = max(geo.size.width, 40)
                         LinearGradient(
@@ -82,16 +83,22 @@ struct SimDeckShimmerModifier: ViewModifier {
                         )
                         .frame(width: w * 0.55)
                         .offset(x: phase * w)
-                        .onAppear {
-                            phase = -0.8
-                            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: false)) {
-                                phase = 1.4
-                            }
-                        }
                     }
                     .allowsHitTesting(false)
                     .clipped()
                 }
+            }
+            .task(id: shouldRun) {
+                phase = -0.85
+                guard shouldRun else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: false)) {
+                    phase = 1.4
+                }
+            }
+            .onDisappear {
+                phase = -0.85
             }
     }
 }
@@ -121,11 +128,17 @@ struct SimDeckSonarRing: View {
             .stroke(color.opacity(pulsing ? 0.0 : 0.55), lineWidth: 2)
             .frame(width: size, height: size)
             .scaleEffect(pulsing ? 1.65 : 0.92)
-            .onAppear {
+            .task(id: reduceMotion) {
+                pulsing = false
                 guard !reduceMotion else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
                 withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 1.5).repeatForever(autoreverses: false)) {
                     pulsing = true
                 }
+            }
+            .onDisappear {
+                pulsing = false
             }
             .allowsHitTesting(false)
     }
@@ -154,13 +167,14 @@ extension View {
 }
 
 struct SimDeckPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var scale: CGFloat = 0.94
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1.0)
             .opacity(configuration.isPressed ? 0.86 : 1.0)
-            .animation(SimDeckMotion.spring, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : SimDeckMotion.spring, value: configuration.isPressed)
     }
 }
 
@@ -239,6 +253,7 @@ struct SimDeckIconBadge: View {
 }
 
 struct SimDeckStatusPill: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let color: Color
     var showDot: Bool = true
@@ -265,7 +280,7 @@ struct SimDeckStatusPill: View {
         .padding(.vertical, 4)
         .background(color.opacity(0.12))
         .clipShape(Capsule())
-        .animation(SimDeckMotion.outExpo, value: title)
+        .animation(reduceMotion ? nil : SimDeckMotion.outExpo, value: title)
     }
 }
 

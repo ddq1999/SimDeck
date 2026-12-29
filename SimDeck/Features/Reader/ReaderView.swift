@@ -338,6 +338,7 @@ struct ReaderView: View {
                                     Text("EID \(showFullEID ? usbReader.euiccInfo.eid : usbReader.euiccInfo.maskedEID)")
                                         .font(.caption.monospaced())
                                         .lineLimit(showFullEID ? 2 : 1)
+                                        .minimumScaleFactor(0.82)
                                     Image(systemName: showFullEID ? "eye.slash" : "eye")
                                         .font(.caption2)
                                 }
@@ -345,6 +346,7 @@ struct ReaderView: View {
                             }
                             .buttonStyle(.plain)
                             SimDeckCopyButton(textToCopy: usbReader.euiccInfo.eid)
+                                .fixedSize()
                         }
                     } else if let fallback = usbReader.fallbackICCID, !fallback.isEmpty {
                         Text("ICCID \(fallback)")
@@ -439,7 +441,7 @@ struct ReaderView: View {
                                 Capsule()
                                     .fill(barColor.gradient)
                                     .frame(width: geo.size.width * freeRatio)
-                                    .simDeckShimmer(active: true)
+                                    .simDeckShimmer(active: usbReader.isBusy)
                                     .clipShape(Capsule())
                                     .animation(SimDeckMotion.outExpo, value: freeRatio)
                             }
@@ -701,17 +703,21 @@ struct ReaderView: View {
             if isReady {
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
                     let uptime = voDiag.formattedUptime(at: ctx.date)
-                    HStack(spacing: 10) {
-                        HStack(spacing: 3) {
-                            Text("Wi-Fi 接入 · 已连续注册")
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Text("已注册")
+                                .lineLimit(1)
                             Text(uptime)
                                 .simDeckNumericFlow(value: uptime)
-                            Text("· 重连 \(voDiag.reconnectCount) 次")
+                                .fixedSize()
+                                .layoutPriority(2)
+                            Text("· 重连 \(voDiag.reconnectCount)")
                                 .simDeckNumericFlow(value: voDiag.reconnectCount)
+                                .lineLimit(1)
                         }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         Spacer(minLength: 4)
                         HStack(spacing: 6) {
                             Label("语音", systemImage: "phone.fill")
@@ -721,6 +727,7 @@ struct ReaderView: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.green)
                         }
+                        .fixedSize()
                     }
                     .padding(.top, 2)
                 }

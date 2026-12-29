@@ -39,6 +39,7 @@ enum LocalGatewayWebConsole {
   --shadow:0 1px 2px rgba(15,23,42,.04);
   --shadow-lg:0 12px 32px rgba(15,23,42,.11);
   --glass:rgba(255,255,255,.78);
+  --modal-bg:rgba(255,255,255,.95);
   --glass-rim-top:rgba(255,255,255,.88);
   --glass-rim-bot:rgba(15,23,42,.06);
   --glass-sheen:rgba(255,255,255,.55);
@@ -76,6 +77,7 @@ html[data-theme="dark"]{
   --shadow:0 1px 3px rgba(0,0,0,.30);
   --shadow-lg:0 16px 40px rgba(0,0,0,.58);
   --glass:rgba(21,24,33,.76);
+  --modal-bg:rgba(21,24,33,.95);
   --glass-rim-top:rgba(255,255,255,.16);
   --glass-rim-bot:rgba(0,0,0,.35);
   --glass-sheen:rgba(255,255,255,.13);
@@ -141,16 +143,6 @@ html[data-theme="dark"] .ambient-orb{opacity:.095}
 .btn:hover{background:var(--surface-2);border-color:var(--border-strong)}
 .btn:active{transform:scale(.965)}
 .btn:disabled{opacity:.52;cursor:not-allowed;transform:none}
-.btn.is-loading,.btn.is-done{opacity:1;pointer-events:none}
-.btn.is-done{border-color:rgba(22,163,74,.38);background:var(--green-soft);color:var(--green-text)}
-.btn-primary.is-done{background:var(--green);border-color:var(--green);color:#fff}
-.btn-spin-wrap,.btn-done-wrap{display:inline-flex;align-items:center;justify-content:center;height:16px}
-.btn-spinner{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:btnSpin .65s linear infinite}
-@keyframes btnSpin{to{transform:rotate(360deg)}}
-.btn-check-svg{animation:checkPop .34s var(--ease-spring) both}
-.btn-check-svg polyline{stroke-dasharray:28;stroke-dashoffset:28;animation:checkDraw .28s var(--ease-out-expo) .05s forwards}
-@keyframes checkPop{from{transform:scale(.55);opacity:0}to{transform:scale(1);opacity:1}}
-@keyframes checkDraw{to{stroke-dashoffset:0}}
 .btn-primary{background:var(--ink);border-color:var(--ink);color:var(--ink-text);font-weight:600}
 .btn-primary:hover{opacity:.9;background:var(--ink);border-color:var(--ink)}
 .btn-soft{background:var(--accent-soft);border-color:transparent;color:var(--accent-text);font-weight:600}
@@ -160,6 +152,16 @@ html[data-theme="dark"] .ambient-orb{opacity:.095}
 .btn-danger{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
 .btn-danger-soft{background:transparent;border-color:var(--border);color:var(--red)}
 .btn-danger-soft:hover{background:var(--red-soft);border-color:transparent}
+.btn.is-loading,.btn.is-done{opacity:1;pointer-events:none}
+.btn.is-done,.btn.is-done:hover{border-color:rgba(22,163,74,.38);background:var(--green-soft);color:var(--green-text)}
+.btn-primary.is-done,.btn-primary.is-done:hover{background:var(--green);border-color:var(--green);color:#fff;opacity:1}
+.btn-spin-wrap,.btn-done-wrap{display:inline-flex;align-items:center;justify-content:center;height:16px}
+.btn-spinner{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:btnSpin .65s linear infinite}
+@keyframes btnSpin{to{transform:rotate(360deg)}}
+.btn-check-svg{animation:checkPop .34s var(--ease-spring) both}
+.btn-check-svg polyline{stroke-dasharray:28;stroke-dashoffset:28;animation:checkDraw .28s var(--ease-out-expo) .05s forwards}
+@keyframes checkPop{from{transform:scale(.55);opacity:0}to{transform:scale(1);opacity:1}}
+@keyframes checkDraw{to{stroke-dashoffset:0}}
 .btn-sm{padding:6px 11px;font-size:12.5px;border-radius:8px}
 .btn-xs{padding:4px 9px;font-size:12px;border-radius:7px}
 .btn-icon{width:34px;height:34px;padding:0;border-radius:9px;color:var(--text-2)}
@@ -252,12 +254,12 @@ html[data-theme="dark"] .ambient-orb{opacity:.095}
 .cap-ok{color:var(--green-text);font-weight:600}
 .cap-no{color:var(--muted)}
 
-/* NumberFlow Rolling Digits */
-.nf{display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;line-height:1.15;vertical-align:baseline}
-.nf-col{display:inline-block;height:1.15em;overflow:hidden;position:relative}
+/* NumberFlow Rolling Digits (fixed em geometry prevents WebKit subpixel clipping) */
+.nf{display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;line-height:1.2;vertical-align:baseline}
+.nf-col{display:inline-block;height:1.2em;overflow:hidden;position:relative;contain:layout paint}
 .nf-strip{display:flex;flex-direction:column;will-change:transform;transition:transform .5s var(--ease-out-expo)}
-.nf-strip>span{display:block;height:1.15em;line-height:1.15em;text-align:center}
-.nf-char{display:inline-block;height:1.15em;line-height:1.15em;white-space:pre}
+.nf-strip>span{display:block;flex:0 0 1.2em;height:1.2em;line-height:1.2em;text-align:center}
+.nf-char{display:inline-block;height:1.2em;line-height:1.2em;white-space:pre}
 
 /* KV Rows & Shimmer Storage Bar */
 .kv{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7.5px 0;border-bottom:1px solid var(--border);font-size:13px}
@@ -353,10 +355,11 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 /* Logs Terminal */
 .terminal{background:var(--term-bg);color:var(--term-text);border-radius:11px;padding:13px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.55;max-height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 
-/* Modal (Motion Spring Enter/Exit + Liquid Glass Surface) */
+/* Modal (Motion Spring Enter/Exit + High-Contrast Specular Rim Surface) */
 .modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.38);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;opacity:0;transition:opacity .22s var(--ease-out-expo)}
 .modal-backdrop.open{opacity:1}
-.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;border:1px solid var(--border);border-radius:20px;padding:20px;transform:translateY(14px) scale(.96);opacity:0;transition:transform .34s var(--ease-out-expo),opacity .22s var(--ease-out-expo)}
+.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;background:var(--modal-bg);backdrop-filter:none;-webkit-backdrop-filter:none;border:1px solid var(--border);border-radius:20px;padding:20px;box-shadow:var(--shadow-lg),inset 0 1px 0 var(--glass-rim-top);transform:translateY(14px) scale(.96);opacity:0;transition:transform .34s var(--ease-out-expo),opacity .22s var(--ease-out-expo)}
+.modal.lg-glass::before{display:none}
 .modal>*{position:relative;z-index:1}
 .modal-backdrop.open .modal{transform:none;opacity:1}
 .modal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
@@ -639,6 +642,8 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     nfCache: {},
     esimOrder: loadSavedOrder(),
     isDragging: false,
+    cancelDrag: null,
+    lastBadgeSig: '',
     segFrom: {}
   };
 
@@ -746,7 +751,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
       const ch = s[i];
       if(ch >= '0' && ch <= '9'){
         const d = ch.charCodeAt(0) - 48;
-        out += '<span class="nf-col"><span class="nf-strip" data-d="' + d + '" style="transform:translateY(-' + (d * 10) + '%)">' + NF_DIGITS + '</span></span>';
+        out += '<span class="nf-col"><span class="nf-strip" data-d="' + d + '" style="transform:translateY(-' + (d * 1.2).toFixed(2) + 'em)">' + NF_DIGITS + '</span></span>';
       } else {
         out += '<span class="nf-char">' + esc(ch) + '</span>';
       }
@@ -783,7 +788,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
             const d = ch.charCodeAt(0) - 48;
             if(strip.getAttribute('data-d') !== String(d)){
               strip.setAttribute('data-d', String(d));
-              strip.style.transform = 'translateY(-' + (d * 10) + '%)';
+              strip.style.transform = 'translateY(-' + (d * 1.2).toFixed(2) + 'em)';
             }
           }
         }
@@ -861,16 +866,22 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     if(!active || !active.offsetWidth) return;
     STATE.segFrom[segId] = { x: active.offsetLeft, y: active.offsetTop, w: active.offsetWidth, h: active.offsetHeight };
   }
-  function syncAllIndicators(instant){
+  function syncNavIndicators(instant){
     syncIndicator($('pcNav'), '.nav-item.active', 'nav-ind', instant);
     syncIndicator($('ipadNav'), '.tab-chip.active', 'chip-ind', instant);
     syncIndicator($('mobileNav'), '.mnav-btn.active', 'mnav-ind', instant);
+  }
+  function syncSegIndicators(instant){
     document.querySelectorAll('#mainContent .seg-tabs').forEach(seg => {
       const id = seg.getAttribute('data-seg-id') || '';
       const from = id ? STATE.segFrom[id] : null;
       if(id && from) delete STATE.segFrom[id];
       syncIndicator(seg, '.seg-btn.active', 'seg-ind', instant && !from, from);
     });
+  }
+  function syncAllIndicators(instant){
+    syncNavIndicators(instant);
+    syncSegIndicators(instant);
   }
   function flipCapture(elements){
     const map = new Map();
@@ -1047,16 +1058,18 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
   }
 
   async function fetchSnapshot(silent){
-    if(!STATE.token) return;
+    if(!STATE.token) return false;
     if(STATE.inFlight){
       STATE.pendingRefresh = true;
-      return;
+      return true;
     }
     STATE.inFlight = true;
+    let ok = false;
     try{
       const data = await api('GET', '/api/snapshot');
       STATE.snap = data;
       STATE.lastSyncAt = Date.now();
+      ok = true;
       updateChrome();
       const skipConfig = STATE.tab === 'config' && STATE.configDirty;
       const skipAudio = STATE.tab === 'calls' && STATE.callsSubTab === 'recordings' && isAudioPlaying();
@@ -1067,12 +1080,12 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     }catch(err){
       if(err.status === 401){
         doLogout(err.message);
-        return;
+        return false;
       }
       if(err.status === 429){
         clearTimeout(STATE.pollTimer);
         if(!silent) toast(err.message || '请求过于频繁，请稍后重试');
-        return;
+        return false;
       }
       if(!silent) toast(err.message || '同步失败');
       scheduleNextPoll(true);
@@ -1083,6 +1096,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
         fetchSnapshot(true);
       }
     }
+    return ok;
   }
 
   function scheduleNextPoll(wasError){
@@ -1137,6 +1151,11 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     setBadge('navNotifBadge', notif);
     if($('mSmsDot')) $('mSmsDot').classList.toggle('hidden', unread <= 0);
     if($('mNotifDot')) $('mNotifDot').classList.toggle('hidden', notif <= 0);
+    const badgeSig = unread + ':' + notif;
+    if(STATE.lastBadgeSig && STATE.lastBadgeSig !== badgeSig){
+      syncNavIndicators(true);
+    }
+    STATE.lastBadgeSig = badgeSig;
   }
 
   function setBadge(id, count){
@@ -1151,6 +1170,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
   }
 
   function setTab(tab){
+    if(STATE.cancelDrag) STATE.cancelDrag();
     if(STATE.tab === 'calls' && tab !== 'calls') releaseAudioPlayer();
     STATE.tab = tab;
     STATE.configDirty = false;
@@ -1160,7 +1180,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     if($('mMoreBtn')){
       $('mMoreBtn').classList.toggle('active', tab === 'config' || tab === 'automation');
     }
-    syncAllIndicators(false);
+    syncNavIndicators(false);
     renderTab(false);
   }
 
@@ -1216,7 +1236,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     }
 
     flushNumberFlow();
-    syncAllIndicators(isBackgroundRefresh || tabChanged);
+    syncSegIndicators(isBackgroundRefresh || tabChanged);
 
     if($('smsReplyInput') && STATE.selectedPeer){
       const draft = STATE.smsDrafts[STATE.selectedPeer] || '';
@@ -2071,12 +2091,14 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
   }
 
   function doLogout(reason){
+    if(STATE.cancelDrag) STATE.cancelDrag();
     clearTimeout(STATE.pollTimer);
     clearInterval(STATE.tickTimer);
     releaseAudioPlayer();
     STATE.token = '';
     STATE.snap = null;
     STATE.pendingRefresh = false;
+    STATE.lastBadgeSig = '';
     sessionStorage.removeItem('simdeck.token');
     localStorage.removeItem('simdeck.token');
     closeModal();
@@ -2108,13 +2130,18 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
             renderTab(false);
           }
           break;
-        case 'refresh-now':
+        case 'refresh-now': {
           managedBtn = true;
           setBtnLoading(btn);
-          await fetchSnapshot(false);
-          setBtnDone(btn);
-          toast('已刷新最新状态');
+          const ok = await fetchSnapshot(false);
+          if(ok){
+            setBtnDone(btn);
+            toast('已刷新最新状态');
+          } else {
+            resetBtn(btn);
+          }
           break;
+        }
         case 'copy': {
           const val = btn.getAttribute('data-val') || '';
           const ok = await copyText(val);
@@ -2170,7 +2197,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           await api('POST', '/api/diagnostics/reset');
           setBtnDone(btn);
           toast('已重置诊断统计');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
 
         case 'prof-switch': {
@@ -2182,7 +2209,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           await api('POST', '/api/profiles/switch', { iccid, auto_vowifi: autoVo });
           setBtnDone(btn);
           toast('切卡完成');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
         }
         case 'prof-disable':
@@ -2191,7 +2218,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           await api('POST', '/api/profiles/disable', { iccid: btn.getAttribute('data-iccid') });
           setBtnDone(btn);
           toast('已停用该 Profile');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
         case 'open-download': openDownloadModal(); break;
         case 'submit-download': {
@@ -2379,7 +2406,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           captureSegRect('sms');
           STATE.smsFilter = btn.getAttribute('data-val') || 'all';
           renderSMS(false);
-          syncAllIndicators(false);
+          syncSegIndicators(false);
           break;
         case 'select-peer':
           if($('smsReplyInput') && STATE.selectedPeer){
@@ -2388,7 +2415,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           STATE.selectedPeer = btn.getAttribute('data-peer') || '';
           STATE.mobileThreadOpen = true;
           renderSMS(false);
-          syncAllIndicators(true);
+          syncSegIndicators(true);
           if($('smsReplyInput')){
             const d = STATE.smsDrafts[STATE.selectedPeer] || '';
             $('smsReplyInput').value = d;
@@ -2398,7 +2425,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
         case 'sms-back':
           STATE.mobileThreadOpen = false;
           renderSMS(false);
-          syncAllIndicators(true);
+          syncSegIndicators(true);
           break;
         case 'sms-mark-read':
           managedBtn = true;
@@ -2406,7 +2433,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           await api('POST', '/api/sms/mark-read');
           setBtnDone(btn);
           toast('已全部标为已读');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
         case 'send-reply': {
           const inp = $('smsReplyInput');
@@ -2420,7 +2447,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           delete STATE.smsDrafts[to];
           setBtnDone(btn);
           toast('短信已提交发送');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
         }
         case 'open-new-sms': openNewSMSModal(); break;
@@ -2443,7 +2470,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           releaseAudioPlayer();
           STATE.callsSubTab = btn.getAttribute('data-val') || 'history';
           renderCalls();
-          syncAllIndicators(false);
+          syncSegIndicators(false);
           break;
         case 'call-dial': {
           const num = ($('dialNumberInput').value || '').trim();
@@ -2546,7 +2573,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           STATE.configDirty = false;
           setBtnDone(btn);
           toast('当前卡策略已保存');
-          setTimeout(() => fetchSnapshot(true), 450);
+          setTimeout(() => fetchSnapshot(true), 680);
           break;
         }
 
@@ -2580,7 +2607,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           const res = await api('POST', '/api/patrol/start');
           setBtnDone(btn);
           toast(res.message || '已启动多卡巡检');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
         }
         case 'patrol-stop':
@@ -2589,13 +2616,13 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
           await api('POST', '/api/patrol/stop');
           setBtnDone(btn);
           toast('已停止巡检');
-          setTimeout(() => fetchSnapshot(true), 320);
+          setTimeout(() => fetchSnapshot(true), 620);
           break;
         case 'log-src':
           captureSegRect('logs');
           STATE.logSource = btn.getAttribute('data-val') || 'vowifi';
           renderAutomation(false);
-          syncAllIndicators(false);
+          syncSegIndicators(false);
           break;
         case 'copy-logs': {
           const term = $('logTerm');
@@ -2642,6 +2669,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 
   // dnd kit inspired vertical pointer sortable with DragOverlay + closestCenter + FLIP settle
   document.addEventListener('pointerdown', (e) => {
+    if(STATE.isDragging) return;
     const handle = e.target && e.target.closest ? e.target.closest('.drag-handle') : null;
     if(!handle) return;
     if(e.pointerType === 'mouse' && e.button !== 0) return;
@@ -2652,12 +2680,14 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     if(allRows.length <= 1) return;
 
     e.preventDefault();
-    try{ handle.setPointerCapture(e.pointerId); }catch(_){}
+    const dragPointerId = e.pointerId;
+    try{ handle.setPointerCapture(dragPointerId); }catch(_){}
     STATE.isDragging = true;
     const startOrder = allRows.map(el => el.getAttribute('data-iccid') || '').join(',');
     const originRect = row.getBoundingClientRect();
     const startY = e.clientY;
     let curDY = 0;
+    let settled = false;
 
     const overlay = row.cloneNode(true);
     overlay.classList.add('drag-overlay');
@@ -2670,7 +2700,25 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
     list.classList.add('is-dragging-list');
     row.classList.add('is-drag-ghost');
 
+    const cleanupDOM = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      try{ handle.releasePointerCapture(dragPointerId); }catch(_){}
+      if(overlay.parentNode) overlay.remove();
+      row.classList.remove('is-drag-ghost');
+      list.classList.remove('is-dragging-list');
+      STATE.isDragging = false;
+      STATE.cancelDrag = null;
+    };
+
+    STATE.cancelDrag = () => {
+      settled = true;
+      cleanupDOM();
+    };
+
     const onMove = (ev) => {
+      if(ev.pointerId !== dragPointerId || settled) return;
       ev.preventDefault();
       curDY = ev.clientY - startY;
       overlay.style.transform = 'translate3d(0,' + curDY.toFixed(1) + 'px,0) scale(1.018)';
@@ -2694,20 +2742,26 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
       }
     };
 
-    const finishDrag = () => {
+    const finishDrag = (ev) => {
+      if(ev && ev.pointerId !== dragPointerId) return;
+      if(settled) return;
+      settled = true;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
+      try{ handle.releasePointerCapture(dragPointerId); }catch(_){}
 
       const finalRect = row.getBoundingClientRect();
       const targetDY = finalRect.top - originRect.top;
       const fromDY = curDY;
 
       const commit = () => {
-        overlay.remove();
+        if(overlay.parentNode) overlay.remove();
         row.classList.remove('is-drag-ghost');
         list.classList.remove('is-dragging-list');
         STATE.isDragging = false;
+        STATE.cancelDrag = null;
+        if(!document.body.contains(list)) return;
         const nextOrder = Array.from(list.querySelectorAll('.prof-row'))
           .map(el => el.getAttribute('data-iccid') || '')
           .filter(Boolean);
@@ -2725,6 +2779,7 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
       const startTime = performance.now();
       const dur = 230;
       const step = (now) => {
+        if(!overlay.parentNode){ STATE.isDragging = false; STATE.cancelDrag = null; return; }
         const p = Math.min(1, (now - startTime) / dur);
         const eased = EASE_SPRING_SOFT(p);
         const y = fromDY + (targetDY - fromDY) * eased;

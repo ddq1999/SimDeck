@@ -183,7 +183,9 @@ struct CardsListView: View {
             }
             .onChange(of: orgStore.allAvailableGroups) { _, newGroups in
                 if !activeGroup.isEmpty && !newGroups.contains(activeGroup) {
-                    activeGroup = ""
+                    withAnimation(SimDeckMotion.springSoft) {
+                        activeGroup = ""
+                    }
                 }
             }
             .searchable(text: $searchText, prompt: "搜索名称、运营商、国家、ICCID 或号码")
@@ -289,9 +291,6 @@ struct CardsListView: View {
                                     .contextMenu { cardContextMenu(for: card) }
                                 }
                             }
-                            .animation(SimDeckMotion.springSoft, value: activeFilter)
-                            .animation(SimDeckMotion.springSoft, value: activeGroup)
-                            .animation(SimDeckMotion.springSoft, value: sortOption)
                         }
 
                         recentActivityCard
