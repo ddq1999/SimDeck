@@ -100,6 +100,46 @@ struct AppIconOption: Identifiable, Equatable {
             styleBadge: "赛璐璐"
         ),
         AppIconOption(
+            id: "impressionistsea",
+            alternateIconName: "AppIconImpressionistSea",
+            previewAssetName: "icon_preview_impressionist_sea",
+            title: "印象派海光",
+            subtitle: "厚涂油画海天光影与跨洋金色声波",
+            styleBadge: "印象派"
+        ),
+        AppIconOption(
+            id: "starryvortex",
+            alternateIconName: "AppIconStarryVortex",
+            previewAssetName: "icon_preview_starry_vortex",
+            title: "星夜涡旋",
+            subtitle: "后印象派梵高旋涡笔触与璀璨电波环",
+            styleBadge: "后印象"
+        ),
+        AppIconOption(
+            id: "pointillistdeck",
+            alternateIconName: "AppIconPointillistDeck",
+            previewAssetName: "icon_preview_pointillist_deck",
+            title: "点彩叠阵",
+            subtitle: "修拉分色点彩三层悬浮卡阵与彩虹电波",
+            styleBadge: "点彩"
+        ),
+        AppIconOption(
+            id: "moonlitportal",
+            alternateIconName: "AppIconMoonlitPortal",
+            previewAssetName: "icon_preview_moonlit_portal",
+            title: "皎月拱门",
+            subtitle: "浪漫主义月夜静湖石拱与私有安全网关",
+            styleBadge: "浪漫"
+        ),
+        AppIconOption(
+            id: "rothkostack",
+            alternateIconName: "AppIconRothkoStack",
+            previewAssetName: "icon_preview_rothko_stack",
+            title: "罗斯科色域",
+            subtitle: "三块呼吸感发光色幕提纯极简叠层意象",
+            styleBadge: "抽象"
+        ),
+        AppIconOption(
             id: "ceramic",
             alternateIconName: "AppIconCeramic",
             previewAssetName: "icon_preview_ceramic",
