@@ -35,11 +35,41 @@ final class IKEv2Session {
     private let identity: USIMIdentity
     private let customIMEI: String
     private let apn: String
+    private let socks5Proxy: SOCKS5ProxyConfig?
     private let log: LogHandler
     private let usimAuth: USIMAuthProvider
 
     private var connection: NWConnection?
+    private var socks5Client: SOCKS5UDPClient?
     private let queue = DispatchQueue(label: "com.example.simdeck.ikev2session")
+
+    private var hasActiveTransport: Bool {
+        socks5Client != nil || connection != nil
+    }
+
+    private func sendDatagram(_ data: Data, completion: @escaping @Sendable (Error?) -> Void) {
+        if let s5 = socks5Client {
+            s5.send(data, completion: completion)
+        } else if let conn = connection {
+            conn.send(content: data, completion: .contentProcessed { err in
+                completion(err)
+            })
+        } else {
+            completion(IKEv2SessionError.invalidResponse("UDP 通道已关闭"))
+        }
+    }
+
+    private func receiveDatagram(completion: @escaping @Sendable (Data?, Error?) -> Void) {
+        if let s5 = socks5Client {
+            s5.receiveMessage(completion: completion)
+        } else if let conn = connection {
+            conn.receiveMessage { data, _, _, err in
+                completion(data, err)
+            }
+        } else {
+            completion(nil, IKEv2SessionError.invalidResponse("UDP 通道已关闭"))
+        }
+    }
 
     private var spiI = Data()
     private var spiR = Data(repeating: 0, count: 8)
@@ -80,15 +110,15 @@ final class IKEv2Session {
         if let handler, !pending.isEmpty {
             for pkt in pending { handler(pkt) }
         }
-        if let conn = self.connection, handler != nil {
-            ensureESPPump(conn: conn)
+        if hasActiveTransport, handler != nil {
+            ensureESPPump()
         }
     }
 
     /// Sends an RFC 3948 NAT-T keepalive packet (single byte 0xFF) over UDP/4500.
     func sendNATKeepalive() {
-        guard port == 4500, let conn = self.connection else { return }
-        conn.send(content: Data([0xFF]), completion: .contentProcessed { _ in })
+        guard port == 4500, hasActiveTransport else { return }
+        sendDatagram(Data([0xFF])) { _ in }
     }
 
     init(
@@ -97,6 +127,7 @@ final class IKEv2Session {
         identity: USIMIdentity,
         customIMEI: String = "",
         apn: String = "ims",
+        socks5Proxy: SOCKS5ProxyConfig? = nil,
         usimAuth: @escaping USIMAuthProvider,
         log: @escaping LogHandler
     ) {
@@ -106,6 +137,7 @@ final class IKEv2Session {
         self.customIMEI = customIMEI.filter(\.isNumber)
         let cleanAPN = apn.trimmingCharacters(in: .whitespacesAndNewlines)
         self.apn = cleanAPN.isEmpty ? "ims" : cleanAPN
+        self.socks5Proxy = socks5Proxy
         self.usimAuth = usimAuth
         self.log = log
     }
@@ -115,10 +147,25 @@ final class IKEv2Session {
             throw IKEv2SessionError.invalidResponse("无效端口 \(port)")
         }
 
-        var conn = NWConnection(host: NWEndpoint.Host(serverIP), port: nwPort, using: .udp)
-        self.connection = conn
-
-        try await waitReady(conn: conn)
+        if let proxy = socks5Proxy, proxy.isValid {
+            log("🔀 正在通过按卡 SOCKS5 代理 \(proxy.trimmedHost):\(proxy.port) 建立 UDP Associate…")
+            let s5 = SOCKS5UDPClient()
+            self.socks5Client = s5
+            s5.setControlClosedHandler { [weak self] reason in
+                guard let self else { return }
+                self.espLock.lock()
+                let cb = self.onConnectionClosed
+                self.onConnectionClosed = nil
+                self.espLock.unlock()
+                cb?(reason)
+            }
+            let relay = try await s5.connect(proxy: proxy, targetHost: serverIP, targetPort: port, queue: queue)
+            log("   ✅ SOCKS5 UDP 中继就绪 (\(relay.relayHost):\(relay.relayPort)) → 目标 \(serverIP):\(port)")
+        } else {
+            let conn = NWConnection(host: NWEndpoint.Host(serverIP), port: nwPort, using: .udp)
+            self.connection = conn
+            try await waitReady(conn: conn)
+        }
 
         // 1. IKE_SA_INIT with ECP-256 (DH Group 19)
         spiI = randomBytes(8)
@@ -132,7 +179,7 @@ final class IKEv2Session {
         initRequestBytes = saInitPacket
         log("→ 发送 IKE_SA_INIT (宽套件: CBC + AES-GCM-16 + SHA256/384/SHA1 + DH 19/20/14/5/2) 至 \(serverIP):\(port)")
 
-        let saInitResp = try await exchange(conn: conn, packet: wrapNATT(saInitPacket), label: "IKE_SA_INIT")
+        let saInitResp = try await exchange(packet: wrapNATT(saInitPacket), label: "IKE_SA_INIT")
         initResponseBytes = saInitResp
 
         guard saInitResp.count >= 28 else {
@@ -160,17 +207,20 @@ final class IKEv2Session {
                let targetHost = parseRedirectHost(notifyBody: redirNotify.body) {
                 redirectCount += 1
                 log("↪️ ePDG 下发 REDIRECT (16406) → 自动跳转到 \(targetHost):\(port)…")
-                conn.cancel()
-                let nextConn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: .udp)
-                self.connection = nextConn
-                conn = nextConn
-                try await waitReady(conn: conn)
+                if let s5 = self.socks5Client {
+                    s5.updateTarget(host: targetHost, port: port)
+                } else {
+                    self.connection?.cancel()
+                    let nextConn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: .udp)
+                    self.connection = nextConn
+                    try await waitReady(conn: nextConn)
+                }
                 activeCookie = nil
                 spiI = randomBytes(8)
                 nonceI = randomBytes(32)
                 let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: nil)
                 initRequestBytes = retryPkt
-                finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(REDIRECT)")
+                finalSAInitResp = try await exchange(packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(REDIRECT)")
                 initResponseBytes = finalSAInitResp
                 if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                 payloads = parsePayloads(from: finalSAInitResp)
@@ -185,7 +235,7 @@ final class IKEv2Session {
                     log("ℹ️ ePDG 要求携带 COOKIE (16390, \(cookieVal.count)B)，自动重发 IKE_SA_INIT…")
                     let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: activeCookie)
                     initRequestBytes = retryPkt
-                    finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(COOKIE)")
+                    finalSAInitResp = try await exchange(packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(COOKIE)")
                     initResponseBytes = finalSAInitResp
                     if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                     payloads = parsePayloads(from: finalSAInitResp)
@@ -215,7 +265,7 @@ final class IKEv2Session {
                 let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: activeCookie)
                 initRequestBytes = retryPkt
                 log("→ 自动重试 IKE_SA_INIT (DH Group \(wantedDH))…")
-                finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH\(wantedDH))")
+                finalSAInitResp = try await exchange(packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH\(wantedDH))")
                 initResponseBytes = finalSAInitResp
                 if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                 payloads = parsePayloads(from: finalSAInitResp)
@@ -293,7 +343,7 @@ final class IKEv2Session {
             auth1Inner.append((41, devIdNotify))
             log("   附带 DEVICE_IDENTITY (IMEI …\(customIMEI.suffix(4)))")
         }
-        var respPayloads = try await sendEncryptedIKEAuth(conn: conn, keys: derived, inner: auth1Inner, label: "IKE_AUTH #1")
+        var respPayloads = try await sendEncryptedIKEAuth(keys: derived, inner: auth1Inner, label: "IKE_AUTH #1")
 
         // 3. EAP-AKA / EAP-AKA' challenge loop
         var akaKeys: EAPAKACrypto?
@@ -342,7 +392,6 @@ final class IKEv2Session {
                 idResp.append(contentsOf: [UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF), 1])
                 idResp.append(Data(nai.utf8))
                 respPayloads = try await sendEncryptedIKEAuth(
-                    conn: conn,
                     keys: derived,
                     inner: [(48, idResp)],
                     label: "IKE_AUTH #\(authLoop + 1) (EAP-Identity)"
@@ -367,7 +416,6 @@ final class IKEv2Session {
                 usedEAPIdentity = activeEAPIdentity
                 let idResp = buildAKAIdentityResponse(eapId: eapId, eapType: eapType, identity: activeEAPIdentity)
                 respPayloads = try await sendEncryptedIKEAuth(
-                    conn: conn,
                     keys: derived,
                     inner: [(48, idResp)],
                     label: "IKE_AUTH #\(authLoop + 1) (\(protoLabel)-Identity Resp)"
@@ -425,7 +473,6 @@ final class IKEv2Session {
                         log("   回传 AT_CHECKCODE (134)")
                     }
                     respPayloads = try await sendEncryptedIKEAuth(
-                        conn: conn,
                         keys: derived,
                         inner: [(48, eapResp)],
                         label: "IKE_AUTH #\(authLoop + 1) (\(protoLabel)-Challenge Resp)"
@@ -434,7 +481,6 @@ final class IKEv2Session {
                     log("ℹ️ USIM SQN 不同步，发送 \(protoLabel)-Synchronization-Failure (AUTS)…")
                     let syncResp = buildAKASyncFailure(eapId: eapId, eapType: eapType, auts: auts)
                     respPayloads = try await sendEncryptedIKEAuth(
-                        conn: conn,
                         keys: derived,
                         inner: [(48, syncResp)],
                         label: "IKE_AUTH #\(authLoop + 1) (\(protoLabel)-SyncFail)"
@@ -461,7 +507,6 @@ final class IKEv2Session {
         // 4. Final IKE_AUTH with AUTH payload derived from MSK[0..<32]
         let authPayload = computeEAPAuthPayload(msk: lastMSK, skPi: derived.skPi, idiBody: lastIDiBody)
         let finalResp = try await sendEncryptedIKEAuth(
-            conn: conn,
             keys: derived,
             inner: [(39, authPayload)],
             label: "IKE_AUTH (Final AUTH)"
@@ -555,31 +600,31 @@ final class IKEv2Session {
     }
 
     func sendESPPackets(tunnel: UserspaceESPTunnel, ipPackets: [Data], nextHeader: UInt8 = 4, label: String) async throws {
-        guard let conn = self.connection else {
+        guard hasActiveTransport else {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
         }
         for (i, pkt) in ipPackets.enumerated() {
             let espOut = try tunnel.encapsulate(ipPacket: pkt, nextHeader: nextHeader)
             log("   [ESP TX \(i + 1)/\(ipPackets.count)] \(label) raw=\(pkt.count)B esp=\(espOut.count)B nh=\(nextHeader)")
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                conn.send(content: espOut, completion: .contentProcessed { err in
+                self.sendDatagram(espOut) { err in
                     if let err { cont.resume(throwing: err) }
                     else { cont.resume() }
-                })
+                }
             }
         }
     }
 
     /// Low-overhead, non-logging ESP sender for real-time RTP media frames (50 pkt/s).
     func sendESPDatagramQuiet(tunnel: UserspaceESPTunnel, ipPacket: Data, nextHeader: UInt8) {
-        guard let conn = self.connection,
+        guard hasActiveTransport,
               let espOut = try? tunnel.encapsulate(ipPacket: ipPacket, nextHeader: nextHeader) else {
             return
         }
-        conn.send(content: espOut, completion: .contentProcessed { _ in })
+        sendDatagram(espOut) { _ in }
     }
 
-    private func ensureESPPump(conn: NWConnection) {
+    private func ensureESPPump() {
         espLock.lock()
         let already = espPumpStarted
         espPumpStarted = true
@@ -587,7 +632,7 @@ final class IKEv2Session {
         guard !already else { return }
 
         @Sendable func pumpNext() {
-            conn.receiveMessage { [weak self] data, _, _, recvErr in
+            self.receiveDatagram { [weak self] data, recvErr in
                 guard let self else { return }
                 if let recvErr {
                     self.log("   [ESP RX err] \(recvErr.localizedDescription)")
@@ -610,7 +655,7 @@ final class IKEv2Session {
                 if data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0]) {
                     let ike = data.subdata(in: 4..<data.count)
                     if ike.count >= 28 {
-                        self.handleInboundIKEControl(conn: conn, ikePacket: ike)
+                        self.handleInboundIKEControl(ikePacket: ike)
                     }
                     pumpNext()
                     return
@@ -641,10 +686,10 @@ final class IKEv2Session {
     }
 
     func receiveESPPacket(tunnel: UserspaceESPTunnel, label: String, timeout: Double = 6.0) async throws -> Data {
-        guard let conn = self.connection else {
+        guard hasActiveTransport else {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
         }
-        ensureESPPump(conn: conn)
+        ensureESPPump()
 
         let espIn: Data = try await withCheckedThrowingContinuation { cont in
             let lock = NSLock()
@@ -689,7 +734,7 @@ final class IKEv2Session {
         return try await receiveESPPacket(tunnel: tunnel, label: label, timeout: timeout)
     }
 
-    private func handleInboundIKEControl(conn: NWConnection, ikePacket: Data) {
+    private func handleInboundIKEControl(ikePacket: Data) {
         guard ikePacket.count >= 28 else { return }
         let exchangeType = ikePacket[18]
         let flags = ikePacket[19]
@@ -763,7 +808,7 @@ final class IKEv2Session {
                 resp = r
             }
 
-            conn.send(content: wrapNATT(resp), completion: .contentProcessed { _ in })
+            sendDatagram(wrapNATT(resp)) { _ in }
             if isDelete {
                 log("   [IKE] 收到 ePDG DELETE 请求 (mid=\(msgID))，已回复 ACK 并关闭隧道")
             } else {
@@ -792,12 +837,13 @@ final class IKEv2Session {
         espLock.unlock()
         connection?.cancel()
         connection = nil
+        socks5Client?.close()
+        socks5Client = nil
     }
 
     // MARK: - Encrypted IKE_AUTH helper
 
     private func sendEncryptedIKEAuth(
-        conn: NWConnection,
         keys: IKEv2Keys,
         inner: [(UInt8, Data)],
         label: String
@@ -884,7 +930,7 @@ final class IKEv2Session {
         }
 
         log("→ 发送 \(label) (mid=\(messageID), \(msg.count)B)")
-        let resp = try await exchange(conn: conn, packet: wrapNATT(msg), label: label)
+        let resp = try await exchange(packet: wrapNATT(msg), label: label)
         return try decryptSKResponse(resp, keys: keys)
     }
 
@@ -1283,7 +1329,7 @@ final class IKEv2Session {
         }
     }
 
-    private func exchange(conn: NWConnection, packet: Data, label: String, timeout: Double = 7.5) async throws -> Data {
+    private func exchange(packet: Data, label: String, timeout: Double = 7.5) async throws -> Data {
         let isNATT = (self.port == 4500)
         return try await withCheckedThrowingContinuation { cont in
             let lock = NSLock()
@@ -1302,14 +1348,14 @@ final class IKEv2Session {
                 queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard !isDone() else { return }
                     self?.log("→ \(label) 第 \(idx + 1) 次无响应，自动重传…")
-                    conn.send(content: packet, completion: .contentProcessed { _ in })
+                    self?.sendDatagram(packet) { _ in }
                 }
             }
             queue.asyncAfter(deadline: .now() + timeout) {
                 finish(.failure(IKEv2SessionError.timeout(label)))
             }
             @Sendable func readNext() {
-                conn.receiveMessage { data, _, _, recvErr in
+                self.receiveDatagram { data, recvErr in
                     if let recvErr { finish(.failure(recvErr)); return }
                     guard let data else {
                         finish(.failure(IKEv2SessionError.invalidResponse("收到空响应")))
@@ -1333,10 +1379,10 @@ final class IKEv2Session {
                     finish(.success(ike))
                 }
             }
-            conn.send(content: packet, completion: .contentProcessed { sendErr in
+            self.sendDatagram(packet) { sendErr in
                 if let sendErr { finish(.failure(sendErr)); return }
                 readNext()
-            })
+            }
         }
     }
 

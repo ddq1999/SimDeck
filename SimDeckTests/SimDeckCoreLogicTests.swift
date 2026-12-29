@@ -389,4 +389,25 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertEqual(VoWiFiCardPolicyStore.makeKey(iccid: "8963 6626 0001 0020 4295", plmn: "51566"), "iccid:89636626000100204295")
         XCTAssertEqual(VoWiFiCardPolicyStore.makeKey(iccid: "", plmn: "51566"), "plmn:51566")
     }
+
+    func testSOCKS5UDPDatagramWrapUnwrap() throws {
+        let payload = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x42])
+        let v4Packet = try SOCKS5UDPClient.wrapUDPDatagram(dstHost: "203.0.113.5", dstPort: 4500, payload: payload)
+        let v4Unwrapped = SOCKS5UDPClient.unwrapUDPDatagram(v4Packet)
+        XCTAssertEqual(v4Unwrapped?.srcHost, "203.0.113.5")
+        XCTAssertEqual(v4Unwrapped?.srcPort, 4500)
+        XCTAssertEqual(v4Unwrapped?.payload, payload)
+
+        let v6Packet = try SOCKS5UDPClient.wrapUDPDatagram(dstHost: "2001:db8::1", dstPort: 500, payload: payload)
+        let v6Unwrapped = SOCKS5UDPClient.unwrapUDPDatagram(v6Packet)
+        XCTAssertEqual(v6Unwrapped?.srcHost, "2001:db8::1")
+        XCTAssertEqual(v6Unwrapped?.srcPort, 500)
+        XCTAssertEqual(v6Unwrapped?.payload, payload)
+
+        let fqdnPacket = try SOCKS5UDPClient.wrapUDPDatagram(dstHost: "epdg.epc.mnc066.mcc515.pub.3gppnetwork.org", dstPort: 4500, payload: payload)
+        let fqdnUnwrapped = SOCKS5UDPClient.unwrapUDPDatagram(fqdnPacket)
+        XCTAssertEqual(fqdnUnwrapped?.srcHost, "epdg.epc.mnc066.mcc515.pub.3gppnetwork.org")
+        XCTAssertEqual(fqdnUnwrapped?.srcPort, 4500)
+        XCTAssertEqual(fqdnUnwrapped?.payload, payload)
+    }
 }

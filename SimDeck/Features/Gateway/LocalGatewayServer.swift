@@ -636,6 +636,28 @@ final class LocalGatewayServer: ObservableObject {
             }
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "config": buildConfigPayload()])
 
+        case ("POST", "/api/config/test-socks5"):
+            guard allowWriteActions else {
+                sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
+                return
+            }
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let host = (json["socks5_host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (voWiFiManager?.socks5ProxyHost ?? "")
+            let portVal = (json["socks5_port"] as? Int) ?? (voWiFiManager?.socks5ProxyPort ?? 1080)
+            let user = (json["socks5_username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (voWiFiManager?.socks5ProxyUsername ?? "")
+            let pwdInput = (json["socks5_password"] as? String) ?? ""
+            let savedPwd = (voWiFiManager?.activePolicyKey.isEmpty == false)
+                ? VoWiFiCardPolicyStore.shared.socks5Password(forKey: voWiFiManager!.activePolicyKey)
+                : ""
+            let cfg = SOCKS5ProxyConfig(
+                host: host,
+                port: UInt16(clamping: max(1, min(65535, portVal))),
+                username: user,
+                password: pwdInput.isEmpty ? savedPwd : pwdInput
+            )
+            let res = await SOCKS5UDPClient.testUDPAssociate(proxy: cfg)
+            sendJSON(on: connection, status: "200 OK", object: ["ok": res.ok, "summary": res.summary])
+
         case ("POST", "/api/diagnostics/reset"):
             guard allowWriteActions else {
                 sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
@@ -743,8 +765,8 @@ final class LocalGatewayServer: ObservableObject {
         let patrol = ProfilePatrolScheduler.shared
         let autoStopLeft = autoStopAt.map { max(0, Int($0.timeIntervalSinceNow)) } ?? 0
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        let freeNVKB = usbReader?.euiccInfo.freeNonVolatileBytes.map { $0 / 1024 } ?? -1
-        let freeRAMKB = usbReader?.euiccInfo.freeVolatileBytes.map { $0 / 1024 } ?? -1
+        let freeNVKB = usbReader?.euiccInfo.freeNonVolatileBytes.map { Int($0 / 1024) } ?? -1
+        let freeRAMKB = usbReader?.euiccInfo.freeVolatileBytes.map { Int($0 / 1024) } ?? -1
         let callState = voWiFiManager?.callState ?? .idle
         let activeCallDict: [String: Any] = [
             "is_active": callState.isActive,

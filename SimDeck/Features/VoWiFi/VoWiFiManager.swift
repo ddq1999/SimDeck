@@ -403,6 +403,19 @@ final class VoWiFiManager: ObservableObject {
         activeStage = .ike
         statusSummary = "正在建立 IKEv2 + EAP-AKA 鉴权隧道…"
 
+        let activeSocks5: SOCKS5ProxyConfig? = {
+            guard socks5ProxyEnabled else { return nil }
+            let host = socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty, (1...65535).contains(socks5ProxyPort) else { return nil }
+            let pwd = activePolicyKey.isEmpty ? "" : VoWiFiCardPolicyStore.shared.socks5Password(forKey: activePolicyKey)
+            return SOCKS5ProxyConfig(
+                host: host,
+                port: UInt16(socks5ProxyPort),
+                username: socks5ProxyUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: pwd
+            )
+        }()
+
         let portsToTry: [UInt16] = [4500, 500]
         var lastError: Error?
 
@@ -413,6 +426,7 @@ final class VoWiFiManager: ObservableObject {
                 identity: identity,
                 customIMEI: activeIMEI,
                 apn: customAPN,
+                socks5Proxy: activeSocks5,
                 usimAuth: { rand, autn in
                     await MainActor.run {
                         guard self.handshakeGeneration == gen else { return }

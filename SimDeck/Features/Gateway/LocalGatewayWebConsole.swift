@@ -1093,7 +1093,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
         '</div>' +
 
         '<section class="card">' +
-          '<div class="card-head"><h2 class="card-title">🔀 按卡独立 SOCKS5 UDP 前置代理 (RFC 1928)</h2><span class="pill indigo">按当前卡生效</span></div>' +
+          '<div class="card-head"><h2 class="card-title">🔀 按卡独立 SOCKS5 UDP 前置代理 (RFC 1928)</h2><button type="button" class="btn btn-xs btn-soft" data-action="test-socks5"' + (ro ? ' disabled' : '') + '>🧪 测试 UDP 连通性</button></div>' +
           '<div class="check-row"><label for="cfgS5En">为此卡的 IKEv2 / ESP 流量启用 SOCKS5 UDP 代理</label><label class="switch"><input id="cfgS5En" type="checkbox"' + (cfg.socks5_enabled ? ' checked' : '') + '><span class="slider"></span></label></div>' +
           '<div class="grid-2" style="gap:10px">' +
             '<div class="field"><label for="cfgS5Host">代理服务器 IP / 域名</label><input id="cfgS5Host" class="input mono" value="' + esc(cfg.socks5_host || '') + '" placeholder="例如 192.168.1.2 或 100.x.y.z"></div>' +
@@ -1101,7 +1101,7 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
             '<div class="field"><label for="cfgS5User">用户名（可选）</label><input id="cfgS5User" class="input mono" value="' + esc(cfg.socks5_username || '') + '" placeholder="无认证可留空"></div>' +
             '<div class="field"><label for="cfgS5Pass">密码（存于 iPad Keychain）</label><input id="cfgS5Pass" class="input mono" type="password" value="" placeholder="' + (cfg.has_socks5_password ? '已安全保存（留空保持不变）' : '无认证可留空') + '"></div>' +
           '</div>' +
-          '<div class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由 SOCKS5 UDP）。修改后重新连接 VoWiFi 生效。</div>' +
+          '<div id="s5TestOut" class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由 SOCKS5 UDP）。修改后重新连接 VoWiFi 生效。</div>' +
         '</section>' +
       '</form>';
   }
@@ -1574,6 +1574,28 @@ html[data-theme="dark"] .toast{background:#f3f4f6;color:#111827}
           STATE.configDirty = false;
           toast('当前卡策略已保存');
           await fetchSnapshot(true);
+          break;
+        }
+
+        case 'test-socks5': {
+          const host = ($('cfgS5Host') && $('cfgS5Host').value || '').trim();
+          if(!host){ toast('请先填写 SOCKS5 代理地址'); return; }
+          btn.disabled = true;
+          btn.textContent = '测试中…';
+          const res = await api('POST', '/api/config/test-socks5', {
+            socks5_host: host,
+            socks5_port: parseInt($('cfgS5Port').value, 10) || 1080,
+            socks5_username: $('cfgS5User').value.trim(),
+            socks5_password: $('cfgS5Pass').value
+          });
+          const out = $('s5TestOut');
+          if(out){
+            out.textContent = res.summary || (res.ok ? '✅ 连通成功' : '❌ 连通失败');
+            out.style.color = res.ok ? 'var(--green-text)' : 'var(--red)';
+          }
+          toast(res.ok ? 'SOCKS5 UDP 连通成功' : 'SOCKS5 UDP 测试失败');
+          btn.disabled = false;
+          btn.textContent = '🧪 测试 UDP 连通性';
           break;
         }
 

@@ -9,6 +9,9 @@ struct VoWiFiConfigSheet: View {
     @State private var presetAppliedToast: String?
     @State private var pcapURL: URL?
     @State private var pcapStatus: String?
+    @State private var socks5PasswordDraft = ""
+    @State private var isTestingSocks5 = false
+    @State private var socks5TestResult: String?
 
     private var matchingPresets: [CarrierVoWiFiPreset] {
         guard let plmn = identity?.plmn, !plmn.isEmpty else { return [] }
@@ -162,6 +165,82 @@ struct VoWiFiConfigSheet: View {
                 }
 
                 Section {
+                    Toggle("为此卡启用 SOCKS5 UDP 前置代理", isOn: $voWiFiManager.socks5ProxyEnabled)
+                    if voWiFiManager.socks5ProxyEnabled {
+                        LabeledContent("代理地址") {
+                            TextField("如 192.168.1.2 或 100.x.y.z", text: $voWiFiManager.socks5ProxyHost)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                        }
+                        LabeledContent("端口") {
+                            TextField("1080", value: $voWiFiManager.socks5ProxyPort, format: .number)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.numberPad)
+                                .font(.caption.monospaced())
+                        }
+                        LabeledContent("用户名") {
+                            TextField("可选", text: $voWiFiManager.socks5ProxyUsername)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                        }
+                        LabeledContent("密码") {
+                            SecureField("可选（存 Keychain）", text: $socks5PasswordDraft)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                                .onChange(of: socks5PasswordDraft) { _, newValue in
+                                    if !voWiFiManager.activePolicyKey.isEmpty {
+                                        VoWiFiCardPolicyStore.shared.setSocks5Password(newValue, forKey: voWiFiManager.activePolicyKey)
+                                    }
+                                }
+                        }
+                        Button {
+                            isTestingSocks5 = true
+                            socks5TestResult = nil
+                            let cfg = SOCKS5ProxyConfig(
+                                host: voWiFiManager.socks5ProxyHost,
+                                port: UInt16(clamping: max(1, min(65535, voWiFiManager.socks5ProxyPort))),
+                                username: voWiFiManager.socks5ProxyUsername,
+                                password: socks5PasswordDraft
+                            )
+                            Task {
+                                let res = await SOCKS5UDPClient.testUDPAssociate(proxy: cfg)
+                                await MainActor.run {
+                                    isTestingSocks5 = false
+                                    socks5TestResult = res.summary
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                if isTestingSocks5 {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "network.badge.shield.half.filled")
+                                }
+                                Text(isTestingSocks5 ? "正在测试 UDP Associate…" : "测试 SOCKS5 UDP 连通性")
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                        .disabled(isTestingSocks5 || voWiFiManager.socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if let socks5TestResult {
+                            Text(socks5TestResult)
+                                .font(.caption2)
+                                .foregroundStyle(socks5TestResult.hasPrefix("✅") ? .green : .red)
+                        }
+                    }
+                } header: {
+                    Text("按卡 SOCKS5 UDP 代理 (RFC 1928)")
+                } footer: {
+                    Text("仅对当前 SIM 卡的 IKEv2 / ESP 流量生效，可为欧美/亚太等不同运营商卡分别指向局域网/软路由中支持 UDP Associate 的 SOCKS5 节点。")
+                }
+
+                Section {
                     if !matchingPresets.isEmpty {
                         ForEach(matchingPresets) { preset in
                             Button {
@@ -277,6 +356,11 @@ struct VoWiFiConfigSheet: View {
             }
             .navigationTitle("查看 / 修改配置")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if !voWiFiManager.activePolicyKey.isEmpty {
+                    socks5PasswordDraft = VoWiFiCardPolicyStore.shared.socks5Password(forKey: voWiFiManager.activePolicyKey)
+                }
+            }
             .sheet(isPresented: $showEPDGChecker) {
                 EPDGCheckSheet(voWiFiManager: voWiFiManager, activeIdentity: identity)
             }
