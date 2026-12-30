@@ -14,6 +14,7 @@ import Darwin
 @MainActor
 final class LocalGatewayServer: ObservableObject {
     static let shared = LocalGatewayServer()
+    private var smsRequests = SMSRequestCache()
 
     enum AutoStopDuration: Int, CaseIterable, Identifiable {
         case minutes30 = 30
@@ -625,7 +626,25 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "发信线路已变化，请刷新后重新确认"])
                 return
             }
-            let result = await mgr.sendSMS(to: to, text: text, expectedLineID: expectedLine)
+            let requestID = (json["request_id"] as? String).flatMap(UUID.init(uuidString:))
+            guard (json["request_id"] == nil || requestID != nil), SMSPDU.canSubmit(to: to, text: text) else {
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "请检查请求编号、收件号码和正文（最多 8 段）"])
+                return
+            }
+            let result: SMSSubmission
+            if let requestID {
+                switch smsRequests.begin(requestID, line: expectedLine, to: to, text: text) {
+                case .busy, .conflict:
+                    sendJSON(on: connection, status: "409 Conflict", object: ["error": "请求正在处理中或编号已被使用，请检查发件记录"])
+                    return
+                case .replay(let previous): result = previous
+                case .start:
+                    result = await mgr.sendSMS(to: to, text: text, expectedLineID: expectedLine)
+                    smsRequests.finish(requestID, result: result)
+                }
+            } else {
+                result = await mgr.sendSMS(to: to, text: text, expectedLineID: expectedLine)
+            }
             if result.accepted {
                 sendJSON(on: connection, status: "200 OK", object: ["ok": true, "to": to,
                          "conversation_id": result.conversationID ?? "", "status": result.status])
@@ -1028,13 +1047,13 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "当前已有进行中的通话，请先挂断"])
                 return
             }
-            let dialable = rawNum.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
-            guard dialable.contains(where: \.isNumber) else {
-                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "号码格式无效（缺少数字）"])
+            guard let dialable = DialAddress.normalize(rawNum) else {
+                sendJSON(on: connection, status: "400 Bad Request", object: ["error": "号码格式无效"])
                 return
             }
-            Task { @MainActor in
-                await mgr.makeCall(to: dialable)
+            if let failure = await mgr.makeCall(to: dialable) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": failure])
+                return
             }
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "number": dialable])
 
@@ -1118,8 +1137,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "403 Forbidden", object: ["error": "read_only_mode"])
                 return
             }
-            ProfilePatrolScheduler.shared.stopPatrol()
-            sendJSON(on: connection, status: "200 OK", object: ["ok": true])
+            let message = ProfilePatrolScheduler.shared.stopPatrol()
+            sendJSON(on: connection, status: "200 OK", object: ["ok": true, "message": message])
 
         default:
             sendJSON(on: connection, status: "404 Not Found", object: ["error": "not_found"])
@@ -1161,6 +1180,7 @@ final class LocalGatewayServer: ObservableObject {
             "active_iccid": activeProfile?.iccid ?? "",
             "vowifi_online": voWiFiManager?.imsRegistration != nil,
             "sms_line_id": voWiFiManager?.currentSMSLineID ?? "",
+            "sms_line_label": voWiFiManager?.smsStore.lineLabel(voWiFiManager?.currentSMSLineID) ?? "",
             "vowifi_running": voWiFiManager?.isRunning ?? false,
             "vowifi_reconnecting": voWiFiManager?.isAutoReconnecting ?? false,
             "vowifi_status": voWiFiManager?.statusSummary ?? "未启动",
@@ -1346,7 +1366,7 @@ final class LocalGatewayServer: ObservableObject {
                 "status": m.status,
                 "plmn": m.plmn,
                 "recipient": m.recipient,
-                "recipient_display": m.recipientDisplay,
+                "recipient_display": voWiFiManager?.smsStore.lineLabel(m.localLineID) ?? m.recipientDisplay,
                 "unread": unreadSet.contains(m.id),
                 "timestamp": fmt.string(from: m.timestamp)
             ]

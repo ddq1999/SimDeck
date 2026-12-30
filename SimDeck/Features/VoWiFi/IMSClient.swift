@@ -157,14 +157,12 @@ final class IMSClient: @unchecked Sendable {
     private var activeServiceRoute: String?
     private var activeSecurityVerify: String?
     private let smsRelay = SMSRelayTracker()
-    private var onIncomingSMS: (@Sendable (String, String) -> Void)?
+    private var onIncomingSMS: (@Sendable (String, String, SMSPDU.ConcatInfo?) -> Void)?
     private var onCallStateChanged: (@Sendable (VoWiFiCallState, UInt64) -> Void)?
     private let rxStateLock = NSLock()
     private var ipv4FragBuffers: [String: (header: Data, parts: [Int: Data], totalLen: Int?, createdAt: Date)] = [:]
     private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?, createdAt: Date)] = [:]
     private var recentSMSFingerprints: [String: Date] = [:]
-    private let concatAssembler = SMSConcatAssembler()
-    private var concatFlushTasks: [String: Task<Void, Never>] = [:]
 
     // Active VoWiFi voice call state (SIP INVITE + SDP + G.711 RTP)
     private let callLock = NSLock()
@@ -1074,8 +1072,8 @@ final class IMSClient: @unchecked Sendable {
     }
 
     /// Starts listening for unsolicited inbound SIP MESSAGE (SMS) and NOTIFY packets over the ESP tunnel.
-    func startIncomingListener(onIncomingSMS: @escaping @Sendable (String, String) -> Void) {
-        self.onIncomingSMS = onIncomingSMS
+    func startIncomingListener(onIncomingSMS: @escaping @Sendable (String, String, SMSPDU.ConcatInfo?) -> Void) {
+        rxStateLock.withLock { self.onIncomingSMS = onIncomingSMS }
         session.setIncomingESPHandler { [weak self] espIn in
             guard let self else { return }
             self.handleInboundESPPacket(espIn)
@@ -1084,7 +1082,7 @@ final class IMSClient: @unchecked Sendable {
 
     func stopIncomingListener() {
         smsRelay.stop()
-        self.onIncomingSMS = nil
+        rxStateLock.withLock { self.onIncomingSMS = nil }
         withCallLock {
             self.onCallStateChanged = nil
             callsStopped = true
@@ -1095,15 +1093,11 @@ final class IMSClient: @unchecked Sendable {
             cancelledCallContexts.removeAll()
         }
         session.setIncomingESPHandler(nil)
-        concatAssembler.clear()
         rxStateLock.lock()
         ipv4FragBuffers.removeAll()
         ipv6FragBuffers.removeAll()
         recentSMSFingerprints.removeAll()
-        let pendingFlush = Array(concatFlushTasks.values)
-        concatFlushTasks.removeAll()
         rxStateLock.unlock()
-        for t in pendingFlush { t.cancel() }
     }
 
     private func withCallLock<T>(_ body: () -> T) -> T {
@@ -1144,9 +1138,7 @@ final class IMSClient: @unchecked Sendable {
         guard !activePCSCFIP.isEmpty else {
             throw IMSClientError.missingConfig("IMS 尚未注册就绪")
         }
-        let cleanDest = destination.trimmingCharacters(in: .whitespacesAndNewlines)
-            .filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
-        guard !cleanDest.isEmpty else {
+        guard let cleanDest = DialAddress.normalize(destination) else {
             throw IMSClientError.missingConfig("请输入有效的拨号号码")
         }
 
@@ -2186,37 +2178,7 @@ final class IMSClient: @unchecked Sendable {
                         recentSMSFingerprints[fp] = now
                         rxStateLock.unlock()
                         if !isDuplicate {
-                            if let c = sms.concat {
-                                let res = concatAssembler.insert(sms, now: now)
-                                if let full = res.completed {
-                                    let doneKey = "\(sms.sender)|\(c.ref)|\(c.total)"
-                                    rxStateLock.lock()
-                                    let task = concatFlushTasks.removeValue(forKey: doneKey)
-                                    rxStateLock.unlock()
-                                    task?.cancel()
-                                    log("📩 收到长短信（\(c.total) 段已拼合）来自 \(full.sender)：\(full.text)")
-                                    onIncomingSMS?(full.sender, full.text)
-                                } else if let pendingKey = res.pendingKey {
-                                    log("📩 收到长短信分片 \(c.part)/\(c.total) (ref=\(c.ref)) 来自 \(sms.sender)，等待其余分片…")
-                                    rxStateLock.lock()
-                                    concatFlushTasks[pendingKey]?.cancel()
-                                    concatFlushTasks[pendingKey] = Task { [weak self] in
-                                        try? await Task.sleep(nanoseconds: 25_000_000_000)
-                                        guard !Task.isCancelled, let self else { return }
-                                        self.rxStateLock.lock()
-                                        self.concatFlushTasks.removeValue(forKey: pendingKey)
-                                        self.rxStateLock.unlock()
-                                        if let partial = self.concatAssembler.flush(key: pendingKey) {
-                                            self.log("📩 长短信等待超时，已投递已收分片来自 \(partial.sender)：\(partial.text)")
-                                            self.onIncomingSMS?(partial.sender, partial.text)
-                                        }
-                                    }
-                                    rxStateLock.unlock()
-                                }
-                            } else {
-                                log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
-                                onIncomingSMS?(sms.sender, sms.text)
-                            }
+                            rxStateLock.withLock { onIncomingSMS }?(sms.sender, sms.text, sms.concat)
                         } else {
                             log("ℹ️ 忽略重复推送的短信 (msgRef=\(rp.msgRef), \(sms.sender))")
                         }
@@ -2249,7 +2211,7 @@ final class IMSClient: @unchecked Sendable {
                 sendSimple200OK(headers: headers)
                 let from = extractSIPUser(headers["from"]) ?? "未知号码"
                 log("📩 收到文本消息来自 \(from)：\(text)")
-                onIncomingSMS?(from, text)
+                rxStateLock.withLock { onIncomingSMS }?(from, text, nil)
             } else {
                 sendSimple200OK(headers: headers)
                 log("ℹ️ 收到未识别 MESSAGE ct=\(contentType) len=\(bodyData.count)B")

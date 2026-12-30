@@ -18,6 +18,7 @@ struct DownloadESIMSheet: View {
     @State private var showingSaveToVault = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var photoScanMessage: String?
+    @State private var scanID = UUID()
     @State private var didInitialize = false
 
     private var parsedLPA: LPAActivationCode? {
@@ -120,6 +121,7 @@ struct DownloadESIMSheet: View {
 
                 Section {
                     Button {
+                        scanID = UUID()
                         guard let lpa = parsedLPA, let target = usbReader.downloadTarget,
                               !isMissingRequiredConfirmationCode, !usbReader.downloadSuccess else { return }
                         Task {
@@ -169,7 +171,13 @@ struct DownloadESIMSheet: View {
                     }
                 }
 
-                if usbReader.downloadSuccess {
+                if usbReader.isDownloading {
+                    Section("写入进度") {
+                        ProgressView(value: Double(usbReader.downloadStage), total: 8)
+                        Text(usbReader.downloadStageLabel).font(.caption)
+                    }
+                }
+                if usbReader.downloadSuccess && !usbReader.isDownloading {
                     Section {
                         Label("已成功写入 eSIM", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -246,7 +254,9 @@ struct DownloadESIMSheet: View {
                     confirmationCode = initialConfirmationCode
                 }
             }
+            .onDisappear { scanID = UUID() }
             .onChange(of: lpaInput) { _, _ in
+                scanID = UUID()
                 if !usbReader.isDownloading && (usbReader.downloadSuccess || usbReader.downloadError != nil) {
                     usbReader.resetDownloadState()
                 }
@@ -257,8 +267,10 @@ struct DownloadESIMSheet: View {
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
                 photoScanMessage = nil
+                let id = UUID()
+                scanID = id
                 Task {
-                    await decodeQRCode(from: newItem)
+                    await decodeQRCode(from: newItem, id: id)
                 }
             }
             .sheet(isPresented: $showingScanner) {
@@ -270,17 +282,14 @@ struct DownloadESIMSheet: View {
         }
     }
 
-    private func decodeQRCode(from item: PhotosPickerItem) async {
-        defer {
-            Task { @MainActor in
-                selectedPhotoItem = nil
-            }
-        }
+    @MainActor private func decodeQRCode(from item: PhotosPickerItem, id: UUID) async {
+        defer { if id == scanID { selectedPhotoItem = nil } }
         do {
             guard let data = try await item.loadTransferable(type: Data.self),
                   let uiImage = UIImage(data: data),
                   let ciImage = CIImage(image: uiImage) else {
                 await MainActor.run {
+                    guard id == scanID else { return }
                     photoScanMessage = "无法读取所选图片，请换一张重试。"
                 }
                 return
@@ -295,6 +304,7 @@ struct DownloadESIMSheet: View {
             let qrMessages = features.compactMap { ($0 as? CIQRCodeFeature)?.messageString }
 
             await MainActor.run {
+                guard id == scanID, !usbReader.isDownloading else { return }
                 if let lpa = qrMessages.first(where: { $0.uppercased().hasPrefix("LPA:1$") }) {
                     lpaInput = lpa
                     photoScanMessage = nil
@@ -307,6 +317,7 @@ struct DownloadESIMSheet: View {
             }
         } catch {
             await MainActor.run {
+                guard id == scanID else { return }
                 photoScanMessage = "读取相册图片失败：\(error.localizedDescription)"
             }
         }

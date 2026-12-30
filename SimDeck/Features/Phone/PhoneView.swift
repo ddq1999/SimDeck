@@ -10,6 +10,7 @@ struct PhoneView: View {
     @ObservedObject private var callTranslator = CallTranslator.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
+    @State private var dialError: String?
     @State private var dialedNumber: String = ""
     @State private var showCallLogs: Bool = false
     @State private var showInCallDTMF: Bool = false
@@ -582,7 +583,7 @@ struct PhoneView: View {
             Button {
                 mediumImpact.impactOccurred()
                 let target = dialedNumber
-                Task { await voWiFiManager.makeCall(to: target) }
+                Task { dialError = await voWiFiManager.makeCall(to: target) }
             } label: {
                 Circle()
                     .fill(canDial ? Color.green : Color(.tertiarySystemFill))
@@ -597,6 +598,14 @@ struct PhoneView: View {
             .buttonStyle(SimDeckPressButtonStyle(scale: 0.92))
             .disabled(!canDial)
             .padding(.top, 4)
+            .onChange(of: dialedNumber) { _, _ in dialError = nil }
+            if voWiFiManager.isCallActionInProgress {
+                ProgressView("正在检查麦克风权限并连接…")
+            } else if !dialedNumber.isEmpty && DialAddress.normalize(dialedNumber) == nil {
+                Text("号码格式无效，支持国际号码和 *、# 短码").font(.caption).foregroundStyle(.orange)
+            } else if let dialError {
+                Text(dialError).font(.caption).foregroundStyle(.orange)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(18)
@@ -604,7 +613,7 @@ struct PhoneView: View {
     }
 
     private var canDial: Bool {
-        !dialedNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        DialAddress.normalize(dialedNumber) != nil && !voWiFiManager.isCallActionInProgress &&
         voWiFiManager.isReady &&
         !voWiFiManager.callState.isActive
     }

@@ -78,6 +78,9 @@ struct ReaderView: View {
                             notificationPromptBanner(prompt)
                         }
 
+                        if usbReader.profilesStale {
+                            Label("卡片信息已过期，请重新读卡后操作", systemImage: "arrow.clockwise.circle").foregroundStyle(.orange)
+                        }
                         if let err = usbReader.lastError {
                             errorBanner(err)
                         }
@@ -282,7 +285,7 @@ struct ReaderView: View {
                     if let target = renamingProfile {
                         let newName = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
                         renamingProfile = nil
-                        guard !isCardControlLocked else { return }
+                        guard !isCardControlLocked, !usbReader.profilesStale else { return }
                         Task { await usbReader.setNickname(newName, for: target) }
                     }
                 }
@@ -300,7 +303,7 @@ struct ReaderView: View {
                 Button("永久删除", role: .destructive) {
                     if let target = deletingProfile {
                         deletingProfile = nil
-                        guard !isCardControlLocked else { return }
+                        guard !isCardControlLocked, !usbReader.profilesStale else { return }
                         Task { _ = await usbReader.deleteProfile(target) }
                     }
                 }
@@ -948,10 +951,10 @@ struct ReaderView: View {
                         ProfileTileView(
                             profile: profile,
                             metadataStore: metadataStore,
-                            isBusy: isCardControlLocked,
+                            isBusy: isCardControlLocked || usbReader.profilesStale,
                             isSwitchingThis: switchingProfileICCID == profile.iccid,
                             onToggle: { newState in
-                                guard !isCardControlLocked else { return }
+                                guard !isCardControlLocked, !usbReader.profilesStale else { return }
                                 SimDeckHaptics.medium()
                                 withAnimation(SimDeckMotion.springSoft) {
                                     switchingProfileICCID = profile.iccid
@@ -1009,7 +1012,7 @@ struct ReaderView: View {
                             } label: {
                                 Label("修改卡内昵称", systemImage: "pencil")
                             }
-                            .disabled(isCardControlLocked)
+                            .disabled(isCardControlLocked || usbReader.profilesStale)
 
                             Divider()
 
@@ -1018,7 +1021,7 @@ struct ReaderView: View {
                             } label: {
                                 Label("删除 Profile", systemImage: "trash")
                             }
-                            .disabled(isCardControlLocked)
+                            .disabled(isCardControlLocked || usbReader.profilesStale)
                         }
                     }
                 }

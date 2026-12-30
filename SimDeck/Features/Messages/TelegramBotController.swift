@@ -74,6 +74,8 @@ final class TelegramBotController: ObservableObject {
     private var lastUpdateIDs: [String: Int64] = [:]
     private var seededTokens: Set<String> = []
     private var registeredMenuTokens: Set<String> = []
+    private var wizardIDs: [String: String] = [:]
+    private var sendingChats: Set<String> = []
     private var composeSessions: [String: SMSComposeState] = [:]
     private var replyTargets: [String: String] = [:]
     private var replyTargetOrder: [String] = []
@@ -593,9 +595,8 @@ final class TelegramBotController: ObservableObject {
             let reply: String
             let nextPatrolState: Bool
             if ProfilePatrolScheduler.shared.isPatrolling {
-                ProfilePatrolScheduler.shared.stopPatrol()
-                reply = "已中止正在进行的多卡巡检。"
-                nextPatrolState = false
+                reply = ProfilePatrolScheduler.shared.stopPatrol()
+                nextPatrolState = ProfilePatrolScheduler.shared.isPatrolling
             } else {
                 reply = ProfilePatrolScheduler.shared.startPatrol(trigger: "Telegram 按钮")
                 nextPatrolState = ProfilePatrolScheduler.shared.isPatrolling
@@ -614,8 +615,10 @@ final class TelegramBotController: ObservableObject {
             appendLog(command: "btn:patrol", result: reply)
         case "cmd:sms_start", "cmd:sms_help":
             await startSMSWizard(group: group, chatID: chatID, prefilledRecipient: nil, messageID: messageID)
-        case "sms:cancel":
-            composeSessions.removeValue(forKey: sessionKey)
+        case let action where action.hasPrefix("sms:cancel:"):
+            guard let id = wizardIDs[sessionKey], action == "sms:cancel:\(id)",
+                  composeSessions.removeValue(forKey: sessionKey) != nil else { return }
+            wizardIDs.removeValue(forKey: sessionKey)
             await upsertPanel(
                 text: "<i>已取消发短信</i>\n\n\(buildMenuText(allowSMS: group.allowsSMS(for: chatID)))",
                 replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)),
@@ -627,6 +630,7 @@ final class TelegramBotController: ObservableObject {
             if case .confirming(let recipient, let body, let lineID, let id) = composeSessions[sessionKey],
                action == "sms:confirm:\(id)" {
                 composeSessions.removeValue(forKey: sessionKey)
+                wizardIDs.removeValue(forKey: sessionKey)
                 await executeSendSMS(recipient: recipient, body: body, group: group, chatID: chatID, messageID: messageID, expectedLineID: lineID)
             } else {
                 await upsertPanel(text: "发送会话已过期，请重新点击「发短信」。", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID, messageID: messageID)
@@ -642,7 +646,7 @@ final class TelegramBotController: ObservableObject {
                     <blockquote>收件人　<code>\(Self.escapeHTML(recipient))</code></blockquote>
                     请直接回复新的短信内容：
                     """,
-                    replyMarkup: cancelWizardMarkup(),
+                    replyMarkup: cancelWizardMarkup(sessionKey),
                     token: group.token,
                     chatID: chatID,
                     messageID: messageID
@@ -745,8 +749,8 @@ final class TelegramBotController: ObservableObject {
             switch state {
             case .waitingForRecipient:
                 let recipient = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !recipient.isEmpty, recipient.count <= 32 else {
-                    await sendMessage(text: "请输入有效的对方手机号（如 <code>+447884490307</code>）：", replyMarkup: cancelWizardMarkup(), token: group.token, chatID: chatID)
+                guard SMSPDU.isValidDestination(recipient) else {
+                    await sendMessage(text: "请输入有效的对方手机号（如 <code>+447884490307</code>）：", replyMarkup: cancelWizardMarkup(sessionKey), token: group.token, chatID: chatID)
                     return
                 }
                 composeSessions[sessionKey] = .waitingForBody(recipient: recipient)
@@ -757,7 +761,7 @@ final class TelegramBotController: ObservableObject {
                     <blockquote>收件人　<code>\(Self.escapeHTML(recipient))</code></blockquote>
                     请直接回复短信正文内容：
                     """,
-                    replyMarkup: cancelWizardMarkup(),
+                    replyMarkup: cancelWizardMarkup(sessionKey),
                     token: group.token,
                     chatID: chatID
                 )
@@ -765,18 +769,19 @@ final class TelegramBotController: ObservableObject {
 
             case .waitingForBody(let recipient):
                 guard !raw.isEmpty else {
-                    await sendMessage(text: "短信内容不能为空，请重新输入：", replyMarkup: cancelWizardMarkup(), token: group.token, chatID: chatID)
+                    await sendMessage(text: "短信内容不能为空，请重新输入：", replyMarkup: cancelWizardMarkup(sessionKey), token: group.token, chatID: chatID)
                     return
                 }
                 guard let lineID = voWiFiManager?.currentSMSLineID else {
-                    await sendMessage(text: "请先连接发信线路，再重新输入正文。", replyMarkup: cancelWizardMarkup(), token: group.token, chatID: chatID)
+                    await sendMessage(text: "请先连接发信线路，再重新输入正文。", replyMarkup: cancelWizardMarkup(sessionKey), token: group.token, chatID: chatID)
                     return
                 }
                 guard SMSPDU.segmentMetrics(for: input).segments <= SMSPDU.maxSubmitParts else {
-                    await sendMessage(text: "短信超过 \(SMSPDU.maxSubmitParts) 段，请缩短后重新输入。", replyMarkup: cancelWizardMarkup(), token: group.token, chatID: chatID)
+                    await sendMessage(text: "短信超过 \(SMSPDU.maxSubmitParts) 段，请缩短后重新输入。", replyMarkup: cancelWizardMarkup(sessionKey), token: group.token, chatID: chatID)
                     return
                 }
                 let confirmationID = UUID().uuidString
+                wizardIDs[sessionKey] = confirmationID
                 composeSessions[sessionKey] = .confirming(recipient: recipient, body: input, lineID: lineID, confirmationID: confirmationID)
                 let confirmText = """
                 <b>确认发送短信</b>  ·  <i>\(input.count) 字</i>
@@ -792,7 +797,7 @@ final class TelegramBotController: ObservableObject {
                             ["text": "修改正文", "callback_data": "sms:edit_body:\(confirmationID)"]
                         ],
                         [
-                            ["text": "取消", "callback_data": "sms:cancel"]
+                            ["text": "取消", "callback_data": "sms:cancel:\(confirmationID)"]
                         ]
                     ]
                 ]
@@ -855,8 +860,8 @@ final class TelegramBotController: ObservableObject {
         case "/patrol":
             let arg = parts.count >= 2 ? String(parts[1]).lowercased() : ""
             if arg == "stop" || arg == "cancel" {
-                ProfilePatrolScheduler.shared.stopPatrol()
-                await sendMessage(text: "<b>已中止多卡巡检</b>", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID), isPatrollingOverride: false), token: group.token, chatID: chatID)
+                let result = ProfilePatrolScheduler.shared.stopPatrol()
+                await sendMessage(text: result, replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID), isPatrollingOverride: false), token: group.token, chatID: chatID)
                 appendLog(command: "/patrol stop", result: "中止巡检")
             } else {
                 let reply = ProfilePatrolScheduler.shared.startPatrol(trigger: "Telegram /patrol")
@@ -974,7 +979,7 @@ final class TelegramBotController: ObservableObject {
                 <blockquote>收件人　<code>\(Self.escapeHTML(peer))</code></blockquote>
                 请直接发送短信正文内容：
                 """,
-                replyMarkup: cancelWizardMarkup(),
+                replyMarkup: cancelWizardMarkup(sessionKey),
                 token: group.token,
                 chatID: chatID,
                 messageID: messageID
@@ -987,7 +992,7 @@ final class TelegramBotController: ObservableObject {
 
                 请直接回复对方手机号（如 <code>+447884490307</code>）：
                 """,
-                replyMarkup: cancelWizardMarkup(),
+                replyMarkup: cancelWizardMarkup(sessionKey),
                 token: group.token,
                 chatID: chatID,
                 messageID: messageID
@@ -1005,12 +1010,27 @@ final class TelegramBotController: ObservableObject {
             appendLog(command: "/sms", result: "失败：VoWiFi 离线")
             return
         }
-        guard !recipient.isEmpty, !body.isEmpty else {
-            await upsertPanel(text: "号码或短信内容不能为空。", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID, messageID: messageID)
+        guard SMSPDU.canSubmit(to: recipient, text: body) else {
+            await upsertPanel(text: "请检查号码和短信内容（最多 8 段）。", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID, messageID: messageID)
             return
         }
 
-        let result = await manager.sendSMS(to: recipient, text: body, expectedLineID: expectedLineID)
+        let key = "\(group.token)|\(chatID)"
+        guard let line = expectedLineID ?? manager.currentSMSLineID, sendingChats.insert(key).inserted else {
+            await sendMessage(text: "上一条短信仍在发送或线路不可用，请稍后重试。", replyMarkup: nil, token: group.token, chatID: chatID)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sendingChats.remove(key) }
+            guard self.activeGroups[group.token]?.allowsSMS(for: chatID) == true else { return }
+            let result = await manager.sendSMS(to: recipient, text: body, expectedLineID: line)
+            guard self.activeGroups[group.token]?.allowsSMS(for: chatID) == true else { return }
+            await self.showSubmission(result, recipient: recipient, group: group, chatID: chatID, messageID: messageID)
+        }
+    }
+
+    private func showSubmission(_ result: SMSSubmission, recipient: String, group: MergedBotPollingGroup, chatID: String, messageID: Int64?) async {
         let resultStatus = result.status
         let headerTitle = result.accepted ? "🟢 <b>SMSC 已接受短信</b>" : "⚪️ <b>短信未全部确认</b>"
 
@@ -1560,10 +1580,12 @@ final class TelegramBotController: ObservableObject {
         return ["inline_keyboard": rows]
     }
 
-    private func cancelWizardMarkup() -> [String: Any] {
-        [
+    private func cancelWizardMarkup(_ sessionKey: String) -> [String: Any] {
+        let id = UUID().uuidString
+        wizardIDs[sessionKey] = id
+        return [
             "inline_keyboard": [
-                [["text": "取消并返回", "callback_data": "sms:cancel"]]
+                [["text": "取消并返回", "callback_data": "sms:cancel:\(id)"]]
             ]
         ]
     }
@@ -1607,7 +1629,7 @@ final class TelegramBotController: ObservableObject {
         case "cmd:vowifi_off": return "正在断开 VoWiFi…"
         case "cmd:patrol": return "正在处理巡检…"
         case let action where action.hasPrefix("sms:confirm:"): return "正在核对发送信息…"
-        case "sms:cancel": return "已取消"
+        case let action where action.hasPrefix("sms:cancel:"): return "正在核对会话…"
         default:
             if data.hasPrefix("listp:") { return "切换页面…" }
             return nil

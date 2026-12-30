@@ -166,6 +166,110 @@ final class SimDeckCoreLogicTests: XCTestCase {
         XCTAssertNotNil(GatewayClient.validatedURL("http://[::1]:8080"))
     }
 
+    func testPartialSMSPersistsAcrossSessionsWithoutCrossingLines() throws {
+        func part(_ body: String, _ line: String = "a") -> SMSMessage {
+            SMSMessage(peer: "123", body: body, direction: .incoming, status: "已收到", localLineID: line)
+        }
+        let initial = SMSStore(defaults: testDefaults, storageKey: "multipart", unreadStorageKey: "multipart.unread")
+        let tail = part("B")
+        initial.receive(tail, concat: .init(ref: 4, total: 2, part: 2))
+        XCTAssertTrue(try XCTUnwrap(initial.messages.first).isPartial)
+        initial.receive(part("X", "b"), concat: .init(ref: 4, total: 2, part: 1))
+        let store = SMSStore(defaults: testDefaults, storageKey: "multipart", unreadStorageKey: "multipart.unread")
+        XCTAssertEqual(store.conversations.count, 2)
+        store.markAllRead()
+        store.receive(part("A"), concat: .init(ref: 4, total: 2, part: 1))
+        store.receive(part("B"), concat: .init(ref: 4, total: 2, part: 2))
+        XCTAssertEqual(store.messages.count, 2)
+        XCTAssertEqual(store.messages.first?.id, tail.id)
+        XCTAssertEqual(store.messages.first?.body, "AB")
+        XCTAssertFalse(store.messages[0].isPartial)
+        XCTAssertTrue(store.messages[1].isPartial)
+        XCTAssertEqual(store.unreadIDs, Set([tail.id]))
+        XCTAssertEqual(store.conversations.first { $0.id == tail.conversationID }?.latest.body, "AB")
+    }
+
+    func testDraftPersistenceAndIsolation() {
+        let store = SMSStore(defaults: testDefaults, storageKey: "draft")
+        store.setDraft("  body  ", for: "thread.a")
+        store.setDraft("next", for: "quick.a")
+        store.setDraft("other", for: "thread.b")
+        let reloaded = SMSStore(defaults: testDefaults, storageKey: "draft")
+        XCTAssertEqual(reloaded.draft("thread.a"), "  body  ")
+        reloaded.deleteConversation(id: "a")
+        XCTAssertEqual(reloaded.draft("thread.a"), "")
+        XCTAssertEqual(reloaded.draft("quick.a"), "")
+        XCTAssertEqual(reloaded.draft("thread.b"), "other")
+    }
+
+    func testRequestCacheRejectsConcurrentAndConflictingReuse() {
+        let id = UUID(), now = Date()
+        var cache = SMSRequestCache()
+        func begin(_ body: String, after seconds: Double = 0) -> SMSRequestCache.Decision {
+            cache.begin(id, line: "a", to: "123", text: body, now: now.addingTimeInterval(seconds))
+        }
+        guard case .start = begin("a"), case .busy = begin("a"), case .conflict = begin("b") else {
+            return XCTFail("Duplicate request was accepted")
+        }
+        cache.finish(id, result: SMSSubmission(accepted: true, status: "ok"), now: now)
+        guard case .replay(let result) = begin("a"), case .start = begin("a", after: 301) else {
+            return XCTFail("Expected cached result followed by expiration")
+        }
+        XCTAssertTrue(result.accepted)
+    }
+
+    func testDialAndSMSValidation() {
+        XCTAssertEqual(DialAddress.normalize("+44 (20) 123"), "+4420123")
+        XCTAssertEqual(DialAddress.normalize("*123#"), "*123#")
+        for number in ["++91", "12ext3", "1+2", "#*", "１２３", "+0123", "555\n555"] {
+            XCTAssertNil(DialAddress.normalize(number))
+        }
+        XCTAssertFalse(SMSPDU.canSubmit(to: "123", text: "  "))
+        XCTAssertFalse(SMSPDU.canSubmit(to: "123", text: String(repeating: "中", count: 537)))
+        XCTAssertTrue(SMSPDU.canSubmit(to: "123", text: String(repeating: "中", count: 536)))
+    }
+
+    func testBackupConflictPlan() throws {
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+        let plan = try BackupCardPlan(local: [.init(a, "11"), .init(b, "22")],
+                                      incoming: [.init(c, "1 1"), .init(b, "33"), .init(d, "44")])
+        XCTAssertEqual(plan.conflicts, Set([b, c]))
+        XCTAssertEqual(plan.ambiguous, Set([b]))
+        XCTAssertEqual(plan.matches[c], a)
+        let repeated = try BackupCardPlan(local: [], incoming: [.init(a, "11"), .init(b, "11")])
+        XCTAssertEqual(repeated.ambiguous, Set([a, b]))
+        XCTAssertNil(try? BackupCardPlan(local: [], incoming: [.init(a, "11"), .init(a, "22")]))
+    }
+
+    func testCompleteTLVRejectsTruncatedNestedValues() {
+        XCTAssertNotNil(BERTLV.parseComplete(Data([0xA0, 0x81, 0x02, 0xE3, 0x00])))
+        XCTAssertNil(BERTLV.parseComplete(Data([0xA0, 0x03, 0xE3, 0x02, 0x5A])))
+        XCTAssertNil(BERTLV.parseComplete(Data([0xBF, 0x2D, 0x82, 0x02])))
+    }
+
+    func testInterruptedWAVRecoveryPreservesAudio() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let header: [UInt8] = [82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,
+                               1,0,1,0,64,31,0,0,128,62,0,0,2,0,16,0,100,97,116,97,0,0,0,0]
+        let audio = Data(repeating: 11, count: 16000)
+        try (Data(header) + audio).write(to: url)
+        let item = try CallRecorder.recoverWAV(at: url)
+        XCTAssertEqual(item.durationSeconds, 1)
+        XCTAssertEqual(try Data(contentsOf: url).dropFirst(44), audio)
+        try Data([1,2,3]).write(to: url)
+        XCTAssertNil(try? CallRecorder.recoverWAV(at: url))
+        XCTAssertEqual(try Data(contentsOf: url), Data([1,2,3]))
+    }
+
+    func testBackupCopyUsesStableIdentity() {
+        let id = UUID()
+        let first = SimDeckBackupManager.copyID(for: id, iccid: "89 12")
+        XCTAssertEqual(first, SimDeckBackupManager.copyID(for: id, iccid: "8912"))
+        XCTAssertNotEqual(first, SimDeckBackupManager.copyID(for: id, iccid: "8913"))
+        XCTAssertNotEqual(first, id)
+    }
+
     func testDedupOrderedIDsPreservesFirstOccurrence() {
         let result = CardOrganizationStore.dedupOrderedIDs(["A", "B", "", "A", "C", "B"])
         XCTAssertEqual(result, ["A", "B", "C"])
@@ -271,6 +375,8 @@ final class SimDeckCoreLogicTests: XCTestCase {
         let bankEval = engine.evaluate(message: bankMsg)
         XCTAssertFalse(bankEval.suppressDefaultForward)
         XCTAssertEqual(bankEval.restrictedBotIDs, Set([botID]))
+        engine.pruneDeletedBotID(botID)
+        XCTAssertEqual(engine.evaluate(message: bankMsg).restrictedBotIDs, Set<UUID>())
     }
 
     func testLocalGatewayPrivateIPFilterAndPCAPSanitization() {

@@ -8,7 +8,15 @@ enum SMSDirection: String, Codable {
 struct SMSMessage: Identifiable, Codable, Equatable {
     let id: UUID
     let peer: String
-    let body: String
+    var body: String
+    struct Multipart: Codable, Equatable {
+        let ref: UInt16
+        let total: Int
+        var parts: [Int: String]
+        var complete: Bool { (2...255).contains(total) && parts.count == total && (1...total).allSatisfy { parts[$0] != nil } }
+    }
+    var multipart: Multipart?
+    var isPartial: Bool { multipart.map { !$0.complete } ?? false }
     let direction: SMSDirection
     let timestamp: Date
     var status: String
@@ -40,6 +48,7 @@ struct SMSMessage: Identifiable, Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        multipart = try c.decodeIfPresent(Multipart.self, forKey: .multipart)
         id = try c.decode(UUID.self, forKey: .id)
         peer = try c.decode(String.self, forKey: .peer)
         body = try c.decode(String.self, forKey: .body)
@@ -91,7 +100,28 @@ struct SMSConversation: Identifiable {
 
 @MainActor
 final class SMSStore: ObservableObject {
-    @Published private(set) var messages: [SMSMessage] = []
+    @Published private(set) var messages: [SMSMessage] = [] {
+        didSet { conversationCache = nil }
+    }
+    private var conversationCache: [SMSConversation]?
+    private var drafts: [String: String] = [:]
+    private var lineLabels: [String: String] = [:]
+
+    func lineLabel(_ id: String?) -> String? { id.flatMap { lineLabels[$0] } }
+
+    func rememberLine(_ id: String, label: String) {
+        guard lineLabels[id] != label else { return }
+        lineLabels[id] = label
+        defaults.set(lineLabels, forKey: storageKey + ".lines")
+    }
+
+    func draft(_ key: String) -> String { drafts[key] ?? "" }
+
+    func setDraft(_ value: String, for key: String) {
+        guard draft(key) != value else { return }
+        drafts[key] = value.isEmpty ? nil : value
+        defaults.set(drafts, forKey: storageKey + ".drafts")
+    }
     @Published private(set) var unreadIDs: Set<UUID> = []
 
     private let defaults: UserDefaults
@@ -107,6 +137,8 @@ final class SMSStore: ObservableObject {
         self.defaults = defaults
         self.storageKey = storageKey
         self.unreadStorageKey = unreadStorageKey
+        drafts = defaults.dictionary(forKey: storageKey + ".drafts") as? [String: String] ?? [:]
+        lineLabels = defaults.dictionary(forKey: storageKey + ".lines") as? [String: String] ?? [:]
         load()
     }
 
@@ -115,8 +147,9 @@ final class SMSStore: ObservableObject {
     }
 
     var conversations: [SMSConversation] {
+        if let conversationCache { return conversationCache }
         let grouped = Dictionary(grouping: messages, by: \.conversationID)
-        return grouped.compactMap { key, items in
+        let result: [SMSConversation] = grouped.compactMap { key, items in
             let sorted = items.sorted { $0.timestamp < $1.timestamp }
             guard let latest = sorted.last else { return nil }
             let recv = sorted.last(where: { !$0.recipient.isEmpty })?.recipient ?? latest.recipient
@@ -124,6 +157,41 @@ final class SMSStore: ObservableObject {
             return SMSConversation(id: key, peer: latest.peer, recipient: recv, plmn: plmn, latest: latest, messages: sorted)
         }
         .sorted { $0.latest.timestamp > $1.latest.timestamp }
+        conversationCache = result
+        return result
+    }
+
+    // Persist each segment with the message, so reconnects and app restarts keep its identity.
+    func receive(_ message: SMSMessage, concat: SMSPDU.ConcatInfo?) {
+        guard let info = concat else { append(message); return }
+        if info.total == 1 && info.part == 1 { append(message); return }
+        guard (2...255).contains(info.total), (1...info.total).contains(info.part),
+              let line = message.localLineID, !line.isEmpty else { return }
+        let index = messages.lastIndex { item in
+            guard let group = item.multipart, group.ref == info.ref, group.total == info.total,
+                  item.direction == .incoming, item.localLineID == line, item.peer == message.peer else { return false }
+            let age = message.timestamp.timeIntervalSince(item.timestamp)
+            return (0...3600).contains(age) && (!group.complete || age < 300)
+        }
+        var updated = message
+        var group = SMSMessage.Multipart(ref: info.ref, total: info.total, parts: [:])
+        if let index, let existing = messages[index].multipart {
+            if existing.parts[info.part] == message.body { return }
+            if existing.parts[info.part] == nil {
+                updated = messages[index]
+                group = existing
+            }
+        }
+        group.parts[info.part] = message.body
+        updated.multipart = group
+        updated.body = (1...group.total).compactMap { group.parts[$0] }.joined()
+        updated.status = group.complete ? "已收到" : "长短信 · 已收 \(group.parts.count)/\(group.total) 段"
+        guard let index, messages[index].id == updated.id else { append(updated); return }
+        messages[index] = updated
+        unreadIDs.insert(updated.id)
+        save()
+        saveUnread()
+        if group.complete { SMSForwarder.shared.forwardIfEnabled(message: updated) }
     }
 
     func append(_ message: SMSMessage) {
@@ -131,7 +199,7 @@ final class SMSStore: ObservableObject {
         if message.direction == .incoming {
             unreadIDs.insert(message.id)
             saveUnread()
-            SMSForwarder.shared.forwardIfEnabled(message: message)
+            if !message.isPartial { SMSForwarder.shared.forwardIfEnabled(message: message) }
         }
         if messages.count > maxMessages {
             let dropped = messages.prefix(messages.count - maxMessages)
@@ -174,6 +242,8 @@ final class SMSStore: ObservableObject {
     }
 
     func deleteConversation(id: String) {
+        setDraft("", for: "quick." + id)
+        setDraft("", for: "thread." + id)
         unreadIDs.subtract(messages.lazy.filter { $0.conversationID == id }.map(\.id))
         messages.removeAll { $0.conversationID == id }
         save()
@@ -181,6 +251,8 @@ final class SMSStore: ObservableObject {
     }
 
     func clear() {
+        drafts.removeAll()
+        defaults.removeObject(forKey: storageKey + ".drafts")
         messages = []
         unreadIDs.removeAll()
         save()

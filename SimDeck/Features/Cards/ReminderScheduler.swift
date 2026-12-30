@@ -6,6 +6,20 @@ import UserNotifications
 final class ReminderScheduler: ObservableObject {
     @Published private(set) var isPermissionDenied = false
 
+    @Published private(set) var errors: [UUID: String] = [:]
+    @Published private(set) var nextDates: [UUID: Date] = [:]
+    private var operations: [UUID: Task<String?, Never>] = [:]
+    private var revisions: [UUID: UUID] = [:]
+
+    func refreshStatus(for cardID: UUID) async {
+        let revision = revisions[cardID]
+        await refreshPermissionStatus()
+        let requests = await UNUserNotificationCenter.current().pendingNotificationRequests()
+        guard revision == revisions[cardID], operations[cardID] == nil else { return }
+        let request = requests.first { $0.identifier == notificationID(for: cardID) }
+        nextDates[cardID] = (request?.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+    }
+
     func refreshPermissionStatus() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         isPermissionDenied = (settings.authorizationStatus == .denied)
@@ -24,10 +38,29 @@ final class ReminderScheduler: ObservableObject {
 
     @discardableResult
     func scheduleReminder(for card: SimCardRecord) async -> String? {
-        let center = UNUserNotificationCenter.current()
-        let identifier = notificationID(for: card.id)
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        guard !Task.isCancelled else { return nil }
+        let id = card.id
+        let previous = operations[id]
+        let revision = UUID()
+        revisions[id] = revision
+        let task = Task<String?, Never> { @MainActor in
+            _ = await previous?.value
+            guard self.revisions[id] == revision else { return nil }
+            let error = await self.applyReminder(for: card, id: id, revision: revision)
+            guard self.revisions[id] == revision else { return nil }
+            self.errors[id] = error
+            self.operations[id] = nil
+            return error
+        }
+        operations[id] = task
+        return await task.value
+    }
 
+    private func applyReminder(for card: SimCardRecord, id: UUID, revision: UUID) async -> String? {
+        let center = UNUserNotificationCenter.current()
+        let identifier = notificationID(for: id)
+        nextDates[id] = nil
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
         guard card.autoRenewReminderEnabled, let expiry = card.expiryDate else { return nil }
 
         let now = Date()
@@ -38,6 +71,7 @@ final class ReminderScheduler: ObservableObject {
         guard expiryStart >= todayStart else { return nil }
 
         let settings = await center.notificationSettings()
+        guard revisions[id] == revision else { return nil }
         let granted: Bool
         switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
@@ -49,6 +83,7 @@ final class ReminderScheduler: ObservableObject {
             isPermissionDenied = true
             granted = false
         }
+        guard revisions[id] == revision else { return nil }
         guard granted else { return "未获通知权限" }
 
         guard let rawFireDay = cal.date(
@@ -98,6 +133,14 @@ final class ReminderScheduler: ObservableObject {
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
         do {
             try await center.add(request)
+            guard revisions[id] == revision else { return nil }
+            let pending = await center.pendingNotificationRequests()
+            guard revisions[id] == revision else { return nil }
+            guard let stored = pending.first(where: { $0.identifier == identifier }),
+                  let next = (stored.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() else {
+                return "系统未保留该提醒，请检查通知权限或待办数量"
+            }
+            nextDates[id] = next
             return nil
         } catch {
             return error.localizedDescription
@@ -105,8 +148,21 @@ final class ReminderScheduler: ObservableObject {
     }
 
     func cancelReminder(for cardID: UUID) {
-        UNUserNotificationCenter.current()
-            .removePendingNotificationRequests(withIdentifiers: [notificationID(for: cardID)])
+        let previous = operations[cardID]
+        let revision = UUID()
+        revisions[cardID] = revision
+        errors[cardID] = nil
+        nextDates[cardID] = nil
+        let identifier = notificationID(for: cardID)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+        operations[cardID] = Task { @MainActor in
+            _ = await previous?.value
+            guard self.revisions[cardID] == revision else { return nil }
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+            self.operations[cardID] = nil
+            self.revisions[cardID] = nil
+            return nil
+        }
     }
 
     private func notificationID(for cardID: UUID) -> String {

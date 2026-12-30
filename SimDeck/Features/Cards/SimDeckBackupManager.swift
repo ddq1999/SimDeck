@@ -268,10 +268,24 @@ enum SimDeckBackupManager {
         return SymmetricKey(data: Data(derived))
     }
 
+    static func copyID(for id: UUID, iccid: String) -> UUID {
+        // Stable ID prevents a repeated "keep both" from creating a third copy.
+        let key = "SimDeck backup copy/\(id.uuidString)/\(iccid.filter(\.isNumber))"
+        let bytes = Array(SHA256.hash(data: Data(key.utf8)))
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                           bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+                           bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    static func cardPlan(for snapshot: SimDeckBackupSnapshot, local: [SimCardRecord]) throws -> BackupCardPlan {
+        guard snapshot.schemaVersion == 1 else { throw BackupError.unsupportedSchema(snapshot.schemaVersion) }
+        return try BackupCardPlan(local: local.map { .init($0.id, $0.iccid) }, incoming: snapshot.cards.map { .init($0.id, $0.iccid) })
+    }
+
     static func importBackup(
         data: Data,
         modelContext: ModelContext,
-        existingCards: [SimCardRecord],
+        policy: BackupCardPlan.Policy,
         reminderScheduler: ReminderScheduler,
         smsStore: SMSStore? = nil,
         voWiFiManager: VoWiFiManager? = nil
@@ -299,20 +313,30 @@ enum SimDeckBackupManager {
             fetchedExisting.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        var cardsByICCID: [String: SimCardRecord] = [:]
-        for card in fetchedExisting {
-            let clean = card.iccid.filter(\.isNumber)
-            if !clean.isEmpty, cardsByICCID[clean] == nil {
-                cardsByICCID[clean] = card
-            }
-        }
-
+        let plan = try cardPlan(for: snapshot, local: fetchedExisting)
+        var protectedICCIDs = Set<String>()
+        var skipped = 0
         var cardsToRemind: [SimCardRecord] = []
 
         do {
             for dto in snapshot.cards {
                 let cleanICCID = dto.iccid.filter(\.isNumber)
-                let matched = cardsByID[dto.id] ?? (cleanICCID.isEmpty ? nil : cardsByICCID[cleanICCID])
+                let conflict = plan.conflicts.contains(dto.id)
+                let keepBoth = conflict && policy == .keepBoth
+                if conflict && (policy != .merge || plan.ambiguous.contains(dto.id)) {
+                    if !cleanICCID.isEmpty { protectedICCIDs.insert(cleanICCID) }
+                    if let original = cardsByID[dto.id] { protectedICCIDs.insert(original.iccid.filter(\.isNumber)) }
+                    if !keepBoth { skipped += 1; continue }
+                }
+                let matched = keepBoth ? nil : plan.matches[dto.id].flatMap { cardsByID[$0] }
+                var newID = dto.id
+                if keepBoth {
+                    newID = copyID(for: dto.id, iccid: dto.iccid)
+                    if cardsByID[newID] != nil || snapshot.cards.contains(where: { $0.id == newID }) {
+                        skipped += 1
+                        continue
+                    }
+                }
 
                 let target: SimCardRecord
                 if let existing = matched {
@@ -331,7 +355,7 @@ enum SimDeckBackupManager {
                     updatedCards += 1
                 } else {
                     let newCard = SimCardRecord(
-                        id: dto.id,
+                        id: newID,
                         nickname: dto.nickname,
                         iccid: dto.iccid,
                         carrier: dto.carrier,
@@ -347,17 +371,11 @@ enum SimDeckBackupManager {
                     )
                     modelContext.insert(newCard)
                     cardsByID[newCard.id] = newCard
-                    if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
-                        cardsByICCID[cleanICCID] = newCard
-                    }
                     target = newCard
                     addedCards += 1
                 }
 
                 idMap[dto.id] = target.id
-                if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
-                    cardsByICCID[cleanICCID] = target
-                }
 
                 var existingBillIDs = Set(target.bills.map(\.id))
                 for b in dto.bills where !existingBillIDs.contains(b.id) {
@@ -385,11 +403,11 @@ enum SimDeckBackupManager {
         }
 
         let stringIDMap: [String: String] = Dictionary(uniqueKeysWithValues: idMap.map { ($0.key.uuidString, $0.value.uuidString) })
-        func remapKey(_ raw: String) -> String { stringIDMap[raw] ?? raw }
+        func remapKey(_ raw: String) -> String? { stringIDMap[raw.uppercased()] }
         func remapDict<V>(_ dict: [String: V]) -> [String: V] {
             var out: [String: V] = [:]
             for (k, v) in dict {
-                out[remapKey(k)] = v
+                if let key = remapKey(k) { out[key] = v }
             }
             return out
         }
@@ -397,32 +415,32 @@ enum SimDeckBackupManager {
         // Remap keep-alive history arrays carefully when merging two IDs into the same target card
         var remappedKeepAlive: [String: [Double]] = [:]
         for (k, vals) in snapshot.keepAliveHistory {
-            let rk = remapKey(k)
+            guard let rk = remapKey(k) else { continue }
             remappedKeepAlive[rk, default: []].append(contentsOf: vals)
         }
         KeepAliveHistoryStore.shared.mergeAll(remappedKeepAlive)
-        ProfileMetadataStore.shared.mergeAll(snapshot.profileMetadata)
+        ProfileMetadataStore.shared.mergeAll(snapshot.profileMetadata.filter { !protectedICCIDs.contains($0.key.filter(\.isNumber)) })
         CarrierIconStore.shared.mergeURLs(remapDict(snapshot.carrierIconURLs))
         CardVisualStore.shared.mergeVisualPrefs(
             themes: remapDict(snapshot.cardThemeOverrides),
-            masked: snapshot.maskedCardIDs.map(remapKey)
+            masked: snapshot.maskedCardIDs.compactMap(remapKey)
         )
         if let imei = snapshot.customIMEI, !imei.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             UserDefaults.standard.set(imei, forKey: customIMEIKey)
         }
         if let policies = snapshot.voWiFiCardPolicies {
-            VoWiFiCardPolicyStore.shared.mergeAll(policies)
+            VoWiFiCardPolicyStore.shared.mergeAll(policies.filter { !$0.key.hasPrefix("iccid:") || !protectedICCIDs.contains($0.key.filter(\.isNumber)) })
         }
         voWiFiManager?.reloadActivePolicy()
         CardOrganizationStore.shared.mergeAll(
             groups: snapshot.cardGroupsList,
             cardGroupMap: snapshot.cardGroupMap.map(remapDict),
-            orderedIDs: snapshot.cardOrderIDs?.map(remapKey)
+            orderedIDs: snapshot.cardOrderIDs?.compactMap(remapKey)
         )
         if let accounts = snapshot.linkedAccounts {
             var remappedAccounts: [String: [LinkedAccountItem]] = [:]
             for (k, list) in accounts {
-                let rk = remapKey(k)
+                guard let rk = remapKey(k) else { continue }
                 remappedAccounts[rk, default: []].append(contentsOf: list)
             }
             LinkedAccountsStore.shared.mergeAll(remappedAccounts)
@@ -431,6 +449,7 @@ enum SimDeckBackupManager {
             SMSTemplateStore.shared.mergeAll(templates)
         }
         var warnings: [String] = []
+        if skipped > 0 { warnings.append("已跳过 \(skipped) 张冲突或重复卡片及其关联数据。") }
         if let vaultItems = snapshot.lpaVaultItems, !LPAVaultStore.shared.mergeAll(vaultItems) {
             warnings.append("激活码库未恢复：" + (LPAVaultStore.shared.lastError ?? "请重试"))
         }
@@ -480,6 +499,9 @@ struct SimDeckBackupSheet: View {
     @State private var encryptExport = false
     @State private var exportPassword = ""
     @State private var exportPasswordConfirm = ""
+    @State private var pendingImport: Data?
+    @State private var conflictSummary = ""
+    @State private var showConflicts = false
     @State private var pendingEncryptedData: Data?
     @State private var importPassword = ""
     @State private var importPasswordError: String?
@@ -660,6 +682,12 @@ struct SimDeckBackupSheet: View {
                 }
             }
             .navigationTitle("备份与恢复")
+            .confirmationDialog("如何处理冲突卡片？", isPresented: $showConflicts, titleVisibility: .visible) {
+                Button("合并明确匹配项，跳过歧义项") { resolveConflicts(.merge) }
+                Button("跳过所有冲突卡片") { resolveConflicts(.skip) }
+                Button("保留两张，另建副本") { resolveConflicts(.keepBoth) }
+                Button("取消", role: .cancel) { pendingImport = nil }
+            } message: { Text(conflictSummary) }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -759,11 +787,35 @@ struct SimDeckBackupSheet: View {
         }
     }
 
-    private func performImport(plainData: Data) async throws {
+    private func resolveConflicts(_ policy: BackupCardPlan.Policy) {
+        guard let data = pendingImport, !isImporting else { return }
+        pendingImport = nil
+        isImporting = true
+        Task {
+            defer { isImporting = false }
+            do { try await performImport(plainData: data, policy: policy) }
+            catch { isError = true; statusMessage = "恢复失败：\(error.localizedDescription)" }
+        }
+    }
+
+    private func performImport(plainData: Data, policy: BackupCardPlan.Policy? = nil) async throws {
+        if policy == nil {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let snapshot = try decoder.decode(SimDeckBackupSnapshot.self, from: plainData)
+            let local = try modelContext.fetch(FetchDescriptor<SimCardRecord>())
+            let plan = try SimDeckBackupManager.cardPlan(for: snapshot, local: local)
+            if !plan.conflicts.isEmpty {
+                pendingImport = plainData
+                conflictSummary = "发现 \(plan.conflicts.count) 张 UUID 或 ICCID 重复的卡片，其中 \(plan.ambiguous.count) 张无法唯一匹配。合并会使用备份中的卡片信息并补充账单。保留两张时将保护原卡的共享配置。"
+                showConflicts = true
+                return
+            }
+        }
         let res = try await SimDeckBackupManager.importBackup(
             data: plainData,
             modelContext: modelContext,
-            existingCards: cards,
+            policy: policy ?? .skip,
             reminderScheduler: container.reminderScheduler,
             smsStore: container.voWiFiManager.smsStore,
             voWiFiManager: container.voWiFiManager
@@ -771,7 +823,7 @@ struct SimDeckBackupSheet: View {
         isError = !res.warnings.isEmpty
         let summary = "新增 \(res.addedCards) 张卡、更新 \(res.updatedCards) 张卡、新增 \(res.addedBills) 条账单、\(res.addedSMS) 条短信、\(res.addedCalls) 条通话"
         statusMessage = isError
-            ? "⚠️ 部分恢复：" + summary + "\n" + res.warnings.joined(separator: "\n") + "\n请解决以上问题后重新导入。"
+            ? "⚠️ 部分恢复：" + summary + "\n" + res.warnings.joined(separator: "\n")
             : "✅ 恢复完成：" + summary
     }
 

@@ -28,7 +28,6 @@ struct CardDetailView: View {
     @State private var isLoaded = false
     @State private var didEditCardFields = false
     @State private var lastReconciledSnapshot: (nickname: String, carrier: String, phoneNumber: String)? = nil
-    @State private var notificationsDenied = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -286,22 +285,10 @@ struct CardDetailView: View {
                         .onChange(of: card.autoRenewReminderEnabled) { _, _ in
                             Task {
                                 await container.reminderScheduler.scheduleReminder(for: card)
-                                notificationsDenied = container.reminderScheduler.isPermissionDenied
                             }
                         }
-                    if card.autoRenewReminderEnabled && notificationsDenied {
-                        HStack(spacing: 8) {
-                            Label("系统通知权限已关闭，保号提醒无法送达", systemImage: "bell.slash.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Spacer()
-                            Button("前往设置") {
-                                if let url = URL(string: UIApplication.openSettingsURLString) {
-                                    UIApplication.shared.open(url)
-                                }
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
+                    if card.autoRenewReminderEnabled {
+                        ReminderStatusView(scheduler: container.reminderScheduler, card: card)
                     }
                     LabeledContent("提前提醒（天）") {
                         TextField("天数", text: $leadDaysText)
@@ -320,7 +307,6 @@ struct CardDetailView: View {
                                         guard !Task.isCancelled else { return }
                                         reminderDebounceTask = nil
                                         await container.reminderScheduler.scheduleReminder(for: card)
-                                        notificationsDenied = container.reminderScheduler.isPermissionDenied
                                     }
                                 }
                             }
@@ -478,7 +464,6 @@ struct CardDetailView: View {
             guard !Task.isCancelled else { return }
             isLoaded = true
             await container.reminderScheduler.refreshPermissionStatus()
-            notificationsDenied = container.reminderScheduler.isPermissionDenied
             if iconStore.iconURL(forKey: card.id.uuidString) == nil, !card.carrier.isEmpty {
                 await iconStore.fetchAndAssignIfNeeded(
                     forKey: card.id.uuidString,
@@ -545,7 +530,8 @@ struct CardDetailView: View {
         } message: {
             let days = max(1, card.renewalCycleDays)
             let newDate = Calendar.current.date(byAdding: .day, value: days, to: Date()) ?? Date()
-            Text("确认已完成「\(card.nickname)」保号？\n到期日期将按周期（\(days) 天）更新至 \(newDate.formatted(date: .abbreviated, time: .omitted))，并同步更新提醒。")
+            let repeated = lastKeepAliveDate.map { Calendar.current.isDateInToday($0) } ?? false
+            Text((repeated ? "今天已记录过保号，再次确认会新增一条记录。\n" : "") + "确认已完成「\(card.nickname)」保号？\n到期日期将按周期（\(days) 天）更新至 \(newDate.formatted(date: .abbreviated, time: .omitted))，并同步更新提醒。")
         }
         .sheet(isPresented: $showingAddBill) {
             AddBillSheet(card: card)
@@ -708,5 +694,34 @@ private struct AddBillSheet: View {
                 }
             }
         }
+    }
+}
+
+private struct ReminderStatusView: View {
+    @ObservedObject var scheduler: ReminderScheduler
+    let card: SimCardRecord
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if scheduler.isPermissionDenied {
+                Label("系统通知权限已关闭", systemImage: "bell.slash.fill").foregroundStyle(.orange)
+                Button("前往设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            } else if let error = scheduler.errors[card.id] {
+                Text("提醒未排入系统：" + error).foregroundStyle(.orange)
+            } else if let next = scheduler.nextDates[card.id] {
+                LabeledContent("下次提醒", value: next.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                Text((card.daysUntilExpiry ?? 0) < 0 ? "已过期，未安排提醒" : "暂无已确认的提醒")
+            }
+            if scheduler.errors[card.id] != nil || scheduler.nextDates[card.id] == nil {
+                Button("重新安排提醒") { Task { await scheduler.scheduleReminder(for: card) } }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .font(.caption)
+        .task(id: scenePhase) { if scenePhase == .active { await scheduler.refreshStatus(for: card.id) } }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SwiftUI
 
 struct TelegramBotConfig: Identifiable, Codable, Equatable {
@@ -94,6 +95,12 @@ struct SMSForwardRetryItem: Identifiable, Codable {
     let message: SMSMessage
     var attempt: Int
     var nextRetryAt: Date
+    var destinationID: String? = nil
+
+    static func fingerprint(_ fields: [String]) -> String {
+        let data = (try? JSONEncoder().encode(fields)) ?? Data()
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
 }
 
 @MainActor
@@ -101,7 +108,10 @@ final class SMSForwarder: ObservableObject {
     static let shared = SMSForwarder()
 
     @Published var isEnabled: Bool {
-        didSet { UserDefaults.standard.set(isEnabled, forKey: Keys.isEnabled) }
+        didSet {
+            UserDefaults.standard.set(isEnabled, forKey: Keys.isEnabled)
+            if isEnabled && !pendingRetries.isEmpty { ensureRetryLoopRunning() }
+        }
     }
     @Published var barkEnabled: Bool {
         didSet { UserDefaults.standard.set(barkEnabled, forKey: Keys.barkEnabled) }
@@ -223,7 +233,7 @@ final class SMSForwarder: ObservableObject {
     }
 
     func forwardIfEnabled(message: SMSMessage) {
-        guard message.direction == .incoming else { return }
+        guard message.direction == .incoming, !message.isPartial else { return }
         let eval = SMSRuleEngine.shared.evaluate(message: message)
         Task {
             await SMSRuleEngine.shared.executeSideEffects(for: message, eval: eval)
@@ -275,11 +285,12 @@ final class SMSForwarder: ObservableObject {
         let title = "SimDeck 短信 · \(message.peer)\(lineTag)"
 
         if restrictedBotIDs == nil, (isEnabled || forceSend), barkEnabled, !trimmed(barkURL).isEmpty {
+            let target = SMSForwardRetryItem.fingerprint([trimmed(barkURL)])
             let res = await sendBark(title: title, body: message.body)
             appendLog(channel: "Bark", succeeded: res.ok, summary: res.detail)
             summaries.append("Bark: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
             if !res.ok && res.retryable && allowRetry {
-                enqueueRetry(channel: .bark, botID: nil, chatID: nil, title: title, message: message)
+                enqueueRetry(channel: .bark, botID: nil, chatID: nil, title: title, message: message, target: target)
             }
         }
 
@@ -308,34 +319,63 @@ final class SMSForwarder: ObservableObject {
                 matchedBotCount += 1
                 let markup = (bot.remoteControlEnabled && bot.remoteSMSEnabled) ? replyMarkupForSMS : nil
                 for chatID in bot.parsedChatIDs {
+                    guard forceSend || (isEnabled && telegramBots.contains(bot)) else { continue }
+                    let target = SMSForwardRetryItem.fingerprint([bot.trimmedToken, chatID])
                     let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
                     let label = "TG(\(bot.displayName)→\(chatID.suffix(4)))"
                     appendLog(channel: label, succeeded: res.ok, summary: res.detail)
                     summaries.append("\(label): \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
                     if !res.ok && res.retryable && allowRetry {
-                        enqueueRetry(channel: .telegram, botID: bot.id, chatID: chatID, title: title, message: message)
+                        enqueueRetry(channel: .telegram, botID: bot.id, chatID: chatID, title: title, message: message, target: target)
                     }
                 }
             }
-            if let restrictedBotIDs, !restrictedBotIDs.isEmpty, matchedBotCount == 0 {
+            if restrictedBotIDs != nil, matchedBotCount == 0 {
                 appendLog(channel: "规则定向转发", succeeded: false, summary: "目标 Bot 已删除或配置无效，短信未转发")
                 summaries.append("规则定向转发: ⚠️ 目标 Bot 已删除或配置无效")
             }
         }
 
         if restrictedBotIDs == nil, (isEnabled || forceSend), webhookEnabled, !trimmed(webhookURL).isEmpty {
+            let target = SMSForwardRetryItem.fingerprint([trimmed(webhookURL), trimmed(webhookBearerToken)])
             let res = await sendWebhook(message: message)
             appendLog(channel: "Webhook", succeeded: res.ok, summary: res.detail)
             summaries.append("Webhook: \(res.ok ? "✅ 成功" : "❌ \(res.detail)")")
             if !res.ok && res.retryable && allowRetry {
-                enqueueRetry(channel: .webhook, botID: nil, chatID: nil, title: title, message: message)
+                enqueueRetry(channel: .webhook, botID: nil, chatID: nil, title: title, message: message, target: target)
             }
         }
 
         return summaries
     }
 
-    private func enqueueRetry(channel: SMSForwardRetryItem.Channel, botID: UUID?, chatID: String?, title: String, message: SMSMessage) {
+    func removeRetry(_ id: UUID) {
+        pendingRetries.removeAll { $0.id == id }
+        saveRetries()
+    }
+
+    func pauseReason(_ item: SMSForwardRetryItem) -> String? {
+        guard isEnabled else { return "自动转发已关闭" }
+        let rule = SMSRuleEngine.shared.evaluate(message: item.message)
+        guard !rule.suppressDefaultForward else { return "短信已静音" }
+        let current: String
+        switch item.channel {
+        case .bark:
+            guard barkEnabled, !trimmed(barkURL).isEmpty, rule.restrictedBotIDs == nil else { return "渠道已关闭或规则已变更" }
+            current = SMSForwardRetryItem.fingerprint([trimmed(barkURL)])
+        case .webhook:
+            guard webhookEnabled, !trimmed(webhookURL).isEmpty, rule.restrictedBotIDs == nil else { return "渠道已关闭或规则已变更" }
+            current = SMSForwardRetryItem.fingerprint([trimmed(webhookURL), trimmed(webhookBearerToken)])
+        case .telegram:
+            guard let bot = telegramBots.first(where: { $0.id == item.botID }), bot.isValid,
+                  let chat = item.chatID, bot.parsedChatIDs.contains(chat),
+                  rule.restrictedBotIDs?.contains(bot.id) ?? bot.forwardEnabled else { return "目标已停用或规则已变更" }
+            current = SMSForwardRetryItem.fingerprint([bot.trimmedToken, chat])
+        }
+        return current == item.destinationID ? nil : "原目标不匹配，请核对后手动处理"
+    }
+
+    private func enqueueRetry(channel: SMSForwardRetryItem.Channel, botID: UUID?, chatID: String?, title: String, message: SMSMessage, target: String) {
         let item = SMSForwardRetryItem(
             id: UUID(),
             channel: channel,
@@ -344,7 +384,8 @@ final class SMSForwarder: ObservableObject {
             title: title,
             message: message,
             attempt: 0,
-            nextRetryAt: Date().addingTimeInterval(retryDelays[0])
+            nextRetryAt: Date().addingTimeInterval(retryDelays[0]),
+            destinationID: target
         )
         pendingRetries.append(item)
         if pendingRetries.count > maxPendingQueue {
@@ -355,7 +396,7 @@ final class SMSForwarder: ObservableObject {
     }
 
     private func ensureRetryLoopRunning() {
-        guard retryLoopTask == nil else { return }
+        guard isEnabled, retryLoopTask == nil else { return }
         let loopID = UUID()
         retryLoopID = loopID
         retryLoopTask = Task { [weak self] in
@@ -367,9 +408,11 @@ final class SMSForwarder: ObservableObject {
             }
             while !Task.isCancelled {
                 guard let self, self.retryLoopID == loopID else { break }
-                if self.pendingRetries.isEmpty { break }
+                if !self.isEnabled || self.pendingRetries.isEmpty { break }
                 await self.processDueRetries()
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard self.isEnabled, !self.pendingRetries.isEmpty else { break }
+                let paused = self.pendingRetries.allSatisfy { self.pauseReason($0) != nil }
+                try? await Task.sleep(for: .seconds(paused ? 60 : 5))
             }
         }
     }
@@ -380,6 +423,8 @@ final class SMSForwarder: ObservableObject {
         guard !due.isEmpty else { return }
 
         for item in due {
+            guard !Task.isCancelled, isEnabled else { break }
+            guard pauseReason(item) == nil else { continue }
             guard let idx = pendingRetries.firstIndex(where: { $0.id == item.id }) else { continue }
             let nextAttempt = item.attempt + 1
             let res: (ok: Bool, retryable: Bool, detail: String)
@@ -635,13 +680,29 @@ struct SMSForwardSettingsSheet: View {
                     }
                     if !forwarder.pendingRetries.isEmpty {
                         HStack {
-                            Label("待重试队列：\(forwarder.pendingRetries.count) 条", systemImage: "arrow.triangle.2.circlepath")
+                            NavigationLink {
+                                List {
+                                    ForEach(forwarder.pendingRetries) { item in
+                                        VStack(alignment: .leading) {
+                                            Text("\(item.channel.rawValue) · \(item.message.timestamp.formatted())")
+                                            Text(PrivacyManager.shared.isPrivacyMaskEnabled ? "••••••" : item.message.body).lineLimit(3)
+                                            if let reason = forwarder.pauseReason(item) {
+                                                Text("已暂停 · \(reason)").foregroundStyle(.orange)
+                                            } else { Text("已重试 \(item.attempt) 次").foregroundStyle(.secondary) }
+                                        }.font(.caption)
+                                        .swipeActions { Button("删除", role: .destructive) { forwarder.removeRetry(item.id) } }
+                                    }
+                                }.navigationTitle("待重试短信")
+                            } label: {
+                                Label("待重试队列：\(forwarder.pendingRetries.count) 条", systemImage: "arrow.triangle.2.circlepath")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
+                            }
                             Spacer()
                             Button("清空") {
                                 forwarder.clearPendingRetries()
                             }
+                            .buttonStyle(.borderless)
                             .font(.caption)
                             .foregroundStyle(.red)
                         }

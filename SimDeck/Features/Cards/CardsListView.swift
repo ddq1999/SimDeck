@@ -20,6 +20,9 @@ struct CardsListView: View {
     @State private var editingMetaCard: SimCardRecord?
     @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
+    @State private var pendingDeletions: [UUID: Task<Void, Never>] = [:]
+    @State private var deletionError: String?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var deletingCard: SimCardRecord?
     @State private var keepAliveRefreshToken = 0
     @State private var activeFilter: CardFilter = .all
@@ -59,6 +62,7 @@ struct CardsListView: View {
     private var filteredCards: [SimCardRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         var result = cards.filter { card in
+            guard pendingDeletions[card.id] == nil else { return false }
             switch activeFilter {
             case .all:
                 return true
@@ -174,6 +178,12 @@ struct CardsListView: View {
     private var cardsNavigationContent: some View {
         mainCardsContent
             .overlay(alignment: .top) { copiedToastOverlay }
+            .safeAreaInset(edge: .bottom) { pendingActions }
+            .onDisappear { undoDeletions() }
+            .onChange(of: scenePhase) { _, phase in if phase == .background { undoDeletions() } }
+            .alert("删除失败", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
+                Button("知道了", role: .cancel) {}
+            } message: { Text(deletionError ?? "") }
             .navigationTitle("我的卡片")
             .onChange(of: orgStore.lastRenameEvent.token) { _, _ in
                 let ev = orgStore.lastRenameEvent
@@ -211,7 +221,8 @@ struct CardsListView: View {
             } message: { card in
                 let days = max(1, card.renewalCycleDays)
                 let newDate = Calendar.current.date(byAdding: .day, value: days, to: Date()) ?? Date()
-                Text("确认已完成「\(card.nickname)」保号？\n到期日期将按周期（\(days) 天）更新至 \(newDate.formatted(date: .abbreviated, time: .omitted))，并同步更新提醒。")
+                let repeated = keepAliveStore.latestDate(for: card.id).map { Calendar.current.isDateInToday($0) } ?? false
+                Text((repeated ? "今天已记录过保号，再次确认会新增一条记录。\n" : "") + "确认已完成「\(card.nickname)」保号？\n到期日期将按周期（\(days) 天）更新至 \(newDate.formatted(date: .abbreviated, time: .omitted))，并同步更新提醒。")
             }
             .alert(
                 "删除卡片",
@@ -223,19 +234,53 @@ struct CardsListView: View {
             ) { card in
                 Button("取消", role: .cancel) { deletingCard = nil }
                 Button("删除", role: .destructive) {
-                    let deletedID = card.id
-                    container.reminderScheduler.cancelReminder(for: deletedID)
-                    CardVisualStore.shared.removeAllData(for: deletedID)
-                    CardOrganizationStore.shared.removeCard(id: deletedID)
-                    LinkedAccountsStore.shared.clear(for: deletedID)
-                    CarrierIconStore.shared.clearIcon(forKey: deletedID.uuidString, suppressAutoFetch: false)
-                    KeepAliveHistoryStore.shared.clear(for: deletedID)
-                    modelContext.delete(card)
+                    queueDeletion(card.id)
                     deletingCard = nil
                 }
             } message: { card in
                 Text("确定删除「\(card.nickname)」及其账单和提醒记录吗？")
             }
+    }
+
+    private var pendingActions: some View {
+        VStack(spacing: 6) {
+            if !pendingDeletions.isEmpty {
+                HStack {
+                    Text("已移除 \(pendingDeletions.count) 张卡片")
+                    Spacer()
+                    Button("撤销删除") { undoDeletions() }
+                }.padding().background(.regularMaterial)
+            }
+            ReminderFailureBanner(scheduler: container.reminderScheduler, cards: cards)
+        }
+    }
+
+    private func undoDeletions() {
+        for task in pendingDeletions.values { task.cancel() }
+        pendingDeletions.removeAll()
+    }
+
+    private func queueDeletion(_ id: UUID) {
+        guard pendingDeletions[id] == nil else { return }
+        pendingDeletions[id] = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard !Task.isCancelled, pendingDeletions.removeValue(forKey: id) != nil,
+                  let card = cards.first(where: { $0.id == id }) else { return }
+            do {
+                if modelContext.hasChanges { try modelContext.save() }
+                modelContext.delete(card)
+                do { try modelContext.save() } catch { modelContext.rollback(); throw error }
+            } catch {
+                deletionError = "未删除关联记录。" + error.localizedDescription
+                return
+            }
+            container.reminderScheduler.cancelReminder(for: id)
+            CardVisualStore.shared.removeAllData(for: id)
+            CardOrganizationStore.shared.removeCard(id: id)
+            LinkedAccountsStore.shared.clear(for: id)
+            CarrierIconStore.shared.clearIcon(forKey: id.uuidString, suppressAutoFetch: false)
+            KeepAliveHistoryStore.shared.clear(for: id)
+        }
     }
 
     @ViewBuilder
@@ -1281,5 +1326,19 @@ private struct AddSimCardSheet: View {
             }
         }
         dismiss()
+    }
+}
+
+private struct ReminderFailureBanner: View {
+    @ObservedObject var scheduler: ReminderScheduler
+    let cards: [SimCardRecord]
+    var body: some View {
+        if let card = cards.first(where: { scheduler.errors[$0.id] != nil }), let error = scheduler.errors[card.id] {
+            HStack {
+                Text("\(card.nickname) 提醒失败：\(error)").font(.caption)
+                Spacer()
+                Button("重试") { Task { await scheduler.scheduleReminder(for: card) } }
+            }.padding().background(.regularMaterial)
+        }
     }
 }

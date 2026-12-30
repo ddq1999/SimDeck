@@ -206,17 +206,14 @@ final class SMSRuleEngine: ObservableObject {
             case .muteForward:
                 suppressDefault = true
             case .routeToBots:
-                if !rule.targetBotIDs.isEmpty {
-                    var set = restrictedBots ?? Set<UUID>()
-                    set.formUnion(rule.targetBotIDs)
-                    restrictedBots = set
-                }
+                // An empty set blocks delivery. Only nil allows the default channels.
+                restrictedBots = (restrictedBots ?? []).union(rule.targetBotIDs)
             case .customWebhook:
                 webhookIDs.append(rule.id)
             case .autoReply:
                 let t = rule.autoReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty && replyText == nil {
-                    replyText = t
+                    replyText = rule.autoReplyText
                 }
             }
         }
@@ -326,6 +323,10 @@ struct SMSRuleManagerSheet: View {
                                                 title: rule.actionType.rawValue,
                                                 color: rule.actionType == .muteForward ? .orange : .blue
                                             )
+                                        }
+                                        if rule.actionType == .routeToBots && rule.targetBotIDs.isEmpty {
+                                            Label("目标 Bot 已失效，已阻止默认转发，请重新配置", systemImage: "exclamationmark.triangle")
+                                                .font(.caption).foregroundStyle(.orange)
                                         }
                                         Text(ruleConditionSummary(rule))
                                             .font(.caption2)

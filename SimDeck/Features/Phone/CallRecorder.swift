@@ -51,6 +51,8 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
     @Published private(set) var recordingDuration: TimeInterval = 0
     @Published private(set) var recordings: [CallRecordingItem] = []
 
+    @Published private(set) var unindexedFiles: [String] = []
+    @Published private(set) var storageWarning: String?
     private let writerQueue = DispatchQueue(label: "com.example.simdeck.callrecorder", qos: .utility)
     private let stateLock = NSLock()
     private var recordingFlag = false
@@ -62,8 +64,8 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
     private var activeStart = Date()
     private var activeSampleRate = 16000
     private var bytesWritten: UInt32 = 0
-    private var remoteQueue: [Int16] = []
-    private var localQueue: [Int16] = []
+    private var remoteQueue: ArraySlice<Int16> = []
+    private var localQueue: ArraySlice<Int16> = []
     private var durationTimer: Timer?
 
     private let storageKey = "simdeck.call_recordings.v1"
@@ -76,17 +78,64 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
     }()
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode([CallRecordingItem].self, from: data) {
-            recordings = decoded.filter { FileManager.default.fileExists(atPath: dirURL.appendingPathComponent($0.fileName).path) }
-        }
-        let knownFiles = Set(recordings.map(\.fileName))
-        let dir = dirURL
-        writerQueue.async {
-            guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
-            for name in files where name.hasPrefix("call_") && name.hasSuffix(".wav") && !knownFiles.contains(name) {
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        if let data = UserDefaults.standard.data(forKey: storageKey) {
+            if let decoded = try? JSONDecoder().decode([CallRecordingItem].self, from: data) {
+                recordings = decoded
+            } else {
+                UserDefaults.standard.set(data, forKey: storageKey + ".unreadable")
+                storageWarning = "录音索引读取失败，原文件已保留，请检查待恢复录音。"
             }
+        }
+        let known = Set(recordings.map(\.fileName))
+        let dir = dirURL
+        writerQueue.async { [weak self] in
+            guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+            let missing = files.filter { $0.hasPrefix("call_") && $0.hasSuffix(".wav") && !known.contains($0) }
+            Task { @MainActor [weak self] in self?.unindexedFiles = missing.sorted() }
+        }
+    }
+
+    // Recover only the mono PCM format emitted by this recorder. Never rewrite an unknown file.
+    static func recoverWAV(at url: URL) throws -> CallRecordingItem {
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        let header = try handle.read(upToCount: 44) ?? Data()
+        let size = try handle.seekToEnd()
+        guard header.count == 44, size > 44, size <= UInt64(UInt32.max), size.isMultiple(of: 2) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let rate = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self)) }
+        guard (8000...192000).contains(rate) else { throw CocoaError(.fileReadCorruptFile) }
+        let length = UInt32(size - 44)
+        let expected = makeWAVHeader(dataSize: length, sampleRate: rate, channels: 1, bitsPerSample: 16)
+        if header != expected {
+            guard header == makeWAVHeader(dataSize: 0, sampleRate: rate, channels: 1, bitsPerSample: 16) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: expected)
+        }
+        let date = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+        return CallRecordingItem(phoneNumber: "已恢复录音", createdAt: date,
+            durationSeconds: Double(length) / Double(rate * 2), fileName: url.lastPathComponent, sampleRate: Int(rate))
+    }
+
+    func unindexedURL(_ name: String) -> URL { dirURL.appendingPathComponent(name) }
+
+    @MainActor func recover(_ name: String, delete: Bool = false) {
+        guard unindexedFiles.contains(name) else { return }
+        let url = dirURL.appendingPathComponent(name)
+        do {
+            if delete { try FileManager.default.removeItem(at: url) }
+            else {
+                let item = try Self.recoverWAV(at: url)
+                recordings.insert(item, at: 0)
+                saveMetadata()
+            }
+            unindexedFiles.removeAll { $0 == name }
+            storageWarning = nil
+        } catch {
+            storageWarning = "处理录音失败，原文件已保留：\(error.localizedDescription)"
         }
     }
 
@@ -237,9 +286,13 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
 
             let totalDataBytes = self.bytesWritten
             let header = Self.makeWAVHeader(dataSize: totalDataBytes, sampleRate: UInt32(self.activeSampleRate), channels: 1, bitsPerSample: 16)
-            try? handle.seek(toOffset: 0)
-            try? handle.write(contentsOf: header)
-            try? handle.close()
+            var finalized = false
+            do {
+                try handle.seek(toOffset: 0)
+                try handle.write(contentsOf: header)
+                try handle.close()
+                finalized = true
+            } catch { try? handle.close() }
 
             let duration = Double(totalDataBytes) / Double(max(1, self.activeSampleRate * 2))
             let item = CallRecordingItem(
@@ -260,6 +313,13 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             self.remoteQueue.removeAll()
             self.localQueue.removeAll()
 
+            if !finalized {
+                Task { @MainActor [weak self] in
+                    self?.unindexedFiles.append(url.lastPathComponent)
+                    self?.storageWarning = "录音未能正常结束，原文件已保留，请尝试恢复。"
+                }
+                return
+            }
             if totalDataBytes == 0 {
                 try? FileManager.default.removeItem(at: url)
                 return
@@ -276,7 +336,8 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
     @MainActor
     func deleteRecording(id: UUID) {
         if let item = recordings.first(where: { $0.id == id }) {
-            try? FileManager.default.removeItem(at: fileURL(for: item))
+            do { try FileManager.default.removeItem(at: fileURL(for: item)) }
+            catch { storageWarning = error.localizedDescription; return }
         }
         recordings.removeAll { $0.id == id }
         saveMetadata()
@@ -311,8 +372,8 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
 
         var mixed = [Int16](repeating: 0, count: count)
         for i in 0..<count {
-            let r = i < remoteQueue.count ? Int32(remoteQueue[i]) : 0
-            let l = i < localQueue.count ? Int32(localQueue[i]) : 0
+            let r = i < remoteQueue.count ? Int32(remoteQueue[remoteQueue.startIndex + i]) : 0
+            let l = i < localQueue.count ? Int32(localQueue[localQueue.startIndex + i]) : 0
             let sum = r + l
             mixed[i] = Int16(max(Int32(Int16.min), min(Int32(Int16.max), sum)))
         }
@@ -327,6 +388,9 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
             localQueue.removeAll(keepingCapacity: true)
         }
 
+        // Compact occasionally, without shifting every frame on the audio path.
+        if remoteQueue.startIndex > 32768 { remoteQueue = ArraySlice(Array(remoteQueue)) }
+        if localQueue.startIndex > 32768 { localQueue = ArraySlice(Array(localQueue)) }
         let data = mixed.withUnsafeBufferPointer { Data(buffer: $0) }
         let maxWavData = UInt32.max - 44
         guard bytesWritten < maxWavData else { return }
@@ -334,6 +398,8 @@ final class CallRecorder: ObservableObject, @unchecked Sendable {
         let slice = allowed == data.count ? data : data.prefix(allowed)
         if (try? handle.write(contentsOf: slice)) != nil {
             bytesWritten &+= UInt32(slice.count)
+        } else {
+            Task { @MainActor [weak self] in self?.storageWarning = "写入录音失败，录音可能不完整，请检查存储空间。" }
         }
     }
 
@@ -373,13 +439,29 @@ struct CallRecordingsSheet: View {
     @ObservedObject private var recorder = CallRecorder.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
     @State private var selectedItem: CallRecordingItem?
+    @State private var deletingFile: String?
     @State private var deletingItem: CallRecordingItem?
     @State private var showingSettings = false
 
     var body: some View {
         NavigationStack {
             List {
-                if recorder.recordings.isEmpty {
+                if let warning = recorder.storageWarning { Text(warning).foregroundStyle(.orange) }
+                if !recorder.unindexedFiles.isEmpty {
+                    Section("未关联录音 · 恢复时将检查并修复中断的文件头") {
+                        ForEach(recorder.unindexedFiles, id: \.self) { name in
+                            VStack(alignment: .leading) {
+                                Text(name).font(.caption)
+                                HStack {
+                                    Button("恢复") { recorder.recover(name) }
+                                    ShareLink(item: recorder.unindexedURL(name)) { Text("导出原件") }
+                                    Button("删除", role: .destructive) { deletingFile = name }
+                                }.buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+                if recorder.recordings.isEmpty && recorder.unindexedFiles.isEmpty {
                     ContentUnavailableView(
                         "暂无通话录音",
                         systemImage: "waveform",
@@ -450,6 +532,10 @@ struct CallRecordingsSheet: View {
             .sheet(isPresented: $showingSettings) {
                 CallTranslatorSettingsSheet()
             }
+            .alert("永久删除未关联录音？", isPresented: Binding(get: { deletingFile != nil }, set: { if !$0 { deletingFile = nil } }), presenting: deletingFile) { name in
+                Button("删除", role: .destructive) { recorder.recover(name, delete: true) }
+                Button("取消", role: .cancel) {}
+            } message: { name in Text(name) }
             .confirmationDialog(
                 "删除通话录音？",
                 isPresented: Binding(

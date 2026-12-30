@@ -17,6 +17,7 @@ struct MessagesView: View {
     @State private var showingTemplates = false
     @State private var recipient = ""
     @State private var draftText = ""
+    @State private var composeKey = "compose"
     @State private var quickReplyConv: SMSConversation?
     @State private var quickReplyText = ""
     @State private var showingClearAllConfirm = false
@@ -129,8 +130,9 @@ struct MessagesView: View {
                         .accessibilityLabel("短信自动转发")
 
                         Button {
-                            recipient = ""
-                            draftText = ""
+                            composeKey = "compose"
+                            recipient = smsStore.draft("compose.to")
+                            draftText = smsStore.draft("compose.body")
                             showingCompose = true
                         } label: {
                             Image(systemName: "square.and.pencil")
@@ -164,10 +166,12 @@ struct MessagesView: View {
                     Form {
                         Section("收件人") {
                             TextField("例如 +447xxxxxxxxx 或 +86138xxxxxxxx", text: $recipient)
+                                .onChange(of: recipient, initial: true) { _, _ in persistCompose() }
                                 .keyboardType(.phonePad)
                         }
                         Section("内容") {
                             TextEditor(text: $draftText)
+                                .onChange(of: draftText) { _, _ in persistCompose() }
                                 .frame(minHeight: 120)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -201,7 +205,7 @@ struct MessagesView: View {
                                 }
                                 .padding(.vertical, 2)
                             }
-                            let partInfo = Self.smsSegmentSummary(for: draftText)
+                            let partInfo = Self.validationHint(to: recipient, text: draftText)
                             Text("支持 UDH 超长短信自动分片拼接 · \(partInfo)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -222,7 +226,7 @@ struct MessagesView: View {
                             Button(sending ? "发送中…" : "发送") {
                                 sendDraft(to: recipient, text: draftText, line: voWiFiManager.currentSMSLineID, quickReply: false)
                             }
-                            .disabled(sending || !isVoWiFiReady || draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(sending || !isVoWiFiReady || !SMSPDU.canSubmit(to: recipient, text: draftText))
                         }
                     }
                 }
@@ -232,6 +236,7 @@ struct MessagesView: View {
 
     private func lineLabel(for conversation: SMSConversation, display: String) -> String {
         guard let line = conversation.latest.localLineID else { return "历史线路 · " + display }
+        if !privacyManager.isPrivacyMaskEnabled, let label = smsStore.lineLabel(line) { return label }
         if conversation.recipient.isEmpty { return "线路 \(line.prefix(6)) · \(display)" }
         return display
     }
@@ -321,7 +326,7 @@ struct MessagesView: View {
                             .lineLimit(2)
                         Spacer(minLength: 4)
                         Button {
-                            quickReplyText = ""
+                            quickReplyText = smsStore.draft("quick." + conv.id)
                             quickReplyConv = conv
                         } label: {
                             Image(systemName: "arrowshape.turn.up.left.fill")
@@ -348,7 +353,7 @@ struct MessagesView: View {
         }
         .swipeActions(edge: .leading) {
             Button {
-                quickReplyText = ""
+                quickReplyText = smsStore.draft("quick." + conv.id)
                 quickReplyConv = conv
             } label: {
                 Label("回复", systemImage: "arrowshape.turn.up.left")
@@ -370,7 +375,7 @@ struct MessagesView: View {
             }
             if isVoWiFiReady {
                 Button {
-                    quickReplyText = ""
+                    quickReplyText = smsStore.draft("quick." + conv.id)
                     quickReplyConv = conv
                 } label: {
                     Label("快捷回复", systemImage: "arrowshape.turn.up.left")
@@ -428,14 +433,16 @@ struct MessagesView: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
-                    TextEditor(text: $quickReplyText)
+                    TextEditor(text: Binding(get: { quickReplyText }, set: { quickReplyText = $0; smsStore.setDraft($0, for: "quick." + conv.id) }))
                         .frame(minHeight: 110)
+                    Text(Self.validationHint(to: conv.peer, text: quickReplyText)).font(.caption)
                     if !templateStore.templates.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(templateStore.templates) { tpl in
                                     Button(tpl.title) {
                                         quickReplyText = tpl.body
+                                        smsStore.setDraft(tpl.body, for: "quick." + conv.id)
                                     }
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 10)
@@ -462,7 +469,7 @@ struct MessagesView: View {
                         if lineMismatched { confirmedLine = line }
                         else { sendDraft(to: conv.peer, text: quickReplyText, line: line, quickReply: true) }
                     }
-                    .disabled(sending || !isVoWiFiReady || quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(sending || !isVoWiFiReady || !SMSPDU.canSubmit(to: conv.peer, text: quickReplyText))
                 }
             }
         }
@@ -480,10 +487,17 @@ struct MessagesView: View {
         .presentationDetents([.medium])
     }
 
+    private func persistCompose() {
+        guard showingCompose else { return }
+        smsStore.setDraft(recipient, for: composeKey + ".to")
+        smsStore.setDraft(draftText, for: composeKey + ".body")
+    }
+
     private func consumePendingRecipient() {
         guard let pending = container.pendingSMSRecipient, !pending.isEmpty else { return }
+        composeKey = "compose.contact." + pending
         recipient = pending
-        draftText = ""
+        draftText = smsStore.draft(composeKey + ".body")
         container.pendingSMSRecipient = nil
         showingCompose = true
     }
@@ -498,17 +512,33 @@ struct MessagesView: View {
 
     private func sendDraft(to: String, text: String, line: String?, quickReply: Bool) {
         guard !sending, let line else { return }
+        let quickID = quickReplyConv?.id
+        let submittedKey = composeKey
         sending = true
         Task {
             let result = await voWiFiManager.sendSMS(to: to, text: text, expectedLineID: line)
             sending = false
             if result.accepted {
-                if quickReply { quickReplyText = ""; quickReplyConv = nil }
-                else { draftText = ""; showingCompose = false }
+                if quickReply, let quickID {
+                    smsStore.setDraft("", for: "quick." + quickID)
+                    quickReplyText = ""
+                    quickReplyConv = nil
+                } else {
+                    for key in [submittedKey + ".to", submittedKey + ".body"] { smsStore.setDraft("", for: key) }
+                    draftText = ""
+                    showingCompose = false
+                }
             } else {
                 sendError = result.status
             }
         }
+    }
+
+    fileprivate static func validationHint(to: String, text: String) -> String {
+        let summary = smsSegmentSummary(for: text)
+        if !to.isEmpty && !SMSPDU.isValidDestination(to) { return "收件号码无效 · " + summary }
+        if !text.isEmpty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "正文不能全为空白" }
+        return summary
     }
 
     fileprivate static func smsSegmentSummary(for text: String) -> String {
@@ -521,6 +551,11 @@ struct MessagesView: View {
             return "\(m.units) 码元 · UCS-2 · \(m.segments) 段"
         }
     }
+}
+
+private struct ThreadBottomKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 private struct SMSThreadView: View {
@@ -540,6 +575,7 @@ private struct SMSThreadView: View {
     @State private var sending = false
     @State private var sendError: String?
     @State private var replyText = ""
+    @State private var nearBottom = true
     @State private var isThreadVisible = false
     private let initialRecipientDisplay: String
 
@@ -568,6 +604,7 @@ private struct SMSThreadView: View {
     }
 
     private var activeRecipientDisplay: String {
+        if !privacyManager.isPrivacyMaskEnabled, let label = smsStore.lineLabel(localLineID) { return label }
         let maskedRecipient = (privacyManager.isPrivacyMaskEnabled && !currentRecipient.isEmpty)
             ? CountryCardTheme.maskPhoneNumber(currentRecipient)
             : currentRecipient
@@ -595,12 +632,11 @@ private struct SMSThreadView: View {
     }
 
     private var threadMessages: [SMSMessage] {
-        smsStore.messages.filter { $0.conversationID == conversationID }
-            .sorted { $0.timestamp < $1.timestamp }
+        smsStore.conversations.first { $0.id == conversationID }?.messages ?? []
     }
 
     private func markVisibleRead() {
-        if isThreadVisible && canMarkMessagesRead { smsStore.markConversationRead(id: conversationID) }
+        if nearBottom && isThreadVisible && canMarkMessagesRead { smsStore.markConversationRead(id: conversationID) }
     }
 
     private func sendReply(line: String?) {
@@ -613,12 +649,14 @@ private struct SMSThreadView: View {
             let result = await voWiFiManager.sendSMS(to: peer, text: text, expectedLineID: line)
             sending = false
             if result.accepted {
-                replyText = ""
+                smsStore.setDraft("", for: "thread." + conversationID)
+                nearBottom = true
                 localLineID = line
                 currentRecipient = recipient
                 currentPLMN = plmn
                 conversationID = SMSMessage(peer: peer, body: text, direction: .outgoing, status: result.status,
                                             plmn: plmn, recipient: recipient, localLineID: line).conversationID
+                replyText = smsStore.draft("thread." + conversationID)
                 markVisibleRead()
             } else {
                 sendError = result.status
@@ -641,56 +679,74 @@ private struct SMSThreadView: View {
                 .padding(.vertical, 6)
                 .background(Color.blue.opacity(0.08))
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(threadMessages) { msg in
-                            HStack {
-                                if msg.direction == .outgoing { Spacer(minLength: 48) }
-                                VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 3) {
-                                    Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskSMSPreview(msg.body) : msg.body)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(msg.direction == .outgoing ? Color.accentColor : Color(.secondarySystemBackground))
-                                        .foregroundStyle(msg.direction == .outgoing ? .white : .primary)
-                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                        .textSelection(.enabled)
-                                        .contextMenu {
-                                            Button {
-                                                SimDeckHaptics.light()
-                                                UIPasteboard.general.string = msg.body
-                                            } label: {
-                                                Label("复制内容", systemImage: "doc.on.doc")
+            GeometryReader { viewport in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(threadMessages) { msg in
+                                HStack {
+                                    if msg.direction == .outgoing { Spacer(minLength: 48) }
+                                    VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 3) {
+                                        Text(privacyManager.isPrivacyMaskEnabled ? privacyManager.maskSMSPreview(msg.body) : msg.body)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(msg.direction == .outgoing ? Color.accentColor : Color(.secondarySystemBackground))
+                                            .foregroundStyle(msg.direction == .outgoing ? .white : .primary)
+                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .textSelection(.enabled)
+                                            .contextMenu {
+                                                Button {
+                                                    SimDeckHaptics.light()
+                                                    UIPasteboard.general.string = msg.body
+                                                } label: {
+                                                    Label("复制内容", systemImage: "doc.on.doc")
+                                                }
+                                                Button(role: .destructive) {
+                                                    SimDeckHaptics.warning()
+                                                    smsStore.deleteMessage(id: msg.id)
+                                                } label: {
+                                                    Label("删除此条", systemImage: "trash")
+                                                }
                                             }
-                                            Button(role: .destructive) {
-                                                SimDeckHaptics.warning()
-                                                smsStore.deleteMessage(id: msg.id)
-                                            } label: {
-                                                Label("删除此条", systemImage: "trash")
-                                            }
-                                        }
-                                    Text("\(msg.timestamp.formatted(date: .omitted, time: .shortened)) · \(msg.status)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        Text("\(msg.timestamp.formatted(date: .omitted, time: .shortened)) · \(msg.status)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if msg.direction == .incoming { Spacer(minLength: 48) }
                                 }
-                                if msg.direction == .incoming { Spacer(minLength: 48) }
+                                .id(msg.id)
                             }
-                            .id(msg.id)
+                        }
+                        .padding()
+                        .frame(maxWidth: 780)
+                        .frame(maxWidth: .infinity)
+                        .background(GeometryReader { frame in
+                            Color.clear.preference(key: ThreadBottomKey.self, value: frame.frame(in: .named("smsViewport")).maxY)
+                        })
+                    }
+                    .coordinateSpace(name: "smsViewport")
+                    .onPreferenceChange(ThreadBottomKey.self) { bottom in
+                        nearBottom = bottom <= viewport.size.height + 64
+                        if nearBottom { markVisibleRead() }
+                    }
+                    .overlay(alignment: .bottom) {
+                        let unread = threadMessages.filter { smsStore.unreadIDs.contains($0.id) }.count
+                        if !nearBottom, unread > 0, let last = threadMessages.last {
+                            Button("↓ \(unread) 条新消息") {
+                                withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                            }.buttonStyle(.borderedProminent).padding(.bottom, 8)
                         }
                     }
-                    .padding()
-                    .frame(maxWidth: 780)
-                    .frame(maxWidth: .infinity)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .onAppear {
-                    if let last = threadMessages.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                    .scrollDismissesKeyboard(.interactively)
+                    .onAppear {
+                        if let last = threadMessages.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
                     }
-                }
-                .onChange(of: threadMessages.last?.id) { _, newLastID in
-                    if let newLastID {
-                        withAnimation(SimDeckMotion.outExpo) { proxy.scrollTo(newLastID, anchor: .bottom) }
+                    .onChange(of: threadMessages.last?.id) { _, newLastID in
+                        if nearBottom, let newLastID {
+                            withAnimation(SimDeckMotion.outExpo) { proxy.scrollTo(newLastID, anchor: .bottom) }
+                        }
                     }
                 }
             }
@@ -738,11 +794,14 @@ private struct SMSThreadView: View {
                 .background(Color.orange.opacity(0.10))
             }
             HStack(spacing: 8) {
-                TextField("输入短信内容…", text: $replyText, axis: .vertical)
+                TextField("输入短信内容…", text: Binding(get: { replyText }, set: {
+                    replyText = $0
+                    smsStore.setDraft($0, for: "thread." + conversationID)
+                }), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
                     .disabled(sending)
-                let canSend = !sending && !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && voWiFiManager.currentSMSLineID != nil
+                let canSend = !sending && SMSPDU.canSubmit(to: peer, text: replyText) && voWiFiManager.currentSMSLineID != nil
                 Button {
                     guard let line = voWiFiManager.currentSMSLineID else { return }
                     SimDeckHaptics.light()
@@ -760,7 +819,7 @@ private struct SMSThreadView: View {
             .padding(.vertical, 10)
             .background(.ultraThinMaterial)
             if sending || !replyText.isEmpty {
-                Text(sending ? "等待 SMSC 确认…" : MessagesView.smsSegmentSummary(for: replyText))
+                Text(sending ? "等待 SMSC 确认…" : MessagesView.validationHint(to: peer, text: replyText))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -798,7 +857,11 @@ private struct SMSThreadView: View {
         )) {
             Button("好") { sendError = nil }
         } message: { Text(sendError ?? "") }
-        .onAppear { isThreadVisible = true; markVisibleRead() }
+        .onAppear {
+            replyText = smsStore.draft("thread." + conversationID)
+            isThreadVisible = true
+            markVisibleRead()
+        }
         .onDisappear { isThreadVisible = false }
         .onChange(of: scenePhase) { _, _ in markVisibleRead() }
         .onChange(of: privacyManager.isUnlocked) { _, _ in markVisibleRead() }

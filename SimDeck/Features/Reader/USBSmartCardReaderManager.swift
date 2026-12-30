@@ -71,6 +71,9 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var isDownloading = false
     @Published private(set) var downloadLogs: [String] = []
     @Published private(set) var downloadError: String?
+    @Published private(set) var profilesStale = false
+    @Published private(set) var downloadStage = 0
+    @Published private(set) var downloadStageLabel = ""
     @Published private(set) var downloadSuccess = false
     @Published private(set) var downloadRefreshError: String?
     private var installedOn: DownloadTarget?
@@ -82,7 +85,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     var downloadTarget: DownloadTarget? {
-        guard let slot = connectedSlotName, !euiccInfo.eid.isEmpty,
+        guard !profilesStale, let slot = connectedSlotName, !euiccInfo.eid.isEmpty,
               slots.contains(where: { $0.name == slot }) else { return nil }
         return DownloadTarget(slot: slot, eid: euiccInfo.eid, generation: connectionGeneration)
     }
@@ -394,7 +397,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 // 6. GetProfilesInfo (BF2D 00)
                 let listCmd = BERTLV.encode(tag: 0xBF2D, value: Data())
                 let listResp = try await Self.sendES10(card: card, payload: listCmd, label: "Profiles", logs: &logs)
-                let parsedProfiles = Self.parseProfilesInfo(listResp)
+                let parsedProfiles = try Self.parseProfilesInfo(listResp)
                 if parsedProfiles.isEmpty {
                     logs.append("Profiles raw(\(listResp.count)B): \(Self.hexPreview(listResp))")
                 }
@@ -416,6 +419,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             self.atrHex = result.0
             self.euiccInfo = result.1
             self.usimIdentity = result.2
+            self.profilesStale = false
             self.profiles = result.3
             self.fallbackICCID = result.4
             let active = result.3.first(where: { $0.isEnabled })
@@ -434,7 +438,8 @@ final class USBSmartCardReaderManager: ObservableObject {
             guard gen == connectionGeneration, slots.contains(where: { $0.name == slotName }) else {
                 return (false, nil)
             }
-            let msg = error.localizedDescription
+            profilesStale = true
+            let msg = "读卡失败，原列表已过期，请重新读取。" + error.localizedDescription
             self.lastError = msg
             self.statusMessage = msg
             return (false, msg)
@@ -451,6 +456,10 @@ final class USBSmartCardReaderManager: ObservableObject {
             lastError = "读卡器正忙，请稍候再试"
             return false
         }
+        guard !profilesStale, profiles.contains(where: { $0.iccid == profile.iccid }) else {
+            lastError = "卡片列表已变化，请重新读取"
+            return false
+        }
         if !allowDuringPatrol && ProfilePatrolScheduler.shared.isPatrolling {
             lastError = "多卡巡检正在进行中，请先停止巡检后再切卡"
             return false
@@ -461,12 +470,13 @@ final class USBSmartCardReaderManager: ObservableObject {
         statusMessage = enabled ? "正在启用 \(profile.displayTitle)…" : "正在禁用 \(profile.displayTitle)…"
         var opLogs: [String] = []
         let currentlyEnabled = profiles.first(where: { $0.isEnabled && $0.iccid != profile.iccid })
-        var mutatedCardState = false
+        let switchTarget = downloadTarget
 
         do {
             try await withCardSession(slotName: slotName) { card, _ in
                 try await Self.selectISDR(card: card)
 
+                if let switchTarget { try await self.checkDownloadTarget(switchTarget, card: card, logs: &opLogs) }
                 // Use refreshFlag = 0x00 for USB CCID readers (no modem CAT/STK refresh channel)
                 let firstCode = try await Self.sendProfileStateCommand(
                     card: card,
@@ -490,7 +500,6 @@ final class USBSmartCardReaderManager: ObservableObject {
                         guard disCode == 0 else {
                             throw EUICCError.es10Error(Self.describeResultCode(disCode, isEnable: false))
                         }
-                        mutatedCardState = true
                         do {
                             let retryCode = try await Self.sendProfileStateCommand(
                                 card: card,
@@ -530,7 +539,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 statusMessage = readErr
                 return false
             }
-            guard let refreshed = profiles.first(where: { $0.iccid == profile.iccid }),
+            guard switchTarget == downloadTarget, let refreshed = profiles.first(where: { $0.iccid == profile.iccid }),
                   refreshed.isEnabled == enabled else {
                 let err = enabled
                     ? "启用 \(profile.displayTitle) 后卡内状态未生效，请刷新卡片确认"
@@ -547,7 +556,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         } catch {
             let originalErr = error.localizedDescription
             self.debugLogs.append(contentsOf: opLogs)
-            if mutatedCardState, connectedSlotName == slotName {
+            if connectedSlotName == slotName {
                 _ = await performReadCard(slotName: slotName, appendLogs: true)
             }
             lastError = originalErr
@@ -574,7 +583,9 @@ final class USBSmartCardReaderManager: ObservableObject {
         let label = enable ? "Enable" : "Disable"
         let resp = try await sendES10(card: card, payload: cmd, label: label, logs: &logs)
         let nodes = BERTLV.parse(resp)
-        let resultCode = nodes.first(where: { $0.tag == commandTag })?.first(tag: 0x80)?.value.first ?? 0
+        guard let resultCode = nodes.first(where: { $0.tag == commandTag })?.first(tag: 0x80)?.value.first else {
+            throw EUICCError.es10Error("未收到切卡结果，请重新读取卡片")
+        }
         logs.append("\(label)(\(target.iccid.suffix(4)), refresh=\(refreshFlag ? 1 : 0)): rc=\(resultCode)")
         return resultCode
     }
@@ -606,7 +617,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             lastError = "多卡巡检正在进行中，请先停止巡检后再删卡"
             return false
         }
-        if profile.isEnabled {
+        guard let target = downloadTarget, let current = profiles.first(where: { $0.iccid == profile.iccid }) else {
+            lastError = "请重新读取 eUICC 并确认删除目标"
+            return false
+        }
+        if current.isEnabled || profile.isEnabled {
             lastError = "无法删除正在启用的 eSIM（\(profile.displayTitle)），请先关闭该号码及 Wi-Fi 通话后再删除"
             return false
         }
@@ -619,11 +634,16 @@ final class USBSmartCardReaderManager: ObservableObject {
             try await withCardSession(slotName: slotName) { card, _ in
                 try await Self.selectISDR(card: card)
 
+                var logs: [String] = []
+                try await self.checkDownloadTarget(target, card: card, logs: &logs)
                 let cmd = BERTLV.encode(tag: 0xBF33, value: BERTLV.encode(tag: 0x5A, value: profile.iccidBytes))
                 let resp = try await Self.sendES10(card: card, payload: cmd)
                 let nodes = BERTLV.parse(resp)
                 let resultCode = nodes.first(where: { $0.tag == 0xBF33 })?.first(tag: 0x80)?.value.first
-                if let code = resultCode, code != 0 {
+                guard let code = resultCode else {
+                    throw EUICCError.es10Error("未收到删除确认，请重新读卡核实，勿重复删除")
+                }
+                if code != 0 {
                     let msg: String
                     switch code {
                     case 1: msg = "未找到对应 ICCID (rc=1)"
@@ -645,12 +665,18 @@ final class USBSmartCardReaderManager: ObservableObject {
                 statusMessage = readErr
                 return false
             }
+            guard downloadTarget == target, !profiles.contains(where: { $0.iccid == profile.iccid }) else {
+                lastError = "未能确认原卡上的 Profile 已删除，请重新读取"
+                statusMessage = lastError ?? "删除未确认"
+                return false
+            }
             let pending = pendingNotificationCount
             if pending > 0 {
                 pendingNotificationPrompt = "删卡完成，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
             }
             return true
         } catch {
+            if connectedSlotName == slotName { profilesStale = true }
             lastError = error.localizedDescription
             statusMessage = error.localizedDescription
             return false
@@ -658,7 +684,11 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func setNickname(_ nickname: String, for profile: EUICCProfile) async {
-        guard let slotName = connectedSlotName, !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else { return }
+        guard let target = downloadTarget, profiles.contains(where: { $0.iccid == profile.iccid }),
+              let slotName = connectedSlotName, !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            lastError = "卡片列表已变化或读卡器正在使用，请重新读卡后再修改昵称"
+            return
+        }
         isBusy = true
         defer { isBusy = false }
         lastError = nil
@@ -668,6 +698,8 @@ final class USBSmartCardReaderManager: ObservableObject {
             try await withCardSession(slotName: slotName) { card, _ in
                 try await Self.selectISDR(card: card)
 
+                var logs: [String] = []
+                try await self.checkDownloadTarget(target, card: card, logs: &logs)
                 // Truncate at UTF-8 character boundaries so multi-byte CJK/emoji characters are never split
                 var nickData = Data()
                 for ch in nickname {
@@ -685,12 +717,16 @@ final class USBSmartCardReaderManager: ObservableObject {
                 let resp = try await Self.sendES10(card: card, payload: cmd)
                 let nodes = BERTLV.parse(resp)
                 let resultCode = nodes.first(where: { $0.tag == 0xBF29 })?.first(tag: 0x80)?.value.first
-                if let code = resultCode, code != 0 {
+                guard let code = resultCode else {
+                    throw EUICCError.es10Error("未收到昵称修改确认，请重新读卡核实")
+                }
+                if code != 0 {
                     throw EUICCError.es10Error("修改昵称失败，状态码 \(code)")
                 }
             }
             _ = await performReadCard(slotName: slotName, appendLogs: true)
         } catch {
+            if connectedSlotName == slotName { profilesStale = true }
             lastError = error.localizedDescription
             statusMessage = error.localizedDescription
         }
@@ -709,7 +745,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     func retryDownloadRefresh() async {
         guard let target = installedOn, !hasActiveCardOperation,
               !ProfilePatrolScheduler.shared.isPatrolling else { return }
-        guard downloadTarget?.eid == target.eid, connectedSlotName == target.slot else {
+        guard euiccInfo.eid == target.eid, connectedSlotName == target.slot else {
             downloadRefreshError = "请先重新连接原 eUICC 并读取卡片。"
             return
         }
@@ -766,7 +802,13 @@ final class USBSmartCardReaderManager: ObservableObject {
         installedOn = nil
         downloadLogs = []
 
+        downloadStage = 0
+        downloadStageLabel = "正在连接读卡器"
         func appendLog(_ line: String) {
+            if line.dropFirst().hasPrefix("/7 "), let step = line.first?.wholeNumberValue {
+                self.downloadStage = step
+                self.downloadStageLabel = String(line.dropFirst(4))
+            }
             let f = DateFormatter()
             f.dateFormat = "HH:mm:ss"
             let stamped = "[\(f.string(from: Date()))] \(line)"
@@ -1004,6 +1046,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                 lockAcquired = false
             }
             // Keep isDownloading & isBusy true (cleaned up by defer) until post-install read & notification sync complete
+            self.downloadStage = 8
+            self.downloadStageLabel = "正在刷新列表与通知"
             self.downloadSuccess = true
             self.installedOn = target
             if downloadTarget == target {
@@ -1482,19 +1526,27 @@ final class USBSmartCardReaderManager: ObservableObject {
         return data.count > maxBytes ? "\(hex) …" : hex
     }
 
-    private static func parseProfilesInfo(_ data: Data) -> [EUICCProfile] {
-        let root = BERTLV.parse(data)
-        guard let bf2d = root.first(where: { $0.tag == 0xBF2D }),
-              let listNode = bf2d.first(tag: 0xA0) else {
-            return []
+    static func parseProfilesInfo(_ data: Data) throws -> [EUICCProfile] {
+        guard let root = BERTLV.parseComplete(data), root.count == 1,
+              let bf2d = root.first(where: { $0.tag == 0xBF2D }), bf2d.children.count == 1,
+              let listNode = bf2d.first(tag: 0xA0),
+              listNode.children.allSatisfy({ $0.tag == 0xE3 }) else {
+            throw EUICCError.es10Error("无法解析 Profile 列表")
         }
 
         var result: [EUICCProfile] = []
         for entry in listNode.all(tag: 0xE3) {
-            guard let iccidNode = entry.first(tag: 0x5A) else { continue }
+            guard entry.all(tag: 0x5A).count == 1, entry.all(tag: 0x9F70).count == 1,
+                  let iccidNode = entry.first(tag: 0x5A), (9...10).contains(iccidNode.value.count),
+                  entry.first(tag: 0x9F70)?.value.count == 1,
+                  let stateByte = entry.first(tag: 0x9F70)?.value.first, stateByte <= 1 else {
+                throw EUICCError.es10Error("Profile 标识或启用状态不完整")
+            }
             let iccidBytes = iccidNode.value
             let iccid = EUICCHelper.decodeICCID(iccidBytes)
-            let stateByte = entry.first(tag: 0x9F70)?.value.first ?? 0
+            guard !iccid.isEmpty, !result.contains(where: { $0.iccid == iccid }) else {
+                throw EUICCError.es10Error("Profile 标识无效或重复")
+            }
             let nickname = entry.first(tag: 0x90).flatMap { String(data: $0.value, encoding: .utf8) } ?? ""
             let spn = entry.first(tag: 0x91).flatMap { String(data: $0.value, encoding: .utf8) } ?? ""
             let profileName = entry.first(tag: 0x92).flatMap { String(data: $0.value, encoding: .utf8) } ?? ""

@@ -267,6 +267,11 @@ enum SMSPDU {
         return (international ? "+" : "") + String(decoding: digits, as: UTF8.self)
     }
 
+    static func canSubmit(to recipient: String, text: String) -> Bool {
+        isValidDestination(recipient) && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            segmentMetrics(for: text).segments <= maxSubmitParts
+    }
+
     static func isValidDestination(_ raw: String) -> Bool {
         normalizedDestination(raw) != nil
     }

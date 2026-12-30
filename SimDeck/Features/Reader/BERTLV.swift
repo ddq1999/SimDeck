@@ -28,10 +28,17 @@ struct BERTLVNode {
 enum BERTLV {
     static func parse(_ data: Data) -> [BERTLVNode] {
         var idx = data.startIndex
-        return parseSlice(data, index: &idx, end: data.endIndex)
+        return parseSlice(data, index: &idx, end: data.endIndex, strict: false, depth: 0) ?? []
     }
 
-    private static func parseSlice(_ data: Data, index: inout Data.Index, end: Data.Index) -> [BERTLVNode] {
+    /// Reject truncated objects without requiring a particular BER length encoding.
+    static func parseComplete(_ data: Data) -> [BERTLVNode]? {
+        var idx = data.startIndex
+        return parseSlice(data, index: &idx, end: data.endIndex, strict: true, depth: 0)
+    }
+
+    private static func parseSlice(_ data: Data, index: inout Data.Index, end: Data.Index, strict: Bool, depth: Int) -> [BERTLVNode]? {
+        guard depth <= 32 else { return strict ? nil : [] }
         var nodes: [BERTLVNode] = []
 
         while index < end {
@@ -56,9 +63,10 @@ enum BERTLV {
                     count += 1
                     if (b & 0x80) == 0 { break }
                 }
+                if strict && (count == 0 || tag & 0x80 != 0) { return nil }
             }
 
-            guard index < end else { break }
+            guard index < end else { return strict ? nil : nodes }
 
             // Parse length
             let lenByte = data[index]
@@ -68,16 +76,16 @@ enum BERTLV {
                 length = Int(lenByte)
             } else {
                 let numLenBytes = Int(lenByte & 0x7F)
-                guard numLenBytes > 0, numLenBytes <= 4 else { break }
+                guard numLenBytes > 0, numLenBytes <= 4 else { return strict ? nil : nodes }
                 for _ in 0..<numLenBytes {
-                    guard index < end else { return nodes }
+                    guard index < end else { return strict ? nil : nodes }
                     length = (length << 8) | Int(data[index])
                     index = data.index(after: index)
                 }
             }
 
             guard length >= 0, let valueEnd = data.index(index, offsetBy: length, limitedBy: end) else {
-                break
+                return strict ? nil : nodes
             }
 
             let value = Data(data[index..<valueEnd])
@@ -85,7 +93,9 @@ enum BERTLV {
 
             let children: [BERTLVNode]
             if isConstructed && !value.isEmpty {
-                children = parse(value)
+                var childIndex = value.startIndex
+                guard let parsed = parseSlice(value, index: &childIndex, end: value.endIndex, strict: strict, depth: depth + 1) else { return nil }
+                children = parsed
             } else {
                 children = []
             }

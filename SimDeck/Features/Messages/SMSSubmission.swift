@@ -104,3 +104,36 @@ final class SMSRelayTracker: @unchecked Sendable {
         return .failed(failure ?? rejected.first ?? "短信未发送")
     }
 }
+
+/// Owned by the gateway's main actor. The client may repeat a request after losing the response.
+struct SMSRequestCache {
+    private struct Entry {
+        let line: String?
+        let to: String
+        let text: String
+        var result: SMSSubmission?
+        var updated: Date
+    }
+    enum Decision { case start, busy, conflict, replay(SMSSubmission) }
+    private var entries: [UUID: Entry] = [:]
+
+    mutating func begin(_ id: UUID, line: String?, to: String, text: String, now: Date = Date()) -> Decision {
+        entries = entries.filter { $0.value.result == nil || now.timeIntervalSince($0.value.updated) < 300 }
+        if let old = entries[id] {
+            guard old.line == line, old.to == to, old.text == text else { return .conflict }
+            if let result = old.result { return .replay(result) }
+            return .busy
+        }
+        if entries.count >= 128 {
+            guard let oldest = entries.filter({ $0.value.result != nil }).min(by: { $0.value.updated < $1.value.updated }) else { return .busy }
+            entries.removeValue(forKey: oldest.key)
+        }
+        entries[id] = Entry(line: line, to: to, text: text, updated: now)
+        return .start
+    }
+
+    mutating func finish(_ id: UUID, result: SMSSubmission, now: Date = Date()) {
+        entries[id]?.updated = now
+        entries[id]?.result = result
+    }
+}

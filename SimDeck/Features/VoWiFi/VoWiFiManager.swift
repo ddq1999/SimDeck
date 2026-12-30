@@ -655,18 +655,24 @@ final class VoWiFiManager: ObservableObject {
                             self.handleCallStateUpdate(newState)
                         }
                     }
-                    ims.startIncomingListener { [weak self, weak ims] sender, text in
-                        Task { @MainActor [weak self, weak ims] in
-                            guard let self, let ims, self.activeIMSClient === ims else { return }
-                            self.smsStore.append(SMSMessage(
-                                peer: sender,
-                                body: text,
-                                direction: .incoming,
-                                status: "已收到",
-                                plmn: self.currentPLMN,
-                                recipient: self.currentPhoneNumber,
-                                localLineID: self.currentSMSLineID
-                            ))
+                    let receivingLine = self.currentSMSLineID
+                    let receivingNumber = self.currentPhoneNumber
+                    let receivingPLMN = self.currentPLMN
+                    if let receivingLine {
+                        let iccid = self.activePolicyKey.hasPrefix("iccid:") ? String(self.activePolicyKey.dropFirst(6)) : ""
+                        let meta = ProfileMetadataStore.shared.metadata(for: iccid)
+                        let flag = meta?.flag.isEmpty == false ? (meta?.flag ?? "") : SMSMessage.flagFor(plmn: receivingPLMN, number: receivingNumber)
+                        let number = receivingNumber.isEmpty ? (meta?.phoneNumber ?? "") : receivingNumber
+                        let label = [meta?.nickname ?? "", meta?.carrier ?? ""].first { !$0.isEmpty } ?? ""
+                        let suffix = number.isEmpty ? "线路 \(receivingLine.prefix(6))" : "尾号 \(number.suffix(4))"
+                        self.smsStore.rememberLine(receivingLine, label: [flag, label, suffix].filter { !$0.isEmpty }.joined(separator: " "))
+                    }
+                    ims.startIncomingListener { [weak self] sender, text, concat in
+                        Task { @MainActor [weak self] in
+                            self?.smsStore.receive(SMSMessage(
+                                peer: sender, body: text, direction: .incoming, status: "已收到",
+                                plmn: receivingPLMN, recipient: receivingNumber, localLineID: receivingLine
+                            ), concat: concat)
                         }
                     }
                     Task {
@@ -798,18 +804,17 @@ final class VoWiFiManager: ObservableObject {
     // MARK: - VoWiFi Voice Calling (SIP INVITE + RTP)
 
     @Published var showMicrophoneSettings = false
-    private var isCallActionInProgress = false
+    @Published private(set) var isCallActionInProgress = false
     private var callActionGeneration: UInt64 = 0
 
-    func makeCall(to number: String) async {
-        guard !isCallActionInProgress, !callState.isActive else { return }
-        let clean = number.trimmingCharacters(in: .whitespacesAndNewlines)
-            .filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
-        guard !clean.isEmpty else { return }
+    @discardableResult
+    func makeCall(to number: String) async -> String? {
+        guard !isCallActionInProgress, !callState.isActive else { return "当前已有通话或拨号请求" }
+        guard let clean = DialAddress.normalize(number) else { return "号码格式无效" }
         guard let ims = activeIMSClient, isEnabled else {
             callState = .ended("请先开启 Wi-Fi 通话")
             scheduleCallIdleReset()
-            return
+            return "请先开启 Wi-Fi 通话"
         }
 
         isCallActionInProgress = true
@@ -817,8 +822,8 @@ final class VoWiFiManager: ObservableObject {
         let generation = callActionGeneration
         let granted = await ensureMicrophonePermission()
         guard let activeIMS = activeIMSClient, activeIMS === ims, isEnabled, !callState.isActive,
-              callActionGeneration == generation else { return }
-        guard granted else { showMicrophoneSettings = true; return }
+              callActionGeneration == generation else { return "通话或线路状态已变化，请重新确认" }
+        guard granted else { showMicrophoneSettings = true; return "请在设备上允许麦克风访问" }
         callEndedResetTask?.cancel()
         pendingCallNumber = clean
         pendingCallDirection = .outgoing
@@ -829,9 +834,14 @@ final class VoWiFiManager: ObservableObject {
         activeIMS.setCallSpeaker(false)
         do {
             try await activeIMS.makeCall(to: clean)
+            guard activeIMSClient === activeIMS, callActionGeneration == generation else { return "通话已取消或线路已变化" }
+            return nil
         } catch {
-            guard activeIMSClient === activeIMS, callActionGeneration == generation, !callState.isActive else { return }
-            handleCallStateUpdate(.ended("呼叫失败：\(error.localizedDescription)"))
+            let errorText = "呼叫失败：\(error.localizedDescription)"
+            if activeIMSClient === activeIMS, callActionGeneration == generation, !callState.isActive {
+                handleCallStateUpdate(.ended(errorText))
+            }
+            return errorText
         }
     }
 

@@ -119,6 +119,12 @@ final class ProfilePatrolScheduler: ObservableObject {
     }
 
     @Published private(set) var isPatrolling = false
+    @Published private(set) var stopping = false
+    @Published private(set) var restoring = false
+    @Published private(set) var dwellRemaining = 0
+    @Published private(set) var receivedCount = 0
+    var originalLine: String? { pendingRestore.map { "…" + $0.iccid.suffix(4) } }
+    var estimatedSeconds: Int { max(0, totalCount - currentIndex) * dwellSeconds + dwellRemaining }
     @Published private(set) var currentStepText = ""
     @Published private(set) var currentIndex = 0
     @Published private(set) var totalCount = 0
@@ -131,6 +137,8 @@ final class ProfilePatrolScheduler: ObservableObject {
         let iccid: String
         let eid: String
         let reconnect: Bool
+        var startedAt: Date? = nil
+        var completed: Int? = nil
     }
     @Published private var pendingRestore: Restoration? {
         didSet {
@@ -138,6 +146,10 @@ final class ProfilePatrolScheduler: ObservableObject {
                 UserDefaults.standard.set(data, forKey: Keys.pendingRestore)
             } else { UserDefaults.standard.removeObject(forKey: Keys.pendingRestore) }
         }
+    }
+    var interruptedSummary: String? {
+        guard let request = pendingRestore else { return nil }
+        return "原主卡 …\(request.iccid.suffix(4)) 待恢复 · 已处理 \(request.completed ?? 0) 张"
     }
     var needsRestore: Bool { pendingRestore != nil }
     var nextRun: Date? {
@@ -229,7 +241,9 @@ final class ProfilePatrolScheduler: ObservableObject {
     }
 
     func setKeepAliveRule(_ rule: KeepAliveSMSRule, for iccid: String) {
-        if !rule.enabled && rule.recipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        var rule = rule
+        rule.lastSentAt = keepAliveRules[iccid]?.lastSentAt ?? rule.lastSentAt
+        if !rule.enabled && rule.recipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && rule.lastSentAt == nil {
             keepAliveRules.removeValue(forKey: iccid)
         } else {
             keepAliveRules[iccid] = rule
@@ -254,6 +268,7 @@ final class ProfilePatrolScheduler: ObservableObject {
         guard !reader.hasActiveCardOperation else {
             return "读卡器正忙或正在写卡，请稍后再启动巡检"
         }
+        guard !reader.profilesStale, !reader.euiccInfo.eid.isEmpty else { return "请先重新读取卡片和 EID" }
         let allProfiles = reader.profiles
         guard !allProfiles.isEmpty else {
             return "当前卡内未读取到任何 eSIM Profile"
@@ -264,6 +279,8 @@ final class ProfilePatrolScheduler: ObservableObject {
         }
 
         isPatrolling = true
+        receivedCount = 0
+        dwellRemaining = 0
         currentIndex = 0
         totalCount = targets.count
         currentStepText = "准备巡检 \(targets.count) 张卡…"
@@ -274,12 +291,19 @@ final class ProfilePatrolScheduler: ObservableObject {
         return "已启动多卡巡检（共 \(targets.count) 张，每张驻留 \(dwellSeconds)s）"
     }
 
-    func stopPatrol() {
+    @discardableResult
+    func stopPatrol() -> String {
+        guard isPatrolling else { return "当前没有巡检任务" }
+        guard !restoring else { return "正在恢复主卡，请稍候" }
+        guard !stopping else { return "正在停止巡检，请稍候" }
+        stopping = true
+        currentStepText = "正在停止巡检…"
         patrolTask?.cancel()
         patrolTask = nil
         if isPatrolling, let manager = voWiFiManager, manager.callState == .idle, manager.isRunning || manager.isAutoReconnecting {
             manager.stop()
         }
+        return "正在停止巡检，最终状态请查看巡检报告"
     }
 
     private func runPatrol(
@@ -293,6 +317,11 @@ final class ProfilePatrolScheduler: ObservableObject {
         let originalEID = reader.euiccInfo.eid
         let shouldRestore = restorePrimaryCard
         let wasVoWiFiOnline = manager.isToggleOn
+        let reportID = UUID()
+        if shouldRestore, let primary = originalPrimary {
+            pendingRestore = Restoration(reportID: reportID, iccid: primary.iccid, eid: originalEID,
+                                         reconnect: wasVoWiFiOnline, startedAt: startedAt, completed: 0)
+        }
         var results: [PatrolCardResult] = []
         var cancelled = false
         var pausedForCall = false
@@ -301,6 +330,9 @@ final class ProfilePatrolScheduler: ObservableObject {
         BackgroundKeepAlive.shared.start()
 
         defer {
+            stopping = false
+            restoring = false
+            dwellRemaining = 0
             isPatrolling = false
             currentStepText = pausedForCall ? "正在通话中，已暂停自动巡检" : ""
             patrolTask = nil
@@ -318,7 +350,13 @@ final class ProfilePatrolScheduler: ObservableObject {
                 currentStepText = "正在通话中，已暂停自动巡检"
                 break
             }
+            guard reader.euiccInfo.eid == originalEID, !reader.profilesStale else { cancelled = true; break }
             currentIndex = idx + 1
+            dwellRemaining = dwellSeconds
+            defer {
+                if pendingRestore != nil { pendingRestore?.completed = results.count }
+                receivedCount = results.reduce(0) { $0 + $1.newSMSCount }
+            }
             let title = ProfileMetadataStore.shared.displayTitle(for: profile)
             currentStepText = "[\(idx + 1)/\(targets.count)] 正在切换到 \(title)…"
 
@@ -340,7 +378,7 @@ final class ProfilePatrolScheduler: ObservableObject {
             if Task.isCancelled { cancelled = true; break }
 
             let activeAfterSwitch = reader.profiles.first(where: \.isEnabled)?.iccid
-            guard activeAfterSwitch == profile.iccid else {
+            guard reader.euiccInfo.eid == originalEID, !reader.profilesStale, activeAfterSwitch == profile.iccid else {
                 results.append(PatrolCardResult(
                     iccid: profile.iccid,
                     title: title,
@@ -380,10 +418,10 @@ final class ProfilePatrolScheduler: ObservableObject {
             )
             if Task.isCancelled { cancelled = true; break }
 
-            if manager.imsRegistration != nil {
+            if manager.imsRegistration != nil, let patrolLine = manager.currentSMSLineID {
                 var kaSent = false
                 var note = ""
-                var rule = keepAliveRule(for: profile.iccid)
+                let rule = keepAliveRule(for: profile.iccid)
                 let cleanDest = rule.recipient.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanBody = rule.body.trimmingCharacters(in: .whitespacesAndNewlines)
                 if rule.enabled && !cleanDest.isEmpty && !cleanBody.isEmpty {
@@ -391,10 +429,15 @@ final class ProfilePatrolScheduler: ObservableObject {
                     let due = rule.lastSentAt.map { Date().timeIntervalSince($0) >= minInterval } ?? true
                     if due {
                         currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 发送自动保号短信…"
-                        let result = await manager.sendSMS(to: cleanDest, text: rule.body)
+                        guard !reader.profilesStale, manager.currentSMSLineID == patrolLine, reader.euiccInfo.eid == originalEID,
+                              reader.profiles.first(where: { $0.isEnabled })?.iccid == profile.iccid else {
+                            cancelled = true
+                            break
+                        }
+                        let result = await manager.sendSMS(to: cleanDest, text: rule.body, expectedLineID: patrolLine)
                         if result.accepted {
-                            rule.lastSentAt = Date()
-                            setKeepAliveRule(rule, for: profile.iccid)
+                            // Edits made during the network wait must survive this acknowledgement.
+                            keepAliveRules[profile.iccid]?.lastSentAt = Date()
                             kaSent = true
                         } else {
                             note = "自动保号短信：\(result.status)"
@@ -414,11 +457,15 @@ final class ProfilePatrolScheduler: ObservableObject {
                         pausedForCall = true
                         break
                     }
+                    dwellRemaining = sec
+                    receivedCount = results.reduce(0) { $0 + $1.newSMSCount } + manager.smsStore.messages.filter {
+                        $0.direction == .incoming && $0.localLineID == patrolLine && !existingSMSIDs.contains($0.id)
+                    }.count
                     currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 监听积压短信中（剩余 \(sec)s）"
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 let receivedDelta = manager.smsStore.messages.filter {
-                    $0.direction == .incoming && !existingSMSIDs.contains($0.id)
+                    $0.direction == .incoming && $0.localLineID == patrolLine && !existingSMSIDs.contains($0.id)
                 }.count
                 if pausedForCall {
                     note = note.isEmpty ? "检测到通话已暂停" : "\(note)；检测到通话已暂停"
@@ -448,12 +495,10 @@ final class ProfilePatrolScheduler: ObservableObject {
             }
         }
 
-        let reportID = UUID()
         var restoration: String?
-        if shouldRestore, let primary = originalPrimary {
+        if let request = pendingRestore {
+            restoring = true
             currentStepText = "正在恢复主力卡…"
-            let request = Restoration(reportID: reportID, iccid: primary.iccid, eid: originalEID, reconnect: wasVoWiFiOnline)
-            pendingRestore = request
             // Cancellation of the patrol must not cancel the restoration itself.
             restoration = await Task { @MainActor in
                 await self.restore(request, reader: reader, manager: manager)
@@ -484,7 +529,7 @@ final class ProfilePatrolScheduler: ObservableObject {
         let deferred = "\(label) · 通话中，已延期恢复，请在结束通话后重试"
         let disconnected = "\(label) · 原卡不可用，请连接原读卡器并重新读卡"
         func matches() -> Bool {
-            reader.connectedSlotName != nil && reader.euiccInfo.eid == request.eid &&
+            !reader.profilesStale && !request.eid.isEmpty && reader.connectedSlotName != nil && reader.euiccInfo.eid == request.eid &&
                 reader.profiles.contains(where: { $0.iccid == request.iccid })
         }
         guard manager.callState == .idle else { return deferred }
@@ -525,8 +570,9 @@ final class ProfilePatrolScheduler: ObservableObject {
     func retryRestore() async {
         guard !isPatrolling, let request = pendingRestore, let reader = usbReader, let manager = voWiFiManager else { return }
         isPatrolling = true
+        restoring = true
         currentStepText = "正在重试恢复主卡…"
-        defer { isPatrolling = false; currentStepText = "" }
+        defer { restoring = false; isPatrolling = false; currentStepText = "" }
         let message = await restore(request, reader: reader, manager: manager)
         updateRestoreReport(id: request.reportID, message: message)
     }
@@ -538,6 +584,10 @@ final class ProfilePatrolScheduler: ObservableObject {
     }
 
     private func updateRestoreReport(id: UUID, message: String) {
+        if !reports.contains(where: { $0.id == id }) {
+            reports.insert(PatrolRunReport(id: id, startedAt: Date(), finishedAt: Date(), trigger: "中断后恢复", results: [], wasCancelled: true), at: 0)
+            reports = Array(reports.prefix(10))
+        }
         guard let idx = reports.firstIndex(where: { $0.id == id }) else { return }
         reports[idx].restoration = message
         reports[idx].restorationPending = needsRestore
@@ -646,13 +696,19 @@ struct ProfilePatrolSheet: View {
                             if scheduler.totalCount > 0 {
                                 ProgressView(value: Double(scheduler.currentIndex), total: Double(scheduler.totalCount))
                             }
+                            if !scheduler.restoring && !scheduler.stopping {
+                                Text("第 \(scheduler.currentIndex)/\(scheduler.totalCount) 张 · 待处理 \(max(0, scheduler.totalCount - scheduler.currentIndex)) 张 · 已收 \(scheduler.receivedCount) 条")
+                                Text("预计剩余驻留 \(scheduler.estimatedSeconds) 秒（不含注册时间）").font(.caption)
+                            }
+                            if let line = scheduler.originalLine { LabeledContent("原主卡", value: line) }
                             Button(role: .destructive) {
-                                scheduler.stopPatrol()
+                                _ = scheduler.stopPatrol()
                             } label: {
                                 Label("中止本次巡检", systemImage: "stop.circle.fill")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
+                            .disabled(scheduler.stopping || scheduler.restoring)
                         }
                         .padding(.vertical, 4)
                     } else {
@@ -672,6 +728,7 @@ struct ProfilePatrolSheet: View {
                         }
                     }
                     if scheduler.needsRestore && !scheduler.isPatrolling {
+                        Text(scheduler.interruptedSummary ?? "主卡尚未恢复").foregroundStyle(.orange)
                         Button("重试恢复原主卡与 VoWiFi") { Task { await scheduler.retryRestore() } }
                         Button("保留当前卡并取消恢复", role: .destructive) { scheduler.keepCurrentCard() }
                     }
@@ -844,6 +901,7 @@ private struct PatrolKeepAliveRuleEditor: View {
                         scheduler.setKeepAliveRule(rule, for: profile.iccid)
                         dismiss()
                     }
+                    .disabled(rule.enabled && !SMSPDU.canSubmit(to: rule.recipient, text: rule.body))
                 }
             }
         }

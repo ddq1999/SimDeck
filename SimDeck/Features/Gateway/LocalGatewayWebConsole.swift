@@ -644,6 +644,9 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     selectedConversation: null,
     mobileThreadOpen: false,
     smsDrafts: {},
+    newSMS: {to:'', text:'', line:''},
+    smsPending: new Map(),
+    smsRetry: new Map(),
     callsSubTab: 'history',
     activeAudioURL: null,
     playingRecId: null,
@@ -956,6 +959,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     }
     btn.style.minWidth = '';
     btn.disabled = false;
+    syncSendControls();
   }
   function flashCopyBtn(btn){
     if(!btn) return;
@@ -1114,6 +1118,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       const wasOffline = STATE.syncFails >= 2;
       STATE.syncFails = 0;
       STATE.snap = data;
+      syncSendControls();
       STATE.lastSyncAt = Date.now();
       ok = true;
       updateNetHealthUI();
@@ -1141,6 +1146,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         return false;
       }
       STATE.syncFails++;
+      syncSendControls();
       updateNetHealthUI();
       if(!silent) toast(err.message || '同步失败，稍后自动重试');
       scheduleNextPoll(true);
@@ -1250,6 +1256,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const activeEl = document.activeElement;
     const focusId = activeEl && activeEl.id ? activeEl.id : '';
 
+    syncSendControls();
     // Avoid tearing down DOM inputs or active text selections on background poll
     if(isBackgroundRefresh){
       const selTxt = window.getSelection ? String(window.getSelection()).trim() : '';
@@ -1298,6 +1305,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     if($('dialNumberInput') && STATE.dialDraft){
       $('dialNumberInput').value = STATE.dialDraft;
     }
+    syncSendControls();
   }
 
   // ==================== TAB 1: OVERVIEW & DIAGNOSTICS ====================
@@ -1605,7 +1613,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       return '<div class="empty" style="margin:auto">' + emptyTxt + '</div>';
     }
     const ro = !st.allow_write;
-    const sendPhoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '线路 ' + (st.sms_line_id || '').slice(0,6);
+    const sendPhoneDisplay = st.sms_line_label ? maskTitle(st.sms_line_label) : (st.phone_number ? maskStr(st.phone_number, 4, 4) : '线路 ' + (st.sms_line_id || '').slice(0,6));
     return '<div class="sms-right-head">' +
         '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
           '<button class="btn btn-xs sms-back" data-action="sms-back">← 返回</button>' +
@@ -1618,17 +1626,23 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       '<div class="sms-compose">' +
         '<div class="compose-row">' +
           '<textarea id="smsReplyInput" data-conversation="' + esc(activeConv.key) + '" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
-          '<button class="btn btn-primary" data-action="send-reply" data-line="' + esc(st.sms_line_id || '') + '" data-peer="' + esc(activeConv.key) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
+          '<button class="btn btn-primary" data-action="send-reply" data-to="' + esc(activeConv.peer) + '" data-line="' + esc(st.sms_line_id || '') + '" data-peer="' + esc(activeConv.key) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
         '</div>' +
         '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(sendPhoneDisplay) + '</span></div>' +
       '</div>';
+  }
+
+  function updateHTML(el, html){
+    if(el._renderedHTML === html) return;
+    el.innerHTML = html;
+    el._renderedHTML = html;
   }
 
   function updateSMSListsInPlace(){
     const prevPeer = STATE.selectedConversation;
     const { convs, activeConv } = buildSMSData();
     const listEl = document.querySelector('.conv-list');
-    if(listEl) listEl.innerHTML = renderConvListHTML(convs);
+    if(listEl) updateHTML(listEl, renderConvListHTML(convs));
     const shellEl = document.querySelector('.sms-shell');
     if(shellEl) shellEl.classList.toggle('thread-open', Boolean(STATE.mobileThreadOpen && activeConv));
 
@@ -1658,7 +1672,8 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     }
     const nearBottom = (msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight) <= 48;
     const prevTop = msgEl.scrollTop;
-    msgEl.innerHTML = renderBubblesHTML(activeConv);
+    updateHTML(msgEl, renderBubblesHTML(activeConv));
+    syncSendControls();
     msgEl.scrollTop = nearBottom ? msgEl.scrollHeight : prevTop;
     const countEl = $('smsThreadCount');
     if(countEl) countEl.textContent = activeConv.msgs.length + ' 条';
@@ -1714,9 +1729,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     }
   }
 
-  function updateSMSSegHint(text){
-    const el = $('smsSegHint');
-    if(!el) return;
+  function segmentInfo(text){
     const basic = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
     const extended = "\f^{}\\[~]|€";
     const chars = Array.from(text);
@@ -1729,7 +1742,75 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       if(used + n > max){ segments++; used = 0; }
       used += n;
     }
-    el.textContent = (gsm ? 'GSM-7' : 'UCS-2') + ' · ' + segments + '/8 段' + (segments > 8 ? '，请缩短正文' : '');
+    return {segments, hint:(gsm ? 'GSM-7' : 'UCS-2') + ' · ' + segments + '/8 段' + (segments > 8 ? '，请缩短正文' : '')};
+  }
+
+  function validNumber(raw, voice=false){
+    const n = raw.trim().replace(/[ ()-]/g,'');
+    if(voice && /[*#]/.test(n)) return /^[0-9*#]{1,40}$/.test(n) && /[0-9]/.test(n);
+    return (!n.startsWith('+') || raw.trim().startsWith('+')) && /^(?:\+[1-9][0-9]{0,14}|[0-9]{1,20})$/.test(n);
+  }
+
+  function syncSendControls(){
+    if(!STATE.snap) return;
+    const st = STATE.snap.status || {};
+    const ready = st.allow_write && st.vowifi_online && !STATE.syncFails;
+    const action = name => document.querySelector('[data-action="'+name+'"]');
+    const reply = $('smsReplyInput'), send = action('send-reply');
+    const compose = $('newSmsBody'), submit = action('submit-new-sms');
+    function syncSMS(input, btn, to, key, hint){
+      const {segments, hint:summary} = segmentInfo(input.value);
+      const error = !st.allow_write ? '只读模式' : !ready || !st.sms_line_id ? '发信线路未连接' :
+        !validNumber(to) ? '收件号码无效' : !input.value.trim() ? '请输入正文' : '';
+      input.disabled = !ready || !st.sms_line_id;
+      const busy = STATE.smsPending.has(key);
+      btn.disabled = busy || !!error || segments > 8 || btn.classList.contains('is-loading');
+      if(hint) hint.textContent = (busy ? '等待 SMSC 确认 · ' : error ? error + ' · ' : '') + summary;
+    }
+    if(reply && send) syncSMS(reply, send, send.dataset.to || '', reply.dataset.conversation, $('smsSegHint'));
+    if(compose && submit) syncSMS(compose, submit, $('newSmsTo').value, 'new', $('newSmsHint'));
+    if(action('open-new-sms')) action('open-new-sms').disabled = !ready || !st.sms_line_id;
+    const dial = $('dialNumberInput'), call = action('call-dial');
+    if(dial && call){
+      dial.disabled = !ready;
+      call.disabled = !ready || !validNumber(dial.value,true) || call.classList.contains('is-loading');
+      if($('dialHint')) $('dialHint').textContent = !ready ? '网关只读或线路未连接' : dial.value && !validNumber(dial.value,true) ? '号码格式无效，支持国际号码和 *、# 短码' : '';
+    }
+    for(const button of document.querySelectorAll('[data-action="redial"]')){
+      button.disabled = !ready || !validNumber(button.dataset.num || '', true) || button.classList.contains('is-loading');
+    }
+  }
+
+  function updateSMSSegHint(text){
+    syncSendControls();
+    if($('smsSegHint') && $('smsReplyInput')?.value !== text) $('smsSegHint').textContent = segmentInfo(text).hint;
+  }
+
+  function newRequestID(){
+    if(crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    return Array.from(b, (v,i) => ([4,6,8,10].includes(i) ? '-' : '') + v.toString(16).padStart(2,'0')).join('');
+  }
+
+  async function postSMS(key, to, text, line, btn){
+    const previous = STATE.smsRetry.get(key);
+    const id = previous && previous.to === to && previous.text === text && previous.line === line ? previous.id : newRequestID();
+    STATE.smsPending.set(key,id);
+    STATE.smsRetry.set(key,{id,to,text,line});
+    setBtnLoading(btn);
+    syncSendControls();
+    try {
+      const result = await api('POST', '/api/sms/send', {to, text, expected_line_id:line, request_id:id});
+      if(STATE.smsRetry.get(key)?.id === id) STATE.smsRetry.delete(key);
+      return result;
+    } catch(err){
+      if(err.status && err.status !== 409 && STATE.smsRetry.get(key)?.id === id) STATE.smsRetry.delete(key);
+      throw err;
+    } finally {
+      if(STATE.smsPending.get(key) === id) STATE.smsPending.delete(key);
+    }
   }
 
   // ==================== TAB 4: CALLS & RECORDINGS ====================
@@ -1742,7 +1823,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
     const dialSection = live.is_active
       ? '<div class="call-live"><div><div style="font-weight:700;font-size:15px">正在通话：' + esc(live.remote_number ? maskStr(live.remote_number, 4, 4) : '未知号码') + '</div><div style="font-size:12.5px;color:var(--green-text)">' + esc(live.label || '通话中') + '</div></div><button class="btn btn-danger btn-sm" data-action="call-hangup"' + (ro ? ' disabled' : '') + '>挂断</button></div>'
-      : '<section class="card"><div class="dial-bar"><input id="dialNumberInput" class="input mono" style="flex:1;min-width:180px" placeholder="输入目标号码（支持 + 国际区号）…"' + (ro || !st.vowifi_online ? ' disabled' : '') + '><button class="btn btn-primary" data-action="call-dial"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.phone + '<span>VoWiFi 拨号</span></button></div><div class="hint">' + (st.vowifi_online ? '通过当前 iPad 端 VoWiFi 隧道外呼（音频在 iPad 侧输出）。' : '请先在「设备」页启动 VoWiFi 注册后再拨号。') + '</div></section>';
+      : '<section class="card"><div id="dialHint" class="hint"></div><div class="dial-bar"><input id="dialNumberInput" class="input mono" style="flex:1;min-width:180px" placeholder="输入目标号码（支持 + 国际区号）…"' + (ro || !st.vowifi_online ? ' disabled' : '') + '><button class="btn btn-primary" data-action="call-dial"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>' + ICONS.phone + '<span>VoWiFi 拨号</span></button></div><div class="hint">' + (st.vowifi_online ? '通过当前 iPad 端 VoWiFi 隧道外呼（音频在 iPad 侧输出）。' : '请先在「设备」页启动 VoWiFi 注册后再拨号。') + '</div></section>';
 
     let listHtml = '';
     if(STATE.callsSubTab === 'history'){
@@ -2162,9 +2243,13 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       '<div class="modal-head"><h3 class="modal-title">发送新短信</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="newSmsTo">收件人号码</label><input id="newSmsTo" class="input mono" placeholder="例如 +8613800138000"></div>' +
       '<div class="field"><label for="newSmsBody">短信内容</label><textarea id="newSmsBody" data-line="' + esc(STATE.snap.status.sms_line_id || '') + '" class="textarea" placeholder="输入短信内容…"></textarea></div>' +
-      '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-new-sms">发送短信</button></div>',
+      '<div class="hint" id="newSmsHint"></div><div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-new-sms">发送短信</button></div>',
       'new-sms'
     );
+    $('newSmsTo').value = STATE.newSMS.to;
+    $('newSmsBody').value = STATE.newSMS.text;
+    if(STATE.newSMS.line) $('newSmsBody').dataset.line = STATE.newSMS.line;
+    syncSendControls();
   }
 
   function openMoreSheet(){
@@ -2251,6 +2336,9 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     STATE.syncFails = 0;
     STATE.busyActions = 0;
     STATE.smsDrafts = {};
+    STATE.newSMS = {to:'', text:'', line:''};
+    STATE.smsPending.clear();
+    STATE.smsRetry.clear();
     STATE.dialDraft = '';
     STATE.smsSearch = '';
     STATE.smsFilter = 'all';
@@ -2286,6 +2374,10 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   }
 
   async function runAction(btn, action){
+    if(['send-reply','submit-new-sms','call-dial','redial'].includes(action)){
+      syncSendControls();
+      if(!btn || btn.disabled || !btn.isConnected) return;
+    }
     const origHTML = (btn && btn.tagName === 'BUTTON') ? btn.innerHTML : null;
     const actionGen = STATE.sessionGen;
     let managedBtn = false;
@@ -2687,8 +2779,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           if(!text.trim()){ toast('请输入短信内容'); return; }
           if(activeConv.line !== line && !window.confirm('原线路不同或无法确认。使用当前在线线路 ' + line.slice(0,6) + ' 回复？')) return;
           managedBtn = true;
-          setBtnLoading(btn);
-          const sent = await api('POST', '/api/sms/send', { to: activeConv.peer, text, expected_line_id: line });
+          const sent = await postSMS(key, activeConv.peer, text, line, btn);
           if(actionGen !== STATE.sessionGen) return;
           if(STATE.smsDrafts[key] === text) delete STATE.smsDrafts[key];
           if($('smsReplyInput') && $('smsReplyInput').dataset.conversation === key && $('smsReplyInput').value === text){
@@ -2712,10 +2803,10 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           if(line !== bodyInput.dataset.line && !window.confirm('发信线路已变化。使用当前在线线路 ' + line.slice(0,6) + ' 发送？')) return;
           if(!to || !text.trim()){ toast('请填写收件人与短信内容'); return; }
           managedBtn = true;
-          setBtnLoading(btn);
-          const sent = await api('POST', '/api/sms/send', { to, text, expected_line_id: line });
+          const sent = await postSMS('new', to, text, line, btn);
           if(actionGen !== STATE.sessionGen) return;
-          if(STATE.activeModal === 'new-sms' && $('newSmsBody') === bodyInput && bodyInput.value === text && $('newSmsTo').value.trim() === to){
+          if(STATE.newSMS.to.trim() === to && STATE.newSMS.text === text) STATE.newSMS = {to:'',text:'',line:''};
+          if(STATE.activeModal === 'new-sms' && $('newSmsBody')?.value === text && $('newSmsTo').value.trim() === to){
             closeModal();
             STATE.smsSearch = '';
             STATE.smsFilter = 'all';
@@ -2891,9 +2982,9 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         case 'patrol-stop':
           managedBtn = true;
           setBtnLoading(btn);
-          await api('POST', '/api/patrol/stop');
+          const stop = await api('POST', '/api/patrol/stop');
           setBtnDone(btn);
-          toast('已停止巡检');
+          toast(stop.message || '已请求停止巡检');
           setTimeout(() => fetchSnapshot(true), 620);
           break;
         case 'log-src':
@@ -2928,6 +3019,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           btn.disabled = false;
         }
       }
+      syncSendControls();
     }
   }
 
@@ -3126,7 +3218,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       t.style.height = 'auto';
       t.style.height = Math.min(110, Math.max(42, t.scrollHeight)) + 'px';
       updateSMSSegHint(t.value);
+    } else if(t.id === 'newSmsTo' || t.id === 'newSmsBody'){
+      STATE.newSMS = {to:$('newSmsTo').value, text:$('newSmsBody').value, line:$('newSmsBody').dataset.line};
+      syncSendControls();
     } else if(t.id === 'dialNumberInput'){
+      syncSendControls();
       STATE.dialDraft = t.value;
     } else if(t.id === 'logFilterInput'){
       STATE.logFilter = t.value;
