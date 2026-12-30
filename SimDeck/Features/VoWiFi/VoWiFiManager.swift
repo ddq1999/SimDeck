@@ -787,10 +787,11 @@ final class VoWiFiManager: ObservableObject {
             plmn: currentPLMN, recipient: currentPhoneNumber, localLineID: lineID
         )
         smsStore.append(msg)
-        let result = await ims.sendSMS(to: cleanPeer, text: text) { [smsStore] in
+        var result = await ims.sendSMS(to: cleanPeer, text: text) { [smsStore] in
             smsStore.updateStatus(id: msg.id, status: "已从本机发出，等待 SMSC 确认")
         }
         smsStore.updateStatus(id: msg.id, status: result.status)
+        result.conversationID = msg.conversationID
         return result
     }
 

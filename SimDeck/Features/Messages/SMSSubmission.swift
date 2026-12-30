@@ -3,6 +3,7 @@ import Foundation
 struct SMSSubmission {
     let accepted: Bool
     let status: String
+    var conversationID: String? = nil
 
     static func failed(_ reason: String) -> Self {
         Self(accepted: false, status: "失败：\(reason)")

@@ -641,7 +641,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     snap: null,
     smsFilter: 'all',
     smsSearch: '',
-    selectedPeer: null,
+    selectedConversation: null,
     mobileThreadOpen: false,
     smsDrafts: {},
     callsSubTab: 'history',
@@ -1267,9 +1267,6 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       }
     }
 
-    if($('smsReplyInput') && STATE.selectedPeer){
-      STATE.smsDrafts[STATE.selectedPeer] = $('smsReplyInput').value;
-    }
     if($('dialNumberInput')) STATE.dialDraft = $('dialNumberInput').value;
 
     const tabChanged = !isBackgroundRefresh && STATE.lastRenderedTab !== STATE.tab;
@@ -1298,13 +1295,6 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     flushNumberFlow();
     syncSegIndicators(isBackgroundRefresh || tabChanged);
 
-    if($('smsReplyInput') && STATE.selectedPeer){
-      const draft = STATE.smsDrafts[STATE.selectedPeer] || '';
-      if(draft){
-        $('smsReplyInput').value = draft;
-        updateSMSSegHint(draft);
-      }
-    }
     if($('dialNumberInput') && STATE.dialDraft){
       $('dialNumberInput').value = STATE.dialDraft;
     }
@@ -1548,8 +1538,8 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const allMsgs = (STATE.snap && STATE.snap.messages) || [];
     const groups = new Map();
     for(const m of allMsgs){
-      const key = m.peer || '未知发件人';
-      if(!groups.has(key)) groups.set(key, { peer: key, contact: m.contact_name || '', unread: 0, msgs: [] });
+      const key = m.conversation_id || m.id;
+      if(!groups.has(key)) groups.set(key, { key, peer: m.peer || '未知发件人', line: m.line_id || '', contact: m.contact_name || '', unread: 0, msgs: [] });
       const g = groups.get(key);
       if(!g.contact && m.contact_name) g.contact = m.contact_name;
       if(m.unread) g.unread++;
@@ -1566,13 +1556,13 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       );
     }
     if(convs.length){
-      if(!convs.some(c => c.peer === STATE.selectedPeer)){
-        STATE.selectedPeer = convs[0].peer;
+      if(!convs.some(c => c.key === STATE.selectedConversation)){
+        STATE.selectedConversation = convs[0].key;
       }
     } else {
-      STATE.selectedPeer = null;
+      STATE.selectedConversation = null;
     }
-    const activeConv = convs.find(c => c.peer === STATE.selectedPeer) || null;
+    const activeConv = convs.find(c => c.key === STATE.selectedConversation) || null;
     if(!activeConv) STATE.mobileThreadOpen = false;
     return { allMsgs, convs, activeConv };
   }
@@ -1581,9 +1571,10 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     return convs.length ? convs.map(c => {
       const latest = c.msgs[0];
       const title = c.contact ? (c.contact + ' (' + maskStr(c.peer, 4, 4) + ')') : maskStr(c.peer, 4, 4);
+      const line = c.line ? ('线路 ' + c.line.slice(0, 6)) : '历史线路';
       const preview = STATE.mask ? '••••••（隐私打码已开启）' : (latest ? latest.body : '');
-      return '<div class="conv-item ' + (c.peer === STATE.selectedPeer ? 'active' : '') + '" data-action="select-peer" data-peer="' + esc(c.peer) + '">' +
-        '<div class="conv-top"><span class="conv-peer">' + esc(title) + '</span><span class="conv-time">' + esc(fmtTime(latest && latest.timestamp)) + '</span></div>' +
+      return '<div class="conv-item ' + (c.key === STATE.selectedConversation ? 'active' : '') + '" data-action="select-peer" data-peer="' + esc(c.key) + '">' +
+        '<div class="conv-top"><span class="conv-peer">' + esc(title) + ' · ' + esc(line) + '</span><span class="conv-time">' + esc(fmtTime(latest && latest.timestamp)) + '</span></div>' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:3px"><div class="conv-preview">' + esc(preview) + '</div>' + (c.unread ? '<span class="badge">' + c.unread + '</span>' : '') + '</div>' +
       '</div>';
     }).join('') : '<div class="empty">暂无符合条件的短信</div>';
@@ -1614,7 +1605,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       return '<div class="empty" style="margin:auto">' + emptyTxt + '</div>';
     }
     const ro = !st.allow_write;
-    const sendPhoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '当前卡';
+    const sendPhoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '线路 ' + (st.sms_line_id || '').slice(0,6);
     return '<div class="sms-right-head">' +
         '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
           '<button class="btn btn-xs sms-back" data-action="sms-back">← 返回</button>' +
@@ -1626,19 +1617,15 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       '<div class="msg-scroll" id="msgScroll">' + renderBubblesHTML(activeConv) + '</div>' +
       '<div class="sms-compose">' +
         '<div class="compose-row">' +
-          '<textarea id="smsReplyInput" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
-          '<button class="btn btn-primary" data-action="send-reply" data-peer="' + esc(activeConv.peer) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
+          '<textarea id="smsReplyInput" data-conversation="' + esc(activeConv.key) + '" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
+          '<button class="btn btn-primary" data-action="send-reply" data-line="' + esc(st.sms_line_id || '') + '" data-peer="' + esc(activeConv.key) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
         '</div>' +
         '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(sendPhoneDisplay) + '</span></div>' +
       '</div>';
   }
 
   function updateSMSListsInPlace(){
-    const prevPeer = STATE.selectedPeer;
-    const prevReply = $('smsReplyInput');
-    if(prevReply && prevPeer){
-      STATE.smsDrafts[prevPeer] = prevReply.value;
-    }
+    const prevPeer = STATE.selectedConversation;
     const { convs, activeConv } = buildSMSData();
     const listEl = document.querySelector('.conv-list');
     if(listEl) listEl.innerHTML = renderConvListHTML(convs);
@@ -1654,15 +1641,15 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const msgEl = $('msgScroll');
     const sendBtn = rightEl ? rightEl.querySelector('[data-action="send-reply"]') : null;
     const btnPeer = sendBtn ? (sendBtn.getAttribute('data-peer') || '') : '';
-    const peerChanged = activeConv.peer !== prevPeer;
-    if(peerChanged || !msgEl || btnPeer !== activeConv.peer){
+    const peerChanged = activeConv.key !== prevPeer;
+    if(peerChanged || !msgEl || btnPeer !== activeConv.key || !sendBtn || sendBtn.dataset.line !== (st.sms_line_id || '')){
       if(rightEl){
         rightEl.innerHTML = renderSMSRightHTML(activeConv, st);
         const newMsgEl = $('msgScroll');
         if(newMsgEl) newMsgEl.scrollTop = newMsgEl.scrollHeight;
         const newReply = $('smsReplyInput');
         if(newReply){
-          const draft = STATE.smsDrafts[activeConv.peer] || '';
+          const draft = STATE.smsDrafts[activeConv.key] || '';
           newReply.value = draft;
           updateSMSSegHint(draft);
         }
@@ -1712,6 +1699,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         '<div class="sms-right">' + rightHtml + '</div>' +
       '</div>';
 
+    if(activeConv && $('smsReplyInput')){
+      const draft = STATE.smsDrafts[activeConv.key] || '';
+      $('smsReplyInput').value = draft;
+      updateSMSSegHint(draft);
+    }
     const scroll = $('msgScroll');
     if(scroll){
       scroll.scrollTop = (!isBackgroundRefresh || wasNearBottom) ? scroll.scrollHeight : prevScrollTop;
@@ -1725,11 +1717,19 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   function updateSMSSegHint(text){
     const el = $('smsSegHint');
     if(!el) return;
-    const isASCII = /^[\x00-\x7F]*$/.test(text);
-    const len = text.length;
-    const limit = isASCII ? (len <= 160 ? 160 : 153) : (len <= 70 ? 70 : 67);
-    const segs = len === 0 ? 1 : Math.ceil(len / limit);
-    el.textContent = (isASCII ? 'GSM-7' : 'UCS-2') + ' · ' + len + ' 字 / ' + segs + ' 条';
+    const basic = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+    const extended = "\f^{}\\[~]|€";
+    const chars = Array.from(text);
+    const gsm = chars.every(ch => basic.includes(ch) || extended.includes(ch));
+    const units = chars.map(ch => gsm ? (extended.includes(ch) ? 2 : 1) : ch.length);
+    const len = units.reduce((a, b) => a + b, 0);
+    const max = gsm ? (len <= 160 ? 160 : 153) : (len <= 70 ? 70 : 67);
+    let segments = len ? 1 : 0, used = 0;
+    for(const n of units){
+      if(used + n > max){ segments++; used = 0; }
+      used += n;
+    }
+    el.textContent = (gsm ? 'GSM-7' : 'UCS-2') + ' · ' + segments + '/8 段' + (segments > 8 ? '，请缩短正文' : '');
   }
 
   // ==================== TAB 4: CALLS & RECORDINGS ====================
@@ -2161,7 +2161,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     openModal(
       '<div class="modal-head"><h3 class="modal-title">发送新短信</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="newSmsTo">收件人号码</label><input id="newSmsTo" class="input mono" placeholder="例如 +8613800138000"></div>' +
-      '<div class="field"><label for="newSmsBody">短信内容</label><textarea id="newSmsBody" class="textarea" placeholder="输入短信内容…"></textarea></div>' +
+      '<div class="field"><label for="newSmsBody">短信内容</label><textarea id="newSmsBody" data-line="' + esc(STATE.snap.status.sms_line_id || '') + '" class="textarea" placeholder="输入短信内容…"></textarea></div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-new-sms">发送短信</button></div>',
       'new-sms'
     );
@@ -2255,7 +2255,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     STATE.smsSearch = '';
     STATE.smsFilter = 'all';
     STATE.logFilter = '';
-    STATE.selectedPeer = null;
+    STATE.selectedConversation = null;
     STATE.mobileThreadOpen = false;
     STATE.configDirty = false;
     STATE.editingPolicyKey = '';
@@ -2655,18 +2655,10 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           syncSegIndicators(false);
           break;
         case 'select-peer':
-          if($('smsReplyInput') && STATE.selectedPeer){
-            STATE.smsDrafts[STATE.selectedPeer] = $('smsReplyInput').value;
-          }
-          STATE.selectedPeer = btn.getAttribute('data-peer') || null;
+          STATE.selectedConversation = btn.getAttribute('data-peer') || null;
           STATE.mobileThreadOpen = true;
           renderSMS(false);
           syncSegIndicators(true);
-          if($('smsReplyInput') && STATE.selectedPeer){
-            const d = STATE.smsDrafts[STATE.selectedPeer] || '';
-            $('smsReplyInput').value = d;
-            updateSMSSegHint(d);
-          }
           break;
         case 'sms-back':
           STATE.mobileThreadOpen = false;
@@ -2683,40 +2675,56 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           break;
         case 'send-reply': {
           const inp = $('smsReplyInput');
-          const text = (inp && inp.value || '').trim();
-          const btnPeer = btn.getAttribute('data-peer') || '';
-          const targetPeer = STATE.selectedPeer || btnPeer;
-          if(!targetPeer || (btnPeer && STATE.selectedPeer && btnPeer !== STATE.selectedPeer)){
-            toast('当前会话状态已变化，请确认收件人后重试');
+          const text = (inp && inp.value) || '';
+          const key = btn.dataset.peer;
+          const line = btn.dataset.line;
+          const { activeConv } = buildSMSData();
+          if(!inp || inp.dataset.conversation !== key || !activeConv || activeConv.key !== key || !line || line !== STATE.snap.status.sms_line_id){
+            toast('会话或线路已变化，请刷新后确认');
             renderSMS(false);
             return;
           }
-          if(!text){ toast('请输入短信内容'); return; }
+          if(!text.trim()){ toast('请输入短信内容'); return; }
+          if(activeConv.line !== line && !window.confirm('原线路不同或无法确认。使用当前在线线路 ' + line.slice(0,6) + ' 回复？')) return;
           managedBtn = true;
           setBtnLoading(btn);
-          await api('POST', '/api/sms/send', { to: targetPeer, text });
-          delete STATE.smsDrafts[targetPeer];
-          if($('smsReplyInput') && STATE.selectedPeer === targetPeer){
+          const sent = await api('POST', '/api/sms/send', { to: activeConv.peer, text, expected_line_id: line });
+          if(actionGen !== STATE.sessionGen) return;
+          if(STATE.smsDrafts[key] === text) delete STATE.smsDrafts[key];
+          if($('smsReplyInput') && $('smsReplyInput').dataset.conversation === key && $('smsReplyInput').value === text){
             $('smsReplyInput').value = '';
             $('smsReplyInput').style.height = '42px';
             updateSMSSegHint('');
+            if(sent.conversation_id && STATE.selectedConversation === key) STATE.selectedConversation = sent.conversation_id;
           }
           setBtnDone(btn);
-          toast('短信已提交发送');
+          toast('SMSC 已接受短信，未确认对方收件');
           setTimeout(() => fetchSnapshot(true), 620);
           break;
         }
         case 'open-new-sms': openNewSMSModal(); break;
         case 'submit-new-sms': {
           const to = ($('newSmsTo').value || '').trim();
-          const text = ($('newSmsBody').value || '').trim();
-          if(!to || !text){ toast('请填写收件人与短信内容'); return; }
+          const bodyInput = $('newSmsBody');
+          const text = bodyInput.value || '';
+          const line = STATE.snap.status.sms_line_id;
+          if(!line){ toast('请先连接发信线路'); return; }
+          if(line !== bodyInput.dataset.line && !window.confirm('发信线路已变化。使用当前在线线路 ' + line.slice(0,6) + ' 发送？')) return;
+          if(!to || !text.trim()){ toast('请填写收件人与短信内容'); return; }
           managedBtn = true;
           setBtnLoading(btn);
-          await api('POST', '/api/sms/send', { to, text });
-          closeModal();
-          STATE.selectedPeer = to;
-          toast('短信已提交发送');
+          const sent = await api('POST', '/api/sms/send', { to, text, expected_line_id: line });
+          if(actionGen !== STATE.sessionGen) return;
+          if(STATE.activeModal === 'new-sms' && $('newSmsBody') === bodyInput && bodyInput.value === text && $('newSmsTo').value.trim() === to){
+            closeModal();
+            STATE.smsSearch = '';
+            STATE.smsFilter = 'all';
+            STATE.selectedConversation = sent.conversation_id || null;
+            STATE.mobileThreadOpen = true;
+          } else {
+            resetBtn(btn);
+          }
+          toast('SMSC 已接受短信，未确认对方收件');
           releaseBusy();
           await fetchSnapshot(true);
           break;
@@ -3114,7 +3122,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       STATE.smsSearch = t.value;
       if(!STATE.composing) updateSMSListsInPlace();
     } else if(t.id === 'smsReplyInput'){
-      if(STATE.selectedPeer) STATE.smsDrafts[STATE.selectedPeer] = t.value;
+      if(t.dataset.conversation) STATE.smsDrafts[t.dataset.conversation] = t.value;
       t.style.height = 'auto';
       t.style.height = Math.min(110, Math.max(42, t.scrollHeight)) + 'px';
       updateSMSSegHint(t.value);
@@ -3149,10 +3157,12 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       if(saveBtn && !saveBtn.disabled) saveBtn.click();
     }
     if(e.target.id === 'smsReplyInput' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
+      e.preventDefault();
       const sendBtn = document.querySelector('[data-action="send-reply"]');
       if(sendBtn && !sendBtn.disabled) sendBtn.click();
     }
     if(e.target.id === 'newSmsBody' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
+      e.preventDefault();
       const b = document.querySelector('[data-action="submit-new-sms"]');
       if(b && !b.disabled) b.click();
     }

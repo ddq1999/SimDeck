@@ -620,9 +620,15 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "vowifi_not_connected"])
                 return
             }
-            let result = await mgr.sendSMS(to: to, text: text)
+            let expectedLine = json["expected_line_id"] as? String
+            guard expectedLine == nil || expectedLine == mgr.currentSMSLineID else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "发信线路已变化，请刷新后重新确认"])
+                return
+            }
+            let result = await mgr.sendSMS(to: to, text: text, expectedLineID: expectedLine)
             if result.accepted {
-                sendJSON(on: connection, status: "200 OK", object: ["ok": true, "to": to])
+                sendJSON(on: connection, status: "200 OK", object: ["ok": true, "to": to,
+                         "conversation_id": result.conversationID ?? "", "status": result.status])
             } else {
                 sendJSON(on: connection, status: "502 Bad Gateway", object: ["ok": false, "to": to, "error": result.status])
             }
@@ -1154,6 +1160,7 @@ final class LocalGatewayServer: ObservableObject {
             "active_flag": activeProfile.map { ProfileMetadataStore.shared.displayFlag(for: $0) } ?? "",
             "active_iccid": activeProfile?.iccid ?? "",
             "vowifi_online": voWiFiManager?.imsRegistration != nil,
+            "sms_line_id": voWiFiManager?.currentSMSLineID ?? "",
             "vowifi_running": voWiFiManager?.isRunning ?? false,
             "vowifi_reconnecting": voWiFiManager?.isAutoReconnecting ?? false,
             "vowifi_status": voWiFiManager?.statusSummary ?? "未启动",
@@ -1331,6 +1338,8 @@ final class LocalGatewayServer: ObservableObject {
             [
                 "id": m.id.uuidString,
                 "peer": m.peer,
+                "conversation_id": m.conversationID,
+                "line_id": m.localLineID ?? "",
                 "contact_name": contacts.displayName(forPhoneNumber: m.peer) ?? "",
                 "body": m.body,
                 "direction": m.direction.rawValue,
