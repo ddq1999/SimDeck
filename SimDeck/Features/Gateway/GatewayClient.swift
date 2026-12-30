@@ -33,22 +33,48 @@ final class GatewayClient {
     }
 
     func probe(endpoint: GatewayEndpoint) async -> GatewayHealthResult {
-        guard let url = URL(string: endpoint.baseURLString),
-              let scheme = url.scheme?.lowercased(),
+        guard let baseURL = URL(string: endpoint.baseURLString),
+              let scheme = baseURL.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
-              let host = url.host, !host.isEmpty else {
+              let host = baseURL.host, !host.isEmpty else {
             return GatewayHealthResult(isReachable: false, statusCode: nil, latencyMs: 0, message: "无效的 HTTP/HTTPS 地址")
         }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
-        request.httpMethod = "GET"
-        if endpoint.requiresToken, let token = loadToken(for: endpoint.id), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let isRootPath = baseURL.path.isEmpty || baseURL.path == "/"
+        let token = endpoint.requiresToken ? (loadToken(for: endpoint.id) ?? "") : ""
+
+        func makeRequest(for targetURL: URL) -> URLRequest {
+            var req = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            req.httpMethod = "GET"
+            if endpoint.requiresToken, !token.isEmpty {
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            return req
         }
 
         let start = Date()
         do {
-            let (_, response) = try await session.data(for: request)
+            let response: URLResponse
+            if endpoint.requiresToken && isRootPath,
+               var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+                comps.path = "/api/status"
+                if let statusURL = comps.url {
+                    let (_, statusResp) = try await session.data(for: makeRequest(for: statusURL))
+                    if (statusResp as? HTTPURLResponse)?.statusCode == 404 {
+                        let (_, fallbackResp) = try await session.data(for: makeRequest(for: baseURL))
+                        response = fallbackResp
+                    } else {
+                        response = statusResp
+                    }
+                } else {
+                    let (_, directResp) = try await session.data(for: makeRequest(for: baseURL))
+                    response = directResp
+                }
+            } else {
+                let (_, directResp) = try await session.data(for: makeRequest(for: baseURL))
+                response = directResp
+            }
+
             let latency = Int(Date().timeIntervalSince(start) * 1000)
             let code = (response as? HTTPURLResponse)?.statusCode
             let ok: Bool = {

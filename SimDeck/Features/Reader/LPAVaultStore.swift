@@ -60,6 +60,7 @@ final class LPAVaultStore: ObservableObject {
     static let shared = LPAVaultStore()
 
     @Published private(set) var items: [LPAVaultItem] = []
+    @Published var lastError: String?
 
     private let keychain = KeychainStore(service: "com.example.simdeck.lpavault")
     private let account = "items.v1"
@@ -124,9 +125,20 @@ final class LPAVaultStore: ObservableObject {
     }
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(items),
-              let str = String(data: data, encoding: .utf8) else { return }
-        keychain.set(str, for: account)
+        do {
+            let data = try JSONEncoder().encode(items)
+            guard let str = String(data: data, encoding: .utf8) else {
+                lastError = "保存激活码库失败：数据编码异常"
+                return
+            }
+            if keychain.set(str, for: account) {
+                lastError = nil
+            } else {
+                lastError = "保存到本机 Keychain 失败，请检查设备解锁状态或存储空间"
+            }
+        } catch {
+            lastError = "保存激活码库失败：\(error.localizedDescription)"
+        }
     }
 }
 
@@ -176,6 +188,26 @@ struct LPAVaultView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let err = vault.lastError, !err.isEmpty {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.caption)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                vault.lastError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
                 Section {
                     Button {
                         showingParserSheet = true
@@ -398,6 +430,7 @@ struct AddLPAVaultItemSheet: View {
     @State private var showingScanner = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var scanError: String?
+    @State private var didInitialize = false
 
     private var parsed: LPAActivationCode? {
         LPAActivationCode.parse(lpaString)
@@ -473,6 +506,8 @@ struct AddLPAVaultItemSheet: View {
                 }
             }
             .onAppear {
+                guard !didInitialize else { return }
+                didInitialize = true
                 if !initialLPA.isEmpty { lpaString = initialLPA }
                 if !initialConfirmationCode.isEmpty { confirmationCode = initialConfirmationCode }
             }
@@ -511,10 +546,12 @@ struct LPAVaultDetailSheet: View {
     var onWriteToReader: ((LPAVaultItem) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var vault = LPAVaultStore.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @State private var showQR = false
     @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var showDeleteConfirm = false
 
     private var liveItem: LPAVaultItem {
@@ -564,7 +601,7 @@ struct LPAVaultDetailSheet: View {
                     }
                 }
 
-                if showQR, let qr = LPAQRGenerator.makeQRCode(from: liveItem.lpaString) {
+                if showQR && !privacyManager.isPrivacyMaskEnabled, let qr = LPAQRGenerator.makeQRCode(from: liveItem.lpaString) {
                     Section("二维码预览") {
                         HStack {
                             Spacer()
@@ -593,17 +630,36 @@ struct LPAVaultDetailSheet: View {
 
                     Button {
                         UIPasteboard.general.string = liveItem.lpaString
-                        copied = true
+                        SimDeckHaptics.light()
+                        withAnimation(reduceMotion ? nil : SimDeckMotion.spring) {
+                            copied = true
+                        }
+                        copyResetTask?.cancel()
+                        copyResetTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                            guard !Task.isCancelled else { return }
+                            withAnimation(reduceMotion ? nil : SimDeckMotion.springSoft) {
+                                copied = false
+                            }
+                        }
                     } label: {
-                        Label(copied ? "已复制 LPA 字符串" : "复制完整 LPA 字符串", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        Label(copied ? "已复制" : "复制完整 LPA 字符串", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .foregroundStyle(copied ? Color.green : Color.accentColor)
                     }
 
-                    Button {
-                        withAnimation { showQR.toggle() }
-                    } label: {
-                        Label(showQR ? "隐藏二维码" : "生成二维码（供其他手机扫码）", systemImage: "qrcode")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            withAnimation(reduceMotion ? nil : SimDeckMotion.springSoft) { showQR.toggle() }
+                        } label: {
+                            Label(showQR ? "隐藏二维码" : "生成二维码（供其他手机扫码）", systemImage: "qrcode")
+                        }
+                        .disabled(privacyManager.isPrivacyMaskEnabled)
+                        if privacyManager.isPrivacyMaskEnabled {
+                            Text("打码模式已开启，已隐藏二维码生成")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .disabled(privacyManager.isPrivacyMaskEnabled)
 
                     Button {
                         vault.toggleUsed(id: liveItem.id)
@@ -633,6 +689,15 @@ struct LPAVaultDetailSheet: View {
             }
             .navigationTitle("激活码详情")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: privacyManager.isPrivacyMaskEnabled) { _, enabled in
+                if enabled {
+                    showQR = false
+                }
+            }
+            .onDisappear {
+                copyResetTask?.cancel()
+                copyResetTask = nil
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

@@ -11,8 +11,8 @@ struct CardDetailView: View {
 
     @State private var showingAddBill = false
     @State private var showKeepAliveAlert = false
-    @State private var cycleDaysText: String = ""
-    @State private var leadDaysText: String = ""
+    @State private var cycleDaysText: String
+    @State private var leadDaysText: String
     @State private var showIconPicker = false
     @State private var showAppearancePicker = false
     @ObservedObject private var visualStore = CardVisualStore.shared
@@ -24,10 +24,20 @@ struct CardDetailView: View {
     @State private var showAddLinkedAccount = false
     @State private var deletingLinkedAccount: LinkedAccountItem?
     @State private var reminderDebounceTask: Task<Void, Never>?
-    @State private var lastSyncedICCID: String = ""
+    @State private var lastSyncedICCID: String
+    @State private var isLoaded = false
+    @State private var didEditCardFields = false
+    @State private var lastReconciledSnapshot: (nickname: String, carrier: String, phoneNumber: String)? = nil
     @State private var notificationsDenied = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
+
+    init(card: SimCardRecord) {
+        self._card = Bindable(card)
+        self._cycleDaysText = State(initialValue: String(max(1, card.renewalCycleDays)))
+        self._leadDaysText = State(initialValue: String(max(1, card.reminderLeadDays)))
+        self._lastSyncedICCID = State(initialValue: card.iccid.filter(\.isNumber))
+    }
 
     private var meta: ProfileMetadata? {
         metadataStore.metadata(for: card.iccid)
@@ -122,14 +132,14 @@ struct CardDetailView: View {
                     TextField("卡片昵称", text: $card.nickname)
                         .multilineTextAlignment(.trailing)
                         .onChange(of: card.nickname) { _, _ in
-                            syncMetadataFromCard()
+                            handleCardFieldEdited()
                         }
                 }
                 LabeledContent("运营商") {
                     TextField("例如 Lebara UK / VOXI", text: $card.carrier)
                         .multilineTextAlignment(.trailing)
                         .onChange(of: card.carrier) { _, _ in
-                            syncMetadataFromCard()
+                            handleCardFieldEdited()
                         }
                 }
                 Picker("卡片类型", selection: Binding(
@@ -175,6 +185,8 @@ struct CardDetailView: View {
                     phoneNumber: $card.phoneNumber,
                     suggestedISO: suggestedISOFromNumber,
                     onCommitISO: { _ in
+                        lastReconciledSnapshot = nil
+                        didEditCardFields = true
                         syncMetadataFromCard()
                     }
                 )
@@ -188,10 +200,19 @@ struct CardDetailView: View {
                             .multilineTextAlignment(.trailing)
                             .keyboardType(.phonePad)
                             .onChange(of: card.phoneNumber) { _, newVal in
+                                guard isLoaded else { return }
+                                if let snap = lastReconciledSnapshot,
+                                   snap.nickname == card.nickname,
+                                   snap.carrier == card.carrier,
+                                   snap.phoneNumber == newVal {
+                                    return
+                                }
                                 let formatted = CountryLookup.formatPhoneWithTwoSpaces(newVal)
                                 if formatted != newVal {
                                     card.phoneNumber = formatted
                                 }
+                                lastReconciledSnapshot = nil
+                                didEditCardFields = true
                                 syncMetadataFromCard()
                             }
                     }
@@ -221,9 +242,10 @@ struct CardDetailView: View {
                         .multilineTextAlignment(.trailing)
                         .font(.body.monospacedDigit())
                         .onChange(of: cycleDaysText) { _, newVal in
+                            guard isLoaded else { return }
                             let digits = newVal.filter(\.isNumber)
                             if digits != newVal { cycleDaysText = digits }
-                            if let d = Int(digits), d >= 1, d <= 3650 {
+                            if let d = Int(digits), d >= 1, d <= 3650, card.renewalCycleDays != d {
                                 card.renewalCycleDays = d
                             }
                         }
@@ -287,9 +309,10 @@ struct CardDetailView: View {
                             .multilineTextAlignment(.trailing)
                             .font(.body.monospacedDigit())
                             .onChange(of: leadDaysText) { _, newVal in
+                                guard isLoaded else { return }
                                 let digits = newVal.filter(\.isNumber)
                                 if digits != newVal { leadDaysText = digits }
-                                if let d = Int(digits), d >= 1, d <= 365 {
+                                if let d = Int(digits), d >= 1, d <= 365, card.reminderLeadDays != d {
                                     card.reminderLeadDays = d
                                     reminderDebounceTask?.cancel()
                                     reminderDebounceTask = Task {
@@ -436,25 +459,36 @@ struct CardDetailView: View {
         }
         .navigationTitle(card.nickname)
         .onAppear {
+            isLoaded = false
+            didEditCardFields = false
             keepAliveStore.migrateLegacyIfNeeded(for: card.id)
-            cycleDaysText = String(max(1, card.renewalCycleDays))
-            leadDaysText = String(max(1, card.reminderLeadDays))
-            lastSyncedICCID = card.iccid.filter(\.isNumber)
-            Task {
-                await container.reminderScheduler.refreshPermissionStatus()
-                notificationsDenied = container.reminderScheduler.isPermissionDenied
+            reconcileMetadataFromStoreIfNeeded()
+            let expectedCycle = String(max(1, card.renewalCycleDays))
+            if cycleDaysText != expectedCycle {
+                cycleDaysText = expectedCycle
             }
+            let expectedLead = String(max(1, card.reminderLeadDays))
+            if leadDaysText != expectedLead {
+                leadDaysText = expectedLead
+            }
+            lastSyncedICCID = card.iccid.filter(\.isNumber)
+        }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            isLoaded = true
+            await container.reminderScheduler.refreshPermissionStatus()
+            notificationsDenied = container.reminderScheduler.isPermissionDenied
             if iconStore.iconURL(forKey: card.id.uuidString) == nil, !card.carrier.isEmpty {
-                Task {
-                    await iconStore.fetchAndAssignIfNeeded(
-                        forKey: card.id.uuidString,
-                        carrier: card.carrier,
-                        countryCode: card.countryCode
-                    )
-                }
+                await iconStore.fetchAndAssignIfNeeded(
+                    forKey: card.id.uuidString,
+                    carrier: card.carrier,
+                    countryCode: card.countryCode
+                )
             }
         }
         .onDisappear {
+            isLoaded = false
             commitICCIDMetadataMigration()
             if reminderDebounceTask != nil {
                 reminderDebounceTask?.cancel()
@@ -524,9 +558,46 @@ struct CardDetailView: View {
         }
     }
 
+    private func reconcileMetadataFromStoreIfNeeded() {
+        let digits = card.iccid.filter(\.isNumber)
+        guard !digits.isEmpty, let storeMeta = metadataStore.metadata(for: digits) else {
+            lastReconciledSnapshot = nil
+            return
+        }
+        let metaNick = storeMeta.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metaCarrier = storeMeta.carrier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metaPhone = storeMeta.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !metaNick.isEmpty && card.nickname != metaNick {
+            card.nickname = metaNick
+        }
+        if !metaCarrier.isEmpty && card.carrier != metaCarrier {
+            card.carrier = metaCarrier
+        }
+        if !metaPhone.isEmpty && card.phoneNumber != metaPhone {
+            card.phoneNumber = metaPhone
+        }
+        lastReconciledSnapshot = (card.nickname, card.carrier, card.phoneNumber)
+    }
+
+    private func handleCardFieldEdited() {
+        guard isLoaded else { return }
+        if let snap = lastReconciledSnapshot,
+           snap.nickname == card.nickname,
+           snap.carrier == card.carrier,
+           snap.phoneNumber == card.phoneNumber {
+            return
+        }
+        lastReconciledSnapshot = nil
+        didEditCardFields = true
+        syncMetadataFromCard()
+    }
+
     private func syncMetadataFromCard() {
         let digits = card.iccid.filter(\.isNumber)
-        guard digits.count >= 10 else { return }
+        guard !digits.isEmpty else { return }
+        if !lastSyncedICCID.isEmpty && digits != lastSyncedICCID {
+            return
+        }
         var existing = metadataStore.metadata(for: digits) ?? ProfileMetadata()
         existing.nickname = card.nickname
         existing.carrier = card.carrier
@@ -538,18 +609,20 @@ struct CardDetailView: View {
     private func commitICCIDMetadataMigration() {
         let newDigits = card.iccid.filter(\.isNumber)
         let oldDigits = lastSyncedICCID
-        guard newDigits.count >= 10 else { return }
+        guard didEditCardFields || newDigits != oldDigits else { return }
+        guard !newDigits.isEmpty else { return }
         var targetMeta = metadataStore.metadata(for: newDigits)
-            ?? (oldDigits.count >= 10 ? metadataStore.metadata(for: oldDigits) : nil)
+            ?? (!oldDigits.isEmpty ? metadataStore.metadata(for: oldDigits) : nil)
             ?? ProfileMetadata()
         targetMeta.nickname = card.nickname
         targetMeta.carrier = card.carrier
         targetMeta.phoneNumber = card.phoneNumber
         metadataStore.setMetadata(targetMeta, for: newDigits)
-        if oldDigits.count >= 10 && oldDigits != newDigits {
+        if !oldDigits.isEmpty && oldDigits != newDigits {
             metadataStore.clearMetadata(for: oldDigits)
         }
         lastSyncedICCID = newDigits
+        didEditCardFields = false
     }
 
     private var billTotalsSummary: String {

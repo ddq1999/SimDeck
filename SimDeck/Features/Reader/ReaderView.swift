@@ -48,6 +48,10 @@ struct ReaderView: View {
         return [GridItem(.flexible(), spacing: 12)]
     }
 
+    private var isCardControlLocked: Bool {
+        usbReader.hasActiveCardOperation || switchingProfileICCID != nil || patrolScheduler.isPatrolling
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -58,6 +62,10 @@ struct ReaderView: View {
                         }
 
                         readerHeaderCard
+
+                        if patrolScheduler.isPatrolling {
+                            patrolActiveBanner
+                        }
 
                         if usbReader.connectedSlotName != nil {
                             voWiFiStatusStrip
@@ -138,13 +146,13 @@ struct ReaderView: View {
                     Button {
                         usbReader.refresh()
                     } label: {
-                        if usbReader.isBusy {
+                        if usbReader.isBusy || usbReader.isDownloading {
                             ProgressView()
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .disabled(usbReader.isBusy)
+                    .disabled(isCardControlLocked)
 
                     Menu {
                         Button {
@@ -175,32 +183,17 @@ struct ReaderView: View {
                     } label: {
                         Image(systemName: "plus")
                     }
+                    .disabled(isCardControlLocked)
                 }
             }
             .onAppear {
                 usbReader.startMonitoring()
                 bleReader.ensureInitialized()
-                voWiFiManager.loadCachedRealEPDGIP(for: usbReader.usimIdentity)
-                voWiFiManager.loadPolicy(
-                    iccid: usbReader.profiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
-                    identity: usbReader.usimIdentity
-                )
             }
             .onChange(of: usbReader.usimIdentity) { _, newIdentity in
-                voWiFiManager.handleIdentityChanged(newIdentity)
-                voWiFiManager.loadPolicy(
-                    iccid: usbReader.profiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
-                    identity: newIdentity
-                )
                 if let newIdentity {
                     Task { await voWiFiManager.refreshRealEPDGIP(for: newIdentity) }
                 }
-            }
-            .onChange(of: usbReader.profiles) { _, newProfiles in
-                voWiFiManager.loadPolicy(
-                    iccid: newProfiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID,
-                    identity: usbReader.usimIdentity
-                )
             }
             .onChange(of: voWiFiManager.isReady) { wasReady, nowReady in
                 if !wasReady && nowReady {
@@ -289,6 +282,7 @@ struct ReaderView: View {
                     if let target = renamingProfile {
                         let newName = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
                         renamingProfile = nil
+                        guard !isCardControlLocked else { return }
                         Task { await usbReader.setNickname(newName, for: target) }
                     }
                 }
@@ -306,7 +300,8 @@ struct ReaderView: View {
                 Button("永久删除", role: .destructive) {
                     if let target = deletingProfile {
                         deletingProfile = nil
-                        Task { await usbReader.deleteProfile(target) }
+                        guard !isCardControlLocked else { return }
+                        Task { _ = await usbReader.deleteProfile(target) }
                     }
                 }
                 Button("取消", role: .cancel) { deletingProfile = nil }
@@ -386,6 +381,8 @@ struct ReaderView: View {
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isCardControlLocked)
+                    .opacity(isCardControlLocked ? 0.4 : 1)
                 } else {
                     SimDeckStatusPill(
                         title: usbReader.isSupportedBySigning ? "就绪" : "未授权",
@@ -524,7 +521,7 @@ struct ReaderView: View {
         let isReady = voWiFiManager.isReady
         let isRunning = voWiFiManager.isRunning
         let isAutoReconnecting = voWiFiManager.isAutoReconnecting
-        let isFailed = !isRunning && !isReady && voWiFiManager.failedStage != nil
+        let isFailed = !isRunning && !isReady && !isAutoReconnecting && voWiFiManager.failedStage != nil
 
         let pillTitle: String = {
             if isRunning { return voWiFiManager.activeStage?.progressLabel ?? "连接中" }
@@ -853,6 +850,40 @@ struct ReaderView: View {
 
     // MARK: - Profile Grid
 
+    private var patrolActiveBanner: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("多卡巡检进行中")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if !patrolScheduler.currentStepText.isEmpty {
+                    Text(patrolScheduler.currentStepText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 4)
+            Button("停止巡检", role: .destructive) {
+                SimDeckHaptics.light()
+                patrolScheduler.stopPatrol()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.green.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.green.opacity(0.32), lineWidth: 0.75)
+        )
+    }
+
     private func notificationPromptBanner(_ message: String) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "bell.badge.fill")
@@ -917,22 +948,23 @@ struct ReaderView: View {
                         ProfileTileView(
                             profile: profile,
                             metadataStore: metadataStore,
-                            isBusy: usbReader.isBusy,
+                            isBusy: isCardControlLocked,
                             isSwitchingThis: switchingProfileICCID == profile.iccid,
                             onToggle: { newState in
+                                guard !isCardControlLocked else { return }
                                 SimDeckHaptics.medium()
                                 withAnimation(SimDeckMotion.springSoft) {
                                     switchingProfileICCID = profile.iccid
                                 }
                                 Task {
-                                    await usbReader.setProfileEnabled(profile, enabled: newState)
+                                    let ok = await usbReader.setProfileEnabled(profile, enabled: newState)
                                     await MainActor.run {
                                         withAnimation(SimDeckMotion.springSoft) {
                                             if switchingProfileICCID == profile.iccid {
                                                 switchingProfileICCID = nil
                                             }
                                         }
-                                        if usbReader.lastError == nil {
+                                        if ok {
                                             SimDeckHaptics.success()
                                             showReaderToast(newState ? "已切换至「\(metadataStore.displayTitle(for: profile))」" : "已停用「\(metadataStore.displayTitle(for: profile))」")
                                         } else {
@@ -977,6 +1009,7 @@ struct ReaderView: View {
                             } label: {
                                 Label("修改卡内昵称", systemImage: "pencil")
                             }
+                            .disabled(isCardControlLocked)
 
                             Divider()
 
@@ -985,6 +1018,7 @@ struct ReaderView: View {
                             } label: {
                                 Label("删除 Profile", systemImage: "trash")
                             }
+                            .disabled(isCardControlLocked)
                         }
                     }
                 }
@@ -1041,7 +1075,7 @@ struct ReaderView: View {
                         )
                     }
                     .buttonStyle(SimDeckPressButtonStyle(scale: 0.96))
-                    .disabled(usbReader.isBusy)
+                    .disabled(isCardControlLocked)
                     .contextMenu {
                         Button {
                             renamingSlotName = slot.name
@@ -1090,7 +1124,7 @@ struct ReaderView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(usbReader.isBusy)
+                    .disabled(isCardControlLocked)
                 }
                 .padding(14)
                 .simDeckCard()

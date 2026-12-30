@@ -17,6 +17,7 @@ final class BLEReaderManager: NSObject, ObservableObject {
     @Published private(set) var statusMessage: String = "未连接"
 
     private var centralManager: CBCentralManager?
+    private var connectingPeripheral: CBPeripheral?
 
     func ensureInitialized() {
         guard centralManager == nil else { return }
@@ -28,6 +29,10 @@ final class BLEReaderManager: NSObject, ObservableObject {
         guard let central = centralManager, central.state == .poweredOn else {
             statusMessage = "请先开启系统蓝牙"
             return
+        }
+        if let pending = connectingPeripheral {
+            central.cancelPeripheralConnection(pending)
+            connectingPeripheral = nil
         }
         discoveredReaders.removeAll()
         isScanning = true
@@ -45,11 +50,19 @@ final class BLEReaderManager: NSObject, ObservableObject {
 
     func connect(to reader: DiscoveredBLEReader) {
         stopScanning()
+        if let previous = connectingPeripheral, previous.identifier != reader.peripheral.identifier {
+            centralManager?.cancelPeripheralConnection(previous)
+        }
+        connectingPeripheral = reader.peripheral
         statusMessage = "正在连接 \(reader.name)…"
         centralManager?.connect(reader.peripheral, options: nil)
     }
 
     func disconnect() {
+        if let pending = connectingPeripheral {
+            centralManager?.cancelPeripheralConnection(pending)
+            connectingPeripheral = nil
+        }
         if let peripheral = connectedReader?.peripheral {
             centralManager?.cancelPeripheralConnection(peripheral)
         }
@@ -78,6 +91,7 @@ extension BLEReaderManager: CBCentralManagerDelegate {
                 self.statusMessage = "蓝牙就绪"
             } else {
                 self.isScanning = false
+                self.connectingPeripheral = nil
                 self.connectedReader = nil
                 self.discoveredReaders.removeAll()
                 if state == .unauthorized {
@@ -114,6 +128,9 @@ extension BLEReaderManager: CBCentralManagerDelegate {
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
+            if self.connectingPeripheral?.identifier == peripheral.identifier {
+                self.connectingPeripheral = nil
+            }
             let name = peripheral.name ?? "BLE 读卡器"
             self.connectedReader = DiscoveredBLEReader(id: peripheral.identifier, name: name, rssi: 0, peripheral: peripheral)
             self.statusMessage = "已连接：\(name)（APDU 通道待阶段 2 适配）"
@@ -122,14 +139,27 @@ extension BLEReaderManager: CBCentralManagerDelegate {
 
     nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
-            self.statusMessage = "连接失败：\(error?.localizedDescription ?? "未知错误")"
+            let matchedPending = (self.connectingPeripheral?.identifier == peripheral.identifier)
+            if matchedPending {
+                self.connectingPeripheral = nil
+                self.statusMessage = "连接失败：\(error?.localizedDescription ?? "未知错误")"
+            }
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
-            self.connectedReader = nil
-            self.statusMessage = "设备已断开"
+            let matchedPending = (self.connectingPeripheral?.identifier == peripheral.identifier)
+            let matchedConnected = (self.connectedReader?.id == peripheral.identifier)
+            if matchedPending {
+                self.connectingPeripheral = nil
+            }
+            if matchedConnected {
+                self.connectedReader = nil
+            }
+            if matchedPending || matchedConnected {
+                self.statusMessage = "设备已断开"
+            }
         }
     }
 }

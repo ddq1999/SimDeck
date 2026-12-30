@@ -132,10 +132,10 @@ html[data-theme="dark"] .ambient-orb{opacity:.095}
 .switch{position:relative;width:42px;height:24px;flex:0 0 auto}
 .switch input{opacity:0;width:0;height:0}
 .slider{position:absolute;inset:0;background:var(--border-strong);border-radius:999px;cursor:pointer;transition:background .24s var(--ease-out-expo),box-shadow .2s}
-.slider:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:999px;transition:transform .34s var(--ease-spring),width .16s var(--ease-press),left .16s var(--ease-press);box-shadow:0 1.5px 4px rgba(0,0,0,.22)}
+.slider:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:999px;transition:transform .34s var(--ease-spring),width .16s var(--ease-press),left .16s var(--ease-press),background .2s;box-shadow:0 1.5px 4px rgba(0,0,0,.22)}
 .switch:active .slider:before{width:23px}
 .switch input:checked+.slider{background:var(--ink)}
-.switch input:checked+.slider:before{transform:translateX(18px)}
+.switch input:checked+.slider:before{transform:translateX(18px);background:var(--ink-text)}
 .switch:active input:checked+.slider:before{transform:translateX(13px)}
 
 /* Minimalist + Animate UI Stateful Buttons */
@@ -361,9 +361,9 @@ html[data-theme="dark"] .drag-overlay{box-shadow:0 20px 48px rgba(0,0,0,.62),0 0
 .terminal{background:var(--term-bg);color:var(--term-text);border-radius:11px;padding:13px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.55;max-height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 
 /* Modal (Motion Spring Enter/Exit + High-Contrast Specular Rim Surface) */
-.modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.38);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;opacity:0;transition:opacity .22s var(--ease-out-expo)}
+.modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.38);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;opacity:0;cursor:pointer;transition:opacity .22s var(--ease-out-expo)}
 .modal-backdrop.open{opacity:1}
-.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;background:var(--modal-bg);backdrop-filter:none;-webkit-backdrop-filter:none;border:1px solid var(--border);border-radius:20px;padding:20px;box-shadow:var(--shadow-lg),inset 0 1px 0 var(--glass-rim-top);transform:translateY(14px) scale(.96);opacity:0;transition:transform .34s var(--ease-out-expo),opacity .22s var(--ease-out-expo)}
+.modal{width:100%;max-width:500px;max-height:88vh;overflow-y:auto;background:var(--modal-bg);backdrop-filter:none;-webkit-backdrop-filter:none;border:1px solid var(--border);border-radius:20px;padding:20px;box-shadow:var(--shadow-lg),inset 0 1px 0 var(--glass-rim-top);transform:translateY(14px) scale(.96);opacity:0;cursor:default;transition:transform .34s var(--ease-out-expo),opacity .22s var(--ease-out-expo)}
 .modal.lg-glass::before{display:none}
 .modal>*{position:relative;z-index:1}
 .modal-backdrop.open .modal{transform:none;opacity:1}
@@ -587,7 +587,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 </nav>
 
 <!-- Reusable Modal Container -->
-<div id="modalBackdrop" class="modal-backdrop hidden" data-action="close-modal-backdrop">
+<div id="modalBackdrop" class="modal-backdrop hidden">
   <div class="modal lg-glass" id="modalBody"></div>
 </div>
 
@@ -626,6 +626,8 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
   const STATE = {
     token: '',
+    sessionGen: 0,
+    busyActions: 0,
     tab: 'overview',
     lastRenderedTab: '',
     theme: localStorage.getItem('simdeck.theme') || 'light',
@@ -639,20 +641,21 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     snap: null,
     smsFilter: 'all',
     smsSearch: '',
-    selectedPeer: '',
+    selectedPeer: null,
     mobileThreadOpen: false,
     smsDrafts: {},
     callsSubTab: 'history',
     activeAudioURL: null,
-    playingRecId: '',
+    playingRecId: null,
     dialDraft: '',
     logSource: 'vowifi',
     logFilter: '',
     configDirty: false,
     editingPolicyKey: '',
+    s5TestResult: null,
     composing: false,
     activeModal: '',
-    backdropMouseDown: false,
+    backdropPressInsideModal: false,
     modalCloseTimer: null,
     notifFilter: 'all',
     notifConfirmClearAll: false,
@@ -1041,12 +1044,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       URL.revokeObjectURL(STATE.activeAudioURL);
       STATE.activeAudioURL = null;
     }
-    STATE.playingRecId = '';
+    STATE.playingRecId = null;
   }
 
-  function isAudioPlaying(){
-    const el = document.querySelector('.rec-audio');
-    return !!(el && !el.paused && !el.ended);
+  function hasMountedAudioPlayer(){
+    return !!($('activeRecAudio') || document.querySelector('.rec-audio'));
   }
 
   async function api(method, path, body){
@@ -1103,10 +1105,12 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       STATE.pendingRefresh = true;
       return true;
     }
+    const gen = STATE.sessionGen;
     STATE.inFlight = true;
     let ok = false;
     try{
       const data = await api('GET', '/api/snapshot');
+      if(gen !== STATE.sessionGen || !STATE.token) return false;
       const wasOffline = STATE.syncFails >= 2;
       STATE.syncFails = 0;
       STATE.snap = data;
@@ -1115,13 +1119,18 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       updateNetHealthUI();
       if(wasOffline) toast('网关连接已恢复同步');
       updateChrome();
-      const skipConfig = STATE.tab === 'config' && STATE.configDirty;
-      const skipAudio = STATE.tab === 'calls' && STATE.callsSubTab === 'recordings' && isAudioPlaying();
-      if(!skipConfig && !skipAudio && !STATE.isDragging){
+      const activeEl = document.activeElement;
+      const skipConfig = STATE.tab === 'config' && (
+        STATE.configDirty ||
+        Boolean(activeEl && activeEl.closest && activeEl.closest('#cfgForm'))
+      );
+      const skipAudio = STATE.tab === 'calls' && STATE.callsSubTab === 'recordings' && hasMountedAudioPlayer();
+      if(!skipConfig && !skipAudio && STATE.busyActions === 0 && !STATE.isDragging){
         renderTab(true);
       }
       scheduleNextPoll();
     }catch(err){
+      if(gen !== STATE.sessionGen || !STATE.token) return false;
       if(err.status === 401){
         doLogout(err.message);
         return false;
@@ -1136,10 +1145,12 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       if(!silent) toast(err.message || '同步失败，稍后自动重试');
       scheduleNextPoll(true);
     }finally{
-      STATE.inFlight = false;
-      if(STATE.pendingRefresh && STATE.token){
-        STATE.pendingRefresh = false;
-        fetchSnapshot(true);
+      if(gen === STATE.sessionGen){
+        STATE.inFlight = false;
+        if(STATE.pendingRefresh && STATE.token){
+          STATE.pendingRefresh = false;
+          fetchSnapshot(true);
+        }
       }
     }
     return ok;
@@ -1265,7 +1276,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
     switch(STATE.tab){
       case 'overview': renderOverview(); break;
-      case 'esim': renderESIM(); break;
+      case 'esim': renderESIM(isBackgroundRefresh); break;
       case 'sms': renderSMS(isBackgroundRefresh); break;
       case 'calls': renderCalls(); break;
       case 'config': renderConfig(); break;
@@ -1358,7 +1369,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
     const slotPills = slots.length > 1
       ? '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">' + slots.map(sl =>
-          '<button class="btn btn-xs ' + (sl.connected ? 'btn-primary' : '') + '" data-action="switch-slot" data-slot="' + esc(sl.name) + '"' + (!st.allow_write ? ' disabled' : '') + '>' + esc(sl.display_name) + (sl.active_title ? ' · ' + esc(maskTitle(sl.active_title)) : '') + '</button>'
+          '<button class="btn btn-xs ' + (sl.connected ? 'btn-primary' : '') + '" data-action="switch-slot" data-slot="' + esc(sl.name) + '"' + (!st.allow_write || sl.connected ? ' disabled' : '') + '>' + esc(sl.display_name) + (sl.active_title ? ' · ' + esc(maskTitle(sl.active_title)) : '') + '</button>'
         ).join('') + '</div>'
       : '';
 
@@ -1449,7 +1460,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   }
 
   // ==================== TAB 2: eSIM MANAGER ====================
-  function renderESIM(){
+  function renderESIM(isBackgroundRefresh){
     const st = STATE.snap.status || {};
     const profiles = applySavedProfileOrder(STATE.snap.profiles || []);
     const dl = STATE.snap.download || {};
@@ -1457,6 +1468,9 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const totalNotif = st.total_notifications || ((STATE.snap.notifications || []).length);
     const notifBadge = pendingNotif > 0 ? (' (' + pendingNotif + ')') : (totalNotif > 0 ? (' (' + totalNotif + ')') : '');
     const ro = !st.allow_write;
+    const prevDlTerm = $('dlLogTerm');
+    const wasDlNearBottom = !prevDlTerm || ((prevDlTerm.scrollHeight - prevDlTerm.scrollTop - prevDlTerm.clientHeight) <= 48);
+    const prevDlTop = prevDlTerm ? prevDlTerm.scrollTop : 0;
 
     const showDlBanner = dl.is_downloading || Boolean(dl.error) || (dl.success && dl.logs && dl.logs.length > 0);
     const dlBanner = showDlBanner
@@ -1465,7 +1479,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
             '<h3 class="card-title">' + (dl.is_downloading ? '正在写入 eSIM Profile…' : (dl.error ? '写卡失败：' + esc(dl.error) : '最近 eSIM 写卡成功')) + '</h3>' +
             (dl.is_downloading ? '<span class="pill blue">实时日志</span>' : '') +
           '</div>' +
-          (dl.logs && dl.logs.length ? '<div class="terminal" style="max-height:170px">' + esc(dl.logs.join('\n')) + '</div>' : '') +
+          (dl.logs && dl.logs.length ? '<div class="terminal" id="dlLogTerm" style="max-height:170px">' + esc(dl.logs.join('\n')) + '</div>' : '') +
         '</section>'
       : '';
 
@@ -1512,7 +1526,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         '<div><h1 class="page-title">eSIM 卡包</h1><div class="page-sub">' +
           profiles.length + ' 个 Profile' +
           (st.free_nv_kb >= 0 ? ' · 可用 ' + st.free_nv_kb + ' KB' : '') +
-          (st.eid ? ' · EID ' + maskStr(st.eid, 4, 4) : '') +
+          (st.eid ? ' · EID ' + esc(maskStr(st.eid, 4, 4)) : '') +
           (profiles.length > 1 ? ' · 按住左侧把手可拖拽排序' : '') +
         '</div></div>' +
         '<div class="head-actions">' +
@@ -1522,6 +1536,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         '</div>' +
       '</div>' +
       dlBanner + rows;
+
+    const dlTerm = $('dlLogTerm');
+    if(dlTerm){
+      dlTerm.scrollTop = (!isBackgroundRefresh || wasDlNearBottom) ? dlTerm.scrollHeight : prevDlTop;
+    }
   }
 
   // ==================== TAB 3: SMS CENTER ====================
@@ -1546,8 +1565,12 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         c.msgs.some(m => (m.body || '').toLowerCase().includes(q))
       );
     }
-    if(convs.length && !convs.some(c => c.peer === STATE.selectedPeer)){
-      STATE.selectedPeer = convs[0].peer;
+    if(convs.length){
+      if(!convs.some(c => c.peer === STATE.selectedPeer)){
+        STATE.selectedPeer = convs[0].peer;
+      }
+    } else {
+      STATE.selectedPeer = null;
     }
     const activeConv = convs.find(c => c.peer === STATE.selectedPeer) || null;
     if(!activeConv) STATE.mobileThreadOpen = false;
@@ -1583,17 +1606,75 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     }).join('');
   }
 
+  function renderSMSRightHTML(activeConv, st){
+    if(!activeConv){
+      const emptyTxt = (STATE.smsSearch.trim() || STATE.smsFilter === 'unread')
+        ? '暂无符合条件的会话'
+        : '选择左侧会话查看完整短信内容';
+      return '<div class="empty" style="margin:auto">' + emptyTxt + '</div>';
+    }
+    const ro = !st.allow_write;
+    const sendPhoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '当前卡';
+    return '<div class="sms-right-head">' +
+        '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+          '<button class="btn btn-xs sms-back" data-action="sms-back">← 返回</button>' +
+          '<div style="min-width:0"><div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(activeConv.contact || maskStr(activeConv.peer, 4, 4)) + '</div>' +
+          (activeConv.contact ? '<div class="mono" style="font-size:11.5px;color:var(--muted)">' + esc(maskStr(activeConv.peer, 4, 4)) + '</div>' : '') + '</div>' +
+        '</div>' +
+        '<span class="pill" id="smsThreadCount">' + activeConv.msgs.length + ' 条</span>' +
+      '</div>' +
+      '<div class="msg-scroll" id="msgScroll">' + renderBubblesHTML(activeConv) + '</div>' +
+      '<div class="sms-compose">' +
+        '<div class="compose-row">' +
+          '<textarea id="smsReplyInput" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
+          '<button class="btn btn-primary" data-action="send-reply" data-peer="' + esc(activeConv.peer) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
+        '</div>' +
+        '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(sendPhoneDisplay) + '</span></div>' +
+      '</div>';
+  }
+
   function updateSMSListsInPlace(){
+    const prevPeer = STATE.selectedPeer;
+    const prevReply = $('smsReplyInput');
+    if(prevReply && prevPeer){
+      STATE.smsDrafts[prevPeer] = prevReply.value;
+    }
     const { convs, activeConv } = buildSMSData();
     const listEl = document.querySelector('.conv-list');
     if(listEl) listEl.innerHTML = renderConvListHTML(convs);
-    const msgEl = $('msgScroll');
-    if(msgEl && activeConv){
-      const nearBottom = (msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight) <= 48;
-      const prevTop = msgEl.scrollTop;
-      msgEl.innerHTML = renderBubblesHTML(activeConv);
-      msgEl.scrollTop = nearBottom ? msgEl.scrollHeight : prevTop;
+    const shellEl = document.querySelector('.sms-shell');
+    if(shellEl) shellEl.classList.toggle('thread-open', Boolean(STATE.mobileThreadOpen && activeConv));
+
+    const rightEl = document.querySelector('.sms-right');
+    const st = (STATE.snap && STATE.snap.status) || {};
+    if(!activeConv){
+      if(rightEl) rightEl.innerHTML = renderSMSRightHTML(null, st);
+      return;
     }
+    const msgEl = $('msgScroll');
+    const sendBtn = rightEl ? rightEl.querySelector('[data-action="send-reply"]') : null;
+    const btnPeer = sendBtn ? (sendBtn.getAttribute('data-peer') || '') : '';
+    const peerChanged = activeConv.peer !== prevPeer;
+    if(peerChanged || !msgEl || btnPeer !== activeConv.peer){
+      if(rightEl){
+        rightEl.innerHTML = renderSMSRightHTML(activeConv, st);
+        const newMsgEl = $('msgScroll');
+        if(newMsgEl) newMsgEl.scrollTop = newMsgEl.scrollHeight;
+        const newReply = $('smsReplyInput');
+        if(newReply){
+          const draft = STATE.smsDrafts[activeConv.peer] || '';
+          newReply.value = draft;
+          updateSMSSegHint(draft);
+        }
+      }
+      return;
+    }
+    const nearBottom = (msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight) <= 48;
+    const prevTop = msgEl.scrollTop;
+    msgEl.innerHTML = renderBubblesHTML(activeConv);
+    msgEl.scrollTop = nearBottom ? msgEl.scrollHeight : prevTop;
+    const countEl = $('smsThreadCount');
+    if(countEl) countEl.textContent = activeConv.msgs.length + ' 条';
   }
 
   function renderSMS(isBackgroundRefresh){
@@ -1607,28 +1688,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
     const { allMsgs, convs, activeConv } = buildSMSData();
     const convHtml = renderConvListHTML(convs);
-    const sendPhoneDisplay = st.phone_number ? maskStr(st.phone_number, 4, 4) : '当前卡';
-
-    let rightHtml = '<div class="empty" style="margin:auto">选择左侧会话查看完整短信内容</div>';
-    if(activeConv){
-      rightHtml =
-        '<div class="sms-right-head">' +
-          '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
-            '<button class="btn btn-xs sms-back" data-action="sms-back">← 返回</button>' +
-            '<div style="min-width:0"><div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(activeConv.contact || maskStr(activeConv.peer, 4, 4)) + '</div>' +
-            (activeConv.contact ? '<div class="mono" style="font-size:11.5px;color:var(--muted)">' + esc(maskStr(activeConv.peer, 4, 4)) + '</div>' : '') + '</div>' +
-          '</div>' +
-          '<span class="pill">' + activeConv.msgs.length + ' 条</span>' +
-        '</div>' +
-        '<div class="msg-scroll" id="msgScroll">' + renderBubblesHTML(activeConv) + '</div>' +
-        '<div class="sms-compose">' +
-          '<div class="compose-row">' +
-            '<textarea id="smsReplyInput" class="textarea" style="min-height:42px;max-height:110px" placeholder="' + (st.vowifi_online ? '输入回复短信… (⌘/Ctrl+Enter 发送)' : 'VoWiFi 未注册，暂不可发送短信') + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '></textarea>' +
-            '<button class="btn btn-primary" data-action="send-reply" data-peer="' + esc(activeConv.peer) + '"' + (ro || !st.vowifi_online ? ' disabled' : '') + '>发送</button>' +
-          '</div>' +
-          '<div class="compose-meta"><span id="smsSegHint">GSM-7 · 0 字 / 1 条</span><span>发送号码：' + esc(sendPhoneDisplay) + '</span></div>' +
-        '</div>';
-    }
+    const rightHtml = renderSMSRightHTML(activeConv, st);
 
     $('mainContent').innerHTML =
       '<div class="page-head">' +
@@ -1733,7 +1793,9 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const st = STATE.snap.status || {};
     const cfg = STATE.snap.config || {};
     const ro = !st.allow_write;
-    STATE.editingPolicyKey = cfg.policy_key || '';
+    const policyKey = cfg.policy_key || '';
+    STATE.editingPolicyKey = policyKey;
+    const s5Res = (STATE.s5TestResult && STATE.s5TestResult.policyKey === policyKey) ? STATE.s5TestResult : null;
     const models = (cfg.device_models || []).map(m =>
       '<option value="' + esc(m.id) + '"' + (m.id === cfg.device_model_preset ? ' selected' : '') + '>' + esc(m.name) + '</option>'
     ).join('');
@@ -1780,7 +1842,8 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
             '<div class="field"><label for="cfgS5Pass">密码（存于 iPad Keychain）</label><input id="cfgS5Pass" class="input mono" type="password" value="" placeholder="' + (cfg.has_socks5_password ? '已安全保存（留空保持不变）' : '无认证可留空') + '"></div>' +
           '</div>' +
           (cfg.has_socks5_password ? '<div class="check-row"><label for="cfgS5ClearPwd">保存时清除已保存的 SOCKS5 密码</label><label class="switch"><input id="cfgS5ClearPwd" type="checkbox"><span class="slider"></span></label></div>' : '') +
-          '<div id="s5TestOut" class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由）。修改后重新连接 VoWiFi 生效。</div>' +
+          '<div id="s5TestOut" class="hint' + (s5Res ? '' : ' hidden') + '" style="' + (s5Res ? ('color:' + (s5Res.ok ? 'var(--green-text)' : 'var(--red)') + ';font-weight:600') : '') + '">' + (s5Res ? esc(s5Res.text) : '') + '</div>' +
+          '<div class="hint">需要上游代理开启 UDP Associate（如 Clash / sing-box / Xray / 软路由）。修改后重新连接 VoWiFi 生效。</div>' +
         '</section>' +
       '</form>';
   }
@@ -1832,9 +1895,9 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
             '<div class="hint">' + esc(auto.tg_status || '未启动远程控制') + '</div>' +
           '</div>' +
           '<div class="card">' +
-            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">绿锁证书</h3><span class="pill ' + (auto.acme_auto_renew ? 'green' : '') + '">' + (auto.acme_auto_renew ? '自动续签' : '手动') + '</span></div>' +
+            '<div class="card-head" style="margin-bottom:8px"><h3 class="card-title">' + (auto.acme_is_staging ? 'HTTPS 证书' : '绿锁证书') + '</h3>' + (auto.acme_is_staging ? '<span class="pill amber">Staging 测试</span>' : '<span class="pill ' + (auto.acme_auto_renew ? 'green' : '') + '">' + (auto.acme_auto_renew ? '自动续签' : '手动') + '</span>') + '</div>' +
             '<div class="hint mono">' + esc(auto.acme_domain || '未绑定域名') + '</div>' +
-            '<div class="hint">' + (auto.acme_expires_at ? ('到期：' + esc(auto.acme_expires_at.slice(0,10))) : esc(auto.acme_summary || '请在 iPad 网关 TLS 页配置')) + '</div>' +
+            '<div class="hint"' + (auto.acme_is_staging ? ' style="color:var(--amber)"' : '') + '>' + (auto.acme_is_staging ? '⚠️ Staging 测试证书（非绿锁），请关闭 Staging 后签发正式证书' : (auto.acme_expires_at ? ('到期：' + esc(auto.acme_expires_at.slice(0,10))) : esc(auto.acme_summary || '请在 iPad 网关 TLS 页配置'))) + '</div>' +
           '</div>' +
         '</div>' +
 
@@ -1865,6 +1928,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   // ==================== MODALS ====================
   function openModal(html, name){
     clearTimeout(STATE.modalCloseTimer);
+    STATE.backdropPressInsideModal = false;
     const backdrop = $('modalBackdrop');
     const body = $('modalBody');
     const wasOpen = !backdrop.classList.contains('hidden') && STATE.activeModal === (name || 'modal');
@@ -1884,11 +1948,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     backdrop.classList.remove('hidden');
     requestAnimationFrame(() => backdrop.classList.add('open'));
   }
-  function closeModal(){
+  function closeModal(immediate){
     clearTimeout(STATE.modalCloseTimer);
     STATE.activeModal = '';
     STATE.notifConfirmClearAll = false;
-    STATE.notifBusyText = '';
+    STATE.backdropPressInsideModal = false;
     const backdrop = $('modalBackdrop');
     backdrop.classList.remove('open');
     const finish = () => {
@@ -1897,7 +1961,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         $('modalBody').innerHTML = '';
       }
     };
-    if(prefersReducedMotion()){ finish(); return; }
+    if(immediate || prefersReducedMotion()){ finish(); return; }
     STATE.modalCloseTimer = setTimeout(finish, 230);
   }
 
@@ -2118,6 +2182,16 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   }
 
   // ==================== ACTIONS & EVENTS ====================
+  const MUTATING_ACTIONS = new Set([
+    'vowifi-start', 'vowifi-stop', 'reader-refresh', 'switch-slot', 'diag-reset',
+    'prof-switch', 'prof-disable', 'submit-download', 'submit-rename', 'submit-delete',
+    'notif-refresh', 'notif-send-remove', 'notif-send', 'notif-remove', 'notif-remove-local',
+    'notif-clear-toggle', 'notif-send-important', 'notif-clear-sent', 'notif-clear-all-confirm',
+    'sms-mark-read', 'send-reply', 'submit-new-sms',
+    'call-dial', 'redial', 'call-hangup', 'rec-play', 'rec-download',
+    'save-config', 'test-socks5', 'patrol-start', 'patrol-stop'
+  ]);
+
   async function doLogin(){
     const loginBtn = $('loginBtn');
     if(loginBtn.disabled) return;
@@ -2125,9 +2199,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     if(!tok){ $('loginErr').textContent = '请输入访问令牌'; return; }
     $('loginErr').textContent = '';
     setBtnLoading(loginBtn);
+    const gen = ++STATE.sessionGen;
     STATE.token = tok;
     try{
       const data = await api('GET', '/api/snapshot');
+      if(gen !== STATE.sessionGen) return;
       STATE.snap = data;
       STATE.lastSyncAt = Date.now();
       sessionStorage.setItem('simdeck.token', tok);
@@ -2144,6 +2220,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       startUptimeTicker();
       scheduleNextPoll();
     }catch(err){
+      if(gen !== STATE.sessionGen) return;
       STATE.token = '';
       if(err.status === 401){
         sessionStorage.removeItem('simdeck.token');
@@ -2155,6 +2232,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   }
 
   function doLogout(reason){
+    STATE.sessionGen++;
     if(STATE.cancelDrag) STATE.cancelDrag();
     document.body.classList.remove('kb-open');
     clearTimeout(STATE.pollTimer);
@@ -2162,13 +2240,40 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     releaseAudioPlayer();
     STATE.token = '';
     STATE.snap = null;
+    STATE.inFlight = false;
     STATE.pendingRefresh = false;
+    STATE.lastSyncAt = 0;
     STATE.lastBadgeSig = '';
     STATE.syncFails = 0;
+    STATE.busyActions = 0;
+    STATE.smsDrafts = {};
+    STATE.dialDraft = '';
+    STATE.smsSearch = '';
+    STATE.smsFilter = 'all';
+    STATE.logFilter = '';
+    STATE.selectedPeer = null;
+    STATE.mobileThreadOpen = false;
+    STATE.configDirty = false;
+    STATE.editingPolicyKey = '';
+    STATE.s5TestResult = null;
+    STATE.nfCache = {};
+    STATE.notifBusyText = '';
+    STATE.notifConfirmClearAll = false;
+    if($('mainContent')) $('mainContent').innerHTML = '';
+    if($('sbVersion')) $('sbVersion').textContent = 'Web Console';
+    if($('sbDeviceName')) $('sbDeviceName').textContent = '未连接读卡器';
+    if($('sbDeviceMeta')) $('sbDeviceMeta').textContent = '等待同步…';
+    if($('tbTitle')) $('tbTitle').textContent = 'SimDeck';
+    if($('tbSub')) $('tbSub').textContent = '正在连接…';
+    setBadge('navSmsBadge', 0);
+    setBadge('ipadSmsBadge', 0);
+    setBadge('navNotifBadge', 0);
+    if($('mSmsDot')) $('mSmsDot').classList.add('hidden');
+    if($('mNotifDot')) $('mNotifDot').classList.add('hidden');
     updateNetHealthUI();
     sessionStorage.removeItem('simdeck.token');
     localStorage.removeItem('simdeck.token');
-    closeModal();
+    closeModal(true);
     $('appShell').classList.add('hidden');
     $('mobileNav').classList.add('hidden');
     $('loginView').classList.remove('hidden');
@@ -2178,7 +2283,21 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
   async function runAction(btn, action){
     const origHTML = (btn && btn.tagName === 'BUTTON') ? btn.innerHTML : null;
+    const actionGen = STATE.sessionGen;
     let managedBtn = false;
+    let busyHeld = false;
+    if(MUTATING_ACTIONS.has(action)){
+      STATE.busyActions++;
+      busyHeld = true;
+    }
+    const releaseBusy = () => {
+      if(busyHeld){
+        busyHeld = false;
+        if(actionGen === STATE.sessionGen){
+          STATE.busyActions = Math.max(0, STATE.busyActions - 1);
+        }
+      }
+    };
     try{
       switch(action){
         case 'login': await doLogin(); break;
@@ -2217,9 +2336,6 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           break;
         }
         case 'close-modal': closeModal(); break;
-        case 'close-modal-backdrop':
-          if(btn === $('modalBackdrop') && STATE.backdropMouseDown) closeModal();
-          break;
         case 'open-more-sheet': openMoreSheet(); break;
         case 'goto-tab-close':
           closeModal();
@@ -2256,6 +2372,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           await api('POST', '/api/slots/switch', { slot_name: btn.getAttribute('data-slot') });
           setBtnDone(btn);
           toast('已切换读卡器卡槽');
+          releaseBusy();
           await fetchSnapshot(true);
           break;
         case 'diag-reset':
@@ -2311,6 +2428,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           await api('POST', '/api/profiles/rename', { iccid: btn.getAttribute('data-iccid'), nickname });
           closeModal();
           toast('重命名成功');
+          releaseBusy();
           await fetchSnapshot(true);
           break;
         }
@@ -2323,6 +2441,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           await api('POST', '/api/profiles/delete', { iccid: btn.getAttribute('data-iccid') });
           closeModal();
           toast('已永久删除 Profile');
+          releaseBusy();
           await fetchSnapshot(true);
           break;
         case 'open-notifications':
@@ -2333,118 +2452,168 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           STATE.notifFilter = btn.getAttribute('data-val') || 'all';
           openNotificationsModal();
           break;
-        case 'notif-refresh':
+        case 'notif-refresh': {
           STATE.notifBusyText = '正在从 eUICC 芯片读取通知…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             await api('POST', '/api/notifications/refresh');
-            await fetchSnapshot(true);
             toast('已刷新通知队列');
+          } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
+            toast('刷新通知失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-send-remove':
+        }
+        case 'notif-send-remove': {
           STATE.notifBusyText = '正在上报通知并从芯片移除…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             const res = await api('POST', '/api/notifications/send', { id: btn.getAttribute('data-id'), remove_after_send: true });
             toast(res && res.removed ? '已上报并从芯片移除' : '已上报通知');
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('操作失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-send':
+        }
+        case 'notif-send': {
           STATE.notifBusyText = '正在向运营商上报通知…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             await api('POST', '/api/notifications/send', { id: btn.getAttribute('data-id'), remove_after_send: false });
             toast('已上报通知（记录保留为已发）');
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('上报失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-remove':
+        }
+        case 'notif-remove': {
           STATE.notifBusyText = '正在删除通知…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             await api('POST', '/api/notifications/remove', { id: btn.getAttribute('data-id'), force_local: false });
             toast('已删除通知');
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('卡内删除失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-remove-local':
+        }
+        case 'notif-remove-local': {
           STATE.notifBusyText = '正在清除本机记录…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             await api('POST', '/api/notifications/remove', { id: btn.getAttribute('data-id'), force_local: true });
             toast('已清除本机通知记录');
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('清除失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-clear-toggle':
+        }
+        case 'notif-clear-toggle': {
           STATE.notifConfirmClearAll = false;
           STATE.notifBusyText = '正在安全清理全部启用/停用通知…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             const r = await api('POST', '/api/notifications/remove-batch', { scope: 'toggle' });
             toast(r.failed > 0 ? ('已清理 ' + r.removed + ' 条启停通知，失败 ' + r.failed + ' 条') : ('已安全清理 ' + r.removed + ' 条启用/停用通知'));
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('清理启停通知失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-send-important':
+        }
+        case 'notif-send-important': {
           STATE.notifConfirmClearAll = false;
           STATE.notifBusyText = '正在批量上报「安装/删除」通知并清理芯片…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             const r = await api('POST', '/api/notifications/send-batch', { scope: 'important', remove_after_send: true });
             toast(r.failed > 0 ? ('已上报并清理 ' + r.succeeded + ' 条，失败 ' + r.failed + ' 条') : ('已上报并清理 ' + r.succeeded + ' 条安装/删除通知'));
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('批量上报失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
-        case 'notif-clear-sent':
+        }
+        case 'notif-clear-sent': {
           STATE.notifBusyText = '正在批量清理已发通知…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             const r = await api('POST', '/api/notifications/remove-batch', { scope: 'sent' });
             toast(r.failed > 0 ? ('已清理 ' + r.removed + ' 条，失败 ' + r.failed + ' 条') : ('已批量清理 ' + r.removed + ' 条已发通知'));
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('批量清理失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
+        }
         case 'notif-clear-all-ask':
           STATE.notifConfirmClearAll = true;
           openNotificationsModal();
@@ -2453,21 +2622,27 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           STATE.notifConfirmClearAll = false;
           openNotificationsModal();
           break;
-        case 'notif-clear-all-confirm':
+        case 'notif-clear-all-confirm': {
           STATE.notifConfirmClearAll = false;
           STATE.notifBusyText = '正在从 eUICC 芯片批量清空全部通知…';
           openNotificationsModal();
+          let authExpired = false;
           try {
             const r = await api('POST', '/api/notifications/remove-batch', { scope: 'all' });
             toast(r.failed > 0 ? ('已清空 ' + r.removed + ' 条，失败 ' + r.failed + ' 条') : ('已清空全部 ' + r.removed + ' 条通知'));
           } catch(e) {
+            if(e && e.status === 401){ authExpired = true; throw e; }
             toast('清空失败：' + (e.message || e));
           } finally {
             STATE.notifBusyText = '';
-            await fetchSnapshot(true);
-            if(STATE.activeModal === 'notifications') openNotificationsModal();
+            releaseBusy();
+            if(!authExpired && STATE.token){
+              await fetchSnapshot(true);
+              if(STATE.token && STATE.activeModal === 'notifications') openNotificationsModal();
+            }
           }
           break;
+        }
 
         case 'sms-filter':
           captureSegRect('sms');
@@ -2479,11 +2654,11 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           if($('smsReplyInput') && STATE.selectedPeer){
             STATE.smsDrafts[STATE.selectedPeer] = $('smsReplyInput').value;
           }
-          STATE.selectedPeer = btn.getAttribute('data-peer') || '';
+          STATE.selectedPeer = btn.getAttribute('data-peer') || null;
           STATE.mobileThreadOpen = true;
           renderSMS(false);
           syncSegIndicators(true);
-          if($('smsReplyInput')){
+          if($('smsReplyInput') && STATE.selectedPeer){
             const d = STATE.smsDrafts[STATE.selectedPeer] || '';
             $('smsReplyInput').value = d;
             updateSMSSegHint(d);
@@ -2505,14 +2680,23 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         case 'send-reply': {
           const inp = $('smsReplyInput');
           const text = (inp && inp.value || '').trim();
-          const to = btn.getAttribute('data-peer');
+          const btnPeer = btn.getAttribute('data-peer') || '';
+          const targetPeer = STATE.selectedPeer || btnPeer;
+          if(!targetPeer || (btnPeer && STATE.selectedPeer && btnPeer !== STATE.selectedPeer)){
+            toast('当前会话状态已变化，请确认收件人后重试');
+            renderSMS(false);
+            return;
+          }
           if(!text){ toast('请输入短信内容'); return; }
           managedBtn = true;
           setBtnLoading(btn);
-          await api('POST', '/api/sms/send', { to, text });
-          inp.value = '';
-          inp.style.height = '42px';
-          delete STATE.smsDrafts[to];
+          await api('POST', '/api/sms/send', { to: targetPeer, text });
+          delete STATE.smsDrafts[targetPeer];
+          if($('smsReplyInput') && STATE.selectedPeer === targetPeer){
+            $('smsReplyInput').value = '';
+            $('smsReplyInput').style.height = '42px';
+            updateSMSSegHint('');
+          }
           setBtnDone(btn);
           toast('短信已提交发送');
           setTimeout(() => fetchSnapshot(true), 620);
@@ -2529,6 +2713,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           closeModal();
           STATE.selectedPeer = to;
           toast('短信已提交发送');
+          releaseBusy();
           await fetchSnapshot(true);
           break;
         }
@@ -2572,15 +2757,20 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           break;
         case 'rec-play': {
           const id = btn.getAttribute('data-id');
+          const gen = STATE.sessionGen;
           btn.disabled = true;
           btn.textContent = '加载中…';
           const resp = await fetch('/api/recordings/audio?id=' + encodeURIComponent(id), {
             headers: { 'Authorization': 'Bearer ' + STATE.token },
             cache: 'no-store'
           });
+          if(gen !== STATE.sessionGen || !STATE.token) return;
           if(resp.status === 401){ doLogout('令牌已失效，请重新登录'); return; }
           if(!resp.ok) throw new Error('录音加载失败 (' + resp.status + ')');
           const blob = await resp.blob();
+          if(gen !== STATE.sessionGen || !STATE.token || !STATE.snap || STATE.tab !== 'calls' || STATE.callsSubTab !== 'recordings'){
+            return;
+          }
           releaseAudioPlayer();
           STATE.activeAudioURL = URL.createObjectURL(blob);
           STATE.playingRecId = id;
@@ -2594,14 +2784,17 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
         case 'rec-download': {
           const id = btn.getAttribute('data-id');
           const name = btn.getAttribute('data-name') || 'recording.wav';
+          const gen = STATE.sessionGen;
           btn.disabled = true;
           const resp = await fetch('/api/recordings/audio?id=' + encodeURIComponent(id) + '&download=1', {
             headers: { 'Authorization': 'Bearer ' + STATE.token },
             cache: 'no-store'
           });
+          if(gen !== STATE.sessionGen || !STATE.token) return;
           if(resp.status === 401){ doLogout('令牌已失效，请重新登录'); return; }
           if(!resp.ok) throw new Error('录音下载失败');
           const blob = await resp.blob();
+          if(gen !== STATE.sessionGen || !STATE.token) return;
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url; a.download = name;
@@ -2639,6 +2832,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           if(pwd) payload.socks5_password = pwd;
           await api('POST', '/api/config', payload);
           STATE.configDirty = false;
+          STATE.s5TestResult = null;
           setBtnDone(btn);
           toast('当前卡策略已保存');
           setTimeout(() => fetchSnapshot(true), 680);
@@ -2658,10 +2852,14 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
             socks5_password: $('cfgS5Pass').value,
             clear_socks5_password: !!(clearPwdEl && clearPwdEl.checked)
           });
+          const summaryText = res.summary || (res.ok ? '连通成功' : '连通失败');
+          STATE.s5TestResult = { policyKey: STATE.editingPolicyKey || '', ok: !!res.ok, text: summaryText };
           const out = $('s5TestOut');
           if(out){
-            out.textContent = res.summary || (res.ok ? '连通成功' : '连通失败');
+            out.classList.remove('hidden');
+            out.textContent = summaryText;
             out.style.color = res.ok ? 'var(--green-text)' : 'var(--red)';
+            out.style.fontWeight = '600';
           }
           if(res.ok) setBtnDone(btn);
           else resetBtn(btn);
@@ -2702,8 +2900,14 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
       }
     }catch(err){
       if(managedBtn) resetBtn(btn);
+      if(actionGen !== STATE.sessionGen) return;
+      if(err && err.status === 401){
+        doLogout(err.message || '访问令牌已失效，请重新登录');
+        return;
+      }
       toast(err.message || '操作失败');
     }finally{
+      releaseBusy();
       if(!managedBtn && btn && btn.tagName === 'BUTTON' && document.body.contains(btn)){
         if(origHTML !== null && action === 'rec-play'){
           btn.innerHTML = origHTML;
@@ -2866,9 +3070,19 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
 
   window.addEventListener('resize', () => syncAllIndicators(true));
 
-  document.addEventListener('mousedown', (e) => {
-    STATE.backdropMouseDown = (e.target === $('modalBackdrop'));
+  document.addEventListener('pointerdown', (e) => {
+    STATE.backdropPressInsideModal = !!(e.target && e.target.closest && e.target.closest('.modal'));
   });
+
+  const modalBackdropEl = $('modalBackdrop');
+  if(modalBackdropEl){
+    modalBackdropEl.addEventListener('click', (e) => {
+      if(e.target === modalBackdropEl && !STATE.backdropPressInsideModal){
+        closeModal();
+      }
+      STATE.backdropPressInsideModal = false;
+    });
+  }
 
   document.addEventListener('click', (e) => {
     const tabBtn = e.target.closest('[data-tab]');
@@ -2878,7 +3092,6 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     }
     const actEl = e.target.closest('[data-action]');
     if(actEl){
-      if(actEl.getAttribute('data-action') === 'close-modal-backdrop' && e.target !== actEl) return;
       runAction(actEl, actEl.getAttribute('data-action'));
     }
   });

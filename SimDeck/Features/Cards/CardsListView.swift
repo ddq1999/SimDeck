@@ -24,7 +24,7 @@ struct CardsListView: View {
     @State private var keepAliveRefreshToken = 0
     @State private var activeFilter: CardFilter = .all
     @State private var activeGroup: String = ""
-    @State private var sortOption: CardSortOption = .expirySoonest
+    @AppStorage("simdeck.cards.sort_option.v1") private var sortOption: CardSortOption = .expirySoonest
     @State private var copiedToast: String?
     @Namespace private var groupPillNS
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
@@ -145,7 +145,7 @@ struct CardsListView: View {
                     AppIconPickerSheet()
                 }
                 .sheet(isPresented: $showingBackupSheet) {
-                    SimDeckBackupSheet(cards: cards)
+                    SimDeckBackupSheet()
                 }
                 .sheet(isPresented: $showingAddCard) {
                     AddSimCardSheet()
@@ -817,32 +817,10 @@ struct PhysicalSimCardView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            // 1. Full-bleed background artwork or custom user photo
-            Group {
-                if let img = customImage {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    CountryCardArtwork(themeKey: activeThemeKey, seed: displayTitle + displayCarrier)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-
-            // Subtle top readability vignette for custom photos
-            if customImage != nil {
-                LinearGradient(
-                    colors: [Color.black.opacity(0.32), .clear, Color.black.opacity(0.55)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-
-            // 2. Foreground physical card layout
-            VStack(spacing: 0) {
-                // Top row: Card kind + uppercase country label
+        // Foreground physical card layout; custom photo / artwork stays in .background
+        // so portrait or panoramic photos never expand the card or push controls off-screen.
+        VStack(spacing: 0) {
+            // Top row: Card kind + uppercase country label
                 HStack(alignment: .center, spacing: 8) {
                     Text(card.kind.displayName)
                         .font(.system(size: 10, weight: .semibold))
@@ -1062,9 +1040,29 @@ struct PhysicalSimCardView: View {
                     }
                 }
                 .frame(height: 4)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: cardHeight)
+        .background {
+            if let img = customImage {
+                GeometryReader { geo in
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+                .overlay {
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.32), .clear, Color.black.opacity(0.55)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            } else {
+                CountryCardArtwork(themeKey: activeThemeKey, seed: displayTitle + displayCarrier)
             }
         }
-        .frame(height: cardHeight)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)

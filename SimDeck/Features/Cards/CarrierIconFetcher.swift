@@ -120,8 +120,14 @@ final class CarrierIconStore: ObservableObject {
             URLQueryItem(name: "entity", value: "software"),
             URLQueryItem(name: "limit", value: String(limit))
         ]
-        let cc = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cc.count == 2 {
+        let cc: String = {
+            let resolved = CountryLookup.iso(forCountryInput: countryCode)?.lowercased() ?? ""
+            guard resolved.count == 2, resolved.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+                return ""
+            }
+            return resolved
+        }()
+        if !cc.isEmpty {
             items.append(URLQueryItem(name: "country", value: cc))
         }
         comps.queryItems = items
@@ -130,9 +136,18 @@ final class CarrierIconStore: ObservableObject {
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = 10
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                if !cc.isEmpty {
+                    return await searchIcons(query: trimmed, countryCode: "", limit: limit)
+                }
+                return []
+            }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = json["results"] as? [[String: Any]] else {
+                if !cc.isEmpty {
+                    return await searchIcons(query: trimmed, countryCode: "", limit: limit)
+                }
                 return []
             }
             let candidates = results.compactMap { row -> AppStoreIconCandidate? in
@@ -150,6 +165,9 @@ final class CarrierIconStore: ObservableObject {
             // Retry globally without country filter if local store returned nothing
             return await searchIcons(query: trimmed, countryCode: "", limit: limit)
         } catch {
+            if !cc.isEmpty && !Task.isCancelled {
+                return await searchIcons(query: trimmed, countryCode: "", limit: limit)
+            }
             return []
         }
     }

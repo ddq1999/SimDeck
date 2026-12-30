@@ -98,28 +98,33 @@ final class AppContainer: ObservableObject {
 
     private func setupReaderVoWiFiSync() {
         usbReader.$usimIdentity
+            .removeDuplicates()
             .sink { [weak self] newIdentity in
-                guard let self else { return }
-                self.voWiFiManager.handleIdentityChanged(newIdentity)
-                self.syncActiveCardPolicy(identity: newIdentity)
+                self?.voWiFiManager.handleIdentityChanged(newIdentity)
             }
             .store(in: &readerSyncCancellables)
 
-        usbReader.$profiles
-            .combineLatest(usbReader.$fallbackICCID)
-            .sink { [weak self] _, _ in
-                guard let self else { return }
-                self.syncActiveCardPolicy(identity: self.usbReader.usimIdentity)
+        Publishers.CombineLatest3(usbReader.$usimIdentity, usbReader.$profiles, usbReader.$fallbackICCID)
+            .sink { [weak self] identity, profiles, fallbackICCID in
+                self?.syncActiveCardPolicy(identity: identity, profiles: profiles, fallbackICCID: fallbackICCID)
             }
             .store(in: &readerSyncCancellables)
     }
 
-    func syncActiveCardPolicy(identity: USIMIdentity?) {
-        let iccid = usbReader.profiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID
+    func syncActiveCardPolicy(identity: USIMIdentity?, profiles: [EUICCProfile], fallbackICCID: String?) {
+        let iccid = profiles.first(where: \.isEnabled)?.iccid ?? fallbackICCID
         voWiFiManager.loadPolicy(iccid: iccid, identity: identity)
         if let identity {
             voWiFiManager.loadCachedRealEPDGIP(for: identity)
         }
+    }
+
+    func syncActiveCardPolicy(identity: USIMIdentity?) {
+        syncActiveCardPolicy(
+            identity: identity,
+            profiles: usbReader.profiles,
+            fallbackICCID: usbReader.fallbackICCID
+        )
     }
 
     func retryPersistence() {

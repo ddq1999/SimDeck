@@ -5,12 +5,12 @@ struct PhoneView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
+    @ObservedObject private var privacyManager = PrivacyManager.shared
     @ObservedObject private var callRecorder = CallRecorder.shared
     @ObservedObject private var callTranslator = CallTranslator.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var dialedNumber: String = ""
-    @State private var now: Date = Date()
     @State private var showCallLogs: Bool = false
     @State private var showInCallDTMF: Bool = false
     @State private var dtmfInput: String = ""
@@ -24,7 +24,6 @@ struct PhoneView: View {
         f.dateFormat = "MM-dd HH:mm"
         return f
     }()
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
 
@@ -109,11 +108,6 @@ struct PhoneView: View {
                 Button("取消", role: .cancel) {}
             }
             .modifier(OptionalSystemTranslationModifier(isPresented: $showLiveSystemTranslation, text: callTranslator.liveTranscript))
-            .onReceive(timer) { tick in
-                if case .connected = voWiFiManager.callState {
-                    now = tick
-                }
-            }
             .onChange(of: voWiFiManager.callState.isActive) { _, active in
                 if !active {
                     showInCallDTMF = false
@@ -148,9 +142,12 @@ struct PhoneView: View {
                 size: 42
             )
             VStack(alignment: .leading, spacing: 2) {
+                let displaySelfNum = privacyManager.isPrivacyMaskEnabled
+                    ? CountryCardTheme.maskPhoneNumber(voWiFiManager.currentPhoneNumber)
+                    : voWiFiManager.currentPhoneNumber
                 let activeBadge = metadataStore.lineBadge(
                     forPhoneNumber: voWiFiManager.currentPhoneNumber,
-                    fallbackDisplay: voWiFiManager.currentPhoneNumber
+                    fallbackDisplay: displaySelfNum
                 )
                 Text(activeBadge.isEmpty ? "Wi-Fi Calling 语音" : activeBadge)
                     .font(.subheadline.weight(.semibold))
@@ -179,14 +176,34 @@ struct PhoneView: View {
     }
 
     private func incomingCallCard(caller: String) -> some View {
-        VStack(spacing: 14) {
+        let contactName = contacts.displayName(forPhoneNumber: caller)
+        let displayNumber = privacyManager.isPrivacyMaskEnabled
+            ? CountryCardTheme.maskPhoneNumber(caller)
+            : caller
+        return VStack(spacing: 14) {
             Text("来电")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.green)
-            Text(caller)
-                .font(.title2.weight(.semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+            if let contactName {
+                VStack(spacing: 4) {
+                    Text(contactName)
+                        .font(.title2.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    if !displayNumber.isEmpty {
+                        Text(displayNumber)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                }
+            } else {
+                Text(displayNumber)
+                    .font(.title2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
             HStack(spacing: 24) {
                 Button {
                     SimDeckHaptics.medium()
@@ -219,38 +236,59 @@ struct PhoneView: View {
 
     private var activeCallCard: some View {
         VStack(spacing: 16) {
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(voWiFiManager.callState.isActive ? Color.green : Color.secondary)
-                        .frame(width: 8, height: 8)
-                    Text(activeCallSubtitle)
-                        .font(.subheadline.weight(.medium))
-                        .simDeckNumericFlow(value: activeCallSubtitle)
-                        .foregroundStyle(.secondary)
-                }
-                Text(voWiFiManager.callState.remoteNumber)
-                    .font(.title2.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-
-                let _ = now // trigger 1s HUD refresh while connected
-                let q = VoWiFiPacketTracer.shared.snapshotQuality()
-                if q.sampleRate > 0 {
-                    HStack(spacing: 10) {
-                        Label("\(q.codecName)", systemImage: "waveform.path.ecg")
-                        Text("RX \(q.rxPackets) / TX \(q.txPackets)")
-                        Text("抖动 \(q.jitterDepth)")
-                        if q.gapSkips > 0 {
-                            Text("跳帧 \(q.gapSkips)").foregroundStyle(.orange)
-                        }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                VStack(spacing: 6) {
+                    let subtitle = activeCallSubtitle(at: context.date)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(voWiFiManager.callState.isActive ? Color.green : Color.secondary)
+                            .frame(width: 8, height: 8)
+                        Text(subtitle)
+                            .font(.subheadline.weight(.medium))
+                            .simDeckNumericFlow(value: subtitle)
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color(.tertiarySystemFill))
-                    .clipShape(Capsule())
+                    let remoteNumber = voWiFiManager.callState.remoteNumber
+                    let contactName = contacts.displayName(forPhoneNumber: remoteNumber)
+                    let displayNumber = privacyManager.isPrivacyMaskEnabled
+                        ? CountryCardTheme.maskPhoneNumber(remoteNumber)
+                        : remoteNumber
+                    if let contactName {
+                        Text(contactName)
+                            .font(.title2.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        if !displayNumber.isEmpty {
+                            Text(displayNumber)
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                    } else {
+                        Text(displayNumber)
+                            .font(.title2.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+
+                    let q = VoWiFiPacketTracer.shared.snapshotQuality()
+                    if q.sampleRate > 0 {
+                        HStack(spacing: 10) {
+                            Label("\(q.codecName)", systemImage: "waveform.path.ecg")
+                            Text("RX \(q.rxPackets) / TX \(q.txPackets)")
+                            Text("抖动 \(q.jitterDepth)")
+                            if q.gapSkips > 0 {
+                                Text("跳帧 \(q.gapSkips)").foregroundStyle(.orange)
+                            }
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(Capsule())
+                    }
                 }
             }
 
@@ -433,9 +471,9 @@ struct PhoneView: View {
         .simDeckCard(borderColor: Color.green.opacity(0.35), borderWidth: 1.2)
     }
 
-    private var activeCallSubtitle: String {
+    private func activeCallSubtitle(at date: Date) -> String {
         if case .connected(_, let start) = voWiFiManager.callState {
-            let elapsed = max(0, Int(now.timeIntervalSince(start)))
+            let elapsed = max(0, Int(date.timeIntervalSince(start)))
             return String(format: "%02d:%02d · VoWiFi RTP", elapsed / 60, elapsed % 60)
         }
         return voWiFiManager.callState.statusLabel
@@ -610,7 +648,10 @@ struct PhoneView: View {
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
                                 let contactName = contacts.displayName(forPhoneNumber: rec.number)
-                                Text(contactName.map { "\($0) · \(rec.number)" } ?? rec.number)
+                                let displayNum = privacyManager.isPrivacyMaskEnabled
+                                    ? CountryCardTheme.maskPhoneNumber(rec.number)
+                                    : rec.number
+                                Text(contactName.map { "\($0) · \(displayNum)" } ?? displayNum)
                                     .font(.subheadline.weight(.medium).monospacedDigit())
                                     .foregroundStyle(rec.direction == .missed ? .red : .primary)
                                 Text(recordSubtitle(rec))
@@ -721,7 +762,10 @@ struct PhoneView: View {
         let durText = rec.durationSeconds > 0
             ? String(format: "%d:%02d", rec.durationSeconds / 60, rec.durationSeconds % 60)
             : (rec.direction == .missed ? "未接" : "未接通")
-        let badge = metadataStore.lineBadge(forPhoneNumber: rec.localLine, fallbackDisplay: rec.localLine)
+        let displayLocalLine = privacyManager.isPrivacyMaskEnabled
+            ? CountryCardTheme.maskPhoneNumber(rec.localLine)
+            : rec.localLine
+        let badge = metadataStore.lineBadge(forPhoneNumber: rec.localLine, fallbackDisplay: displayLocalLine)
         return badge.isEmpty ? durText : "\(durText) · \(badge)"
     }
 

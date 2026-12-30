@@ -32,7 +32,11 @@ final class LocalGatewayServer: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var isStarting = false
+    @Published private(set) var activeTLSMode: LocalTLSMode = .off
     var isToggleOn: Bool { isRunning || isStarting }
+    var effectiveDisplayTLSMode: LocalTLSMode {
+        isRunning ? activeTLSMode : LocalTLSManager.shared.mode
+    }
     @Published var port: UInt16 = 8765 {
         didSet { UserDefaults.standard.set(Int(port), forKey: Keys.port) }
     }
@@ -40,7 +44,7 @@ final class LocalGatewayServer: ObservableObject {
         didSet {
             UserDefaults.standard.set(allowWriteActions, forKey: Keys.allowWrite)
             if isRunning {
-                let protoTag = LocalTLSManager.shared.mode.shortBadge
+                let protoTag = LocalTLSManager.shared.badgeText(for: activeTLSMode)
                 statusText = "运行中（\(protoTag) · \(allowWriteActions ? "读写模式" : "仅只读模式")）"
             }
         }
@@ -88,6 +92,7 @@ final class LocalGatewayServer: ObservableObject {
     private let netQueue = DispatchQueue(label: "com.example.simdeck.localgateway.net", qos: .userInitiated)
     private let connections = ConnectionRegistry()
     private var autoStopTask: Task<Void, Never>?
+    private var lockoutExpiryTask: Task<Void, Never>?
     private weak var usbReader: USBSmartCardReaderManager?
     private weak var voWiFiManager: VoWiFiManager?
 
@@ -137,8 +142,14 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     func clearAuthLockouts() {
+        lockoutExpiryTask?.cancel()
+        lockoutExpiryTask = nil
         failureByIP.removeAll()
         lockedIPCount = 0
+    }
+
+    func refreshLockoutCount() {
+        pruneExpiredLockouts()
     }
 
     func refreshLocalAddresses() {
@@ -147,8 +158,9 @@ final class LocalGatewayServer: ObservableObject {
 
     var primaryURLString: String {
         let tls = LocalTLSManager.shared
-        let scheme = tls.mode == .off ? "http" : "https"
-        if tls.mode == .cloudflareACME, !tls.acmeDomain.isEmpty {
+        let effectiveMode = effectiveDisplayTLSMode
+        let scheme = effectiveMode == .off ? "http" : "https"
+        if effectiveMode == .cloudflareACME, !tls.acmeDomain.isEmpty {
             return "\(scheme)://\(tls.acmeDomain):\(port)"
         }
         let ip = localAddresses.first ?? "127.0.0.1"
@@ -164,7 +176,9 @@ final class LocalGatewayServer: ObservableObject {
         usbReader?.startMonitoring()
         syncActiveCardPolicy()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            activeTLSMode = .off
             statusText = "无效端口 \(port)"
+            stopKeepAliveIfIdle()
             return
         }
         serverGeneration &+= 1
@@ -174,9 +188,11 @@ final class LocalGatewayServer: ObservableObject {
 
         do {
             let tls = LocalTLSManager.shared
+            let boundTLSMode = tls.mode
             let params = try tls.makeNWParameters(lanIPs: localAddresses)
             let l = try NWListener(using: params, on: nwPort)
-            let protoTag = tls.mode.shortBadge
+            let protoTag = tls.badgeText(for: boundTLSMode)
+            self.activeTLSMode = boundTLSMode
             l.stateUpdateHandler = { [weak self, weak l] state in
                 Task { @MainActor [weak self, weak l] in
                     guard let self, let l, self.serverGeneration == gen, self.listener === l else { return }
@@ -184,11 +200,13 @@ final class LocalGatewayServer: ObservableObject {
                     case .ready:
                         self.isStarting = false
                         self.isRunning = true
+                        self.activeTLSMode = boundTLSMode
                         self.statusText = "运行中（\(protoTag) · \(self.allowWriteActions ? "读写模式" : "仅只读模式")）"
                         BackgroundKeepAlive.shared.start()
                     case .failed(let err):
                         self.isStarting = false
                         self.isRunning = false
+                        self.activeTLSMode = .off
                         self.autoStopTask?.cancel()
                         self.autoStopTask = nil
                         self.autoStopAt = nil
@@ -200,6 +218,7 @@ final class LocalGatewayServer: ObservableObject {
                     case .cancelled:
                         self.isStarting = false
                         self.isRunning = false
+                        self.activeTLSMode = .off
                         self.autoStopTask?.cancel()
                         self.autoStopTask = nil
                         self.autoStopAt = nil
@@ -220,8 +239,10 @@ final class LocalGatewayServer: ObservableObject {
         } catch {
             isStarting = false
             isRunning = false
+            activeTLSMode = .off
             listener = nil
             statusText = "启动失败：\(error.localizedDescription)"
+            stopKeepAliveIfIdle()
         }
     }
 
@@ -246,12 +267,15 @@ final class LocalGatewayServer: ObservableObject {
         autoStopTask?.cancel()
         autoStopTask = nil
         autoStopAt = nil
+        lockoutExpiryTask?.cancel()
+        lockoutExpiryTask = nil
         let old = listener
         listener = nil
         old?.cancel()
         connections.cancelAll()
         isStarting = false
         isRunning = false
+        activeTLSMode = .off
         statusText = "已关闭（零开放端口）"
         if !preserveKeepAlive {
             stopKeepAliveIfIdle()
@@ -268,10 +292,17 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     private func stopKeepAliveIfIdle() {
-        let voActive = (voWiFiManager?.imsRegistration != nil) || (voWiFiManager?.isRunning == true) || (voWiFiManager?.isAutoReconnecting == true)
-        if !voActive && !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling {
-            BackgroundKeepAlive.shared.stop()
+        BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: voWiFiManager)
+    }
+
+    private func cardOperationBlockedReason(for reader: USBSmartCardReaderManager) -> String? {
+        if ProfilePatrolScheduler.shared.isPatrolling {
+            return "正在执行多卡自动巡检，请等待巡检完成或先停止巡检"
         }
+        if reader.hasActiveCardOperation {
+            return "读卡器正忙，请稍后再试"
+        }
+        return nil
     }
 
     private func scheduleAutoStopIfNeeded() {
@@ -447,15 +478,11 @@ final class LocalGatewayServer: ObservableObject {
 
         // Brute-force lockout check (API endpoints only)
         let now = Date()
-        if let rec = failureByIP[remoteIP], let lockedUntil = rec.lockedUntil {
-            if lockedUntil > now {
-                let left = max(1, Int(ceil(lockedUntil.timeIntervalSince(now))))
-                sendJSON(on: connection, status: "429 Too Many Requests", object: ["error": "locked", "retry_after_seconds": left])
-                return
-            } else {
-                failureByIP.removeValue(forKey: remoteIP)
-                refreshLockedIPCount(now: now)
-            }
+        pruneExpiredLockouts(now: now)
+        if let rec = failureByIP[remoteIP], let lockedUntil = rec.lockedUntil, lockedUntil > now {
+            let left = max(1, Int(ceil(lockedUntil.timeIntervalSince(now))))
+            sendJSON(on: connection, status: "429 Too Many Requests", object: ["error": "locked", "retry_after_seconds": left])
+            return
         }
 
         // Strict Bearer token verification (constant-time, stateless: supports unlimited concurrent devices)
@@ -562,8 +589,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             reader.refresh()
@@ -613,8 +640,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             let autoVo = (json["auto_vowifi"] as? Bool) ?? false
@@ -622,8 +649,8 @@ final class LocalGatewayServer: ObservableObject {
             if let mgr = voWiFiManager, mgr.isToggleOn {
                 mgr.stop()
             }
-            await reader.setProfileEnabled(target, enabled: true)
-            let switchedOK = reader.profiles.first(where: \.isEnabled)?.iccid == iccid
+            let opOK = await reader.setProfileEnabled(target, enabled: true)
+            let switchedOK = opOK && reader.profiles.first(where: \.isEnabled)?.iccid == iccid
             if !switchedOK {
                 sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": reader.lastError ?? "切卡失败"])
                 return
@@ -648,15 +675,15 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             if let mgr = voWiFiManager, mgr.isToggleOn {
                 mgr.stop()
             }
-            await reader.setProfileEnabled(target, enabled: false)
-            if reader.profiles.first(where: { $0.iccid == iccid })?.isEnabled == true {
+            let opOK = await reader.setProfileEnabled(target, enabled: false)
+            if !opOK || reader.profiles.first(where: { $0.iccid == iccid })?.isEnabled == true {
                 sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": reader.lastError ?? "停用失败"])
                 return
             }
@@ -676,8 +703,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_rename_params"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             await reader.setNickname(nickname, for: target)
@@ -702,16 +729,16 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "profile_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             guard !target.isEnabled else {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "cannot_delete_enabled_profile"])
                 return
             }
-            await reader.deleteProfile(target)
-            if reader.profiles.contains(where: { $0.iccid == iccid }) {
+            let opOK = await reader.deleteProfile(target)
+            if !opOK || reader.profiles.contains(where: { $0.iccid == iccid }) {
                 sendJSON(on: connection, status: "500 Internal Server Error", object: ["error": reader.lastError ?? "删除失败"])
                 return
             }
@@ -729,8 +756,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "400 Bad Request", object: ["error": "invalid_lpa_string"])
                 return
             }
-            guard !reader.isBusy, !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙或正在写卡中"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             let cc = (json["confirmation_code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -748,8 +775,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             await reader.refreshNotifications()
@@ -767,8 +794,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             let removeAfterSend = (json["remove_after_send"] as? Bool) ?? false
@@ -808,8 +835,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "notification_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             let forceLocal = (json["force_local"] as? Bool) ?? false
@@ -834,8 +861,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
@@ -873,8 +900,8 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "503 Service Unavailable", object: ["error": "reader_unavailable"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading && !reader.isBatchRemovingNotifications else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
@@ -1020,8 +1047,12 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "404 Not Found", object: ["error": "slot_not_found"])
                 return
             }
-            guard !reader.isBusy && !reader.isDownloading else {
-                sendJSON(on: connection, status: "409 Conflict", object: ["error": "读卡器正忙，请稍后再试"])
+            if slotName == reader.connectedSlotName {
+                sendJSON(on: connection, status: "200 OK", object: ["ok": true, "slot_name": slotName, "unchanged": true])
+                return
+            }
+            if let busyErr = cardOperationBlockedReason(for: reader) {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
             if let mgr = voWiFiManager, mgr.isToggleOn {
@@ -1106,7 +1137,7 @@ final class LocalGatewayServer: ObservableObject {
         ]
         return [
             "reader_connected": usbReader?.connectedSlotName != nil,
-            "reader_busy": (usbReader?.isBusy == true) || (usbReader?.isDownloading == true),
+            "reader_busy": usbReader?.hasActiveCardOperation ?? false,
             "slot_name": slotName,
             "slot_display_name": slotDisplay,
             "slots_count": usbReader?.slots.count ?? 0,
@@ -1140,7 +1171,7 @@ final class LocalGatewayServer: ObservableObject {
             "total_calls": voWiFiManager?.callHistory.count ?? 0,
             "auto_stop_in_seconds": autoStopLeft,
             "app_version": appVer,
-            "tls_mode": LocalTLSManager.shared.mode.shortBadge
+            "tls_mode": LocalTLSManager.shared.badgeText(for: activeTLSMode)
         ]
     }
 
@@ -1251,6 +1282,7 @@ final class LocalGatewayServer: ObservableObject {
             "tg_status": bot.statusText,
             "acme_auto_renew": acme.autoRenewEnabled,
             "acme_domain": tls.acmeDomain,
+            "acme_is_staging": tls.acmeIsStaging,
             "acme_expires_at": tls.acmeExpiresAt.map { fmt.string(from: $0) } ?? "",
             "acme_summary": acme.lastAutoRenewSummary
         ]
@@ -1331,8 +1363,33 @@ final class LocalGatewayServer: ObservableObject {
         return ["vowifi": voLogs, "reader": readerLogs]
     }
 
-    private func refreshLockedIPCount(now: Date = Date()) {
+    private func pruneExpiredLockouts(now: Date = Date()) {
+        failureByIP = failureByIP.filter { _, rec in
+            if let lockedUntil = rec.lockedUntil {
+                return lockedUntil > now
+            }
+            return rec.count > 0
+        }
         lockedIPCount = failureByIP.values.filter { ($0.lockedUntil ?? .distantPast) > now }.count
+        scheduleNextLockoutExpiryRefresh(now: now)
+    }
+
+    private func scheduleNextLockoutExpiryRefresh(now: Date = Date()) {
+        lockoutExpiryTask?.cancel()
+        lockoutExpiryTask = nil
+        guard let earliest = failureByIP.values.compactMap(\.lockedUntil).filter({ $0 > now }).min() else {
+            return
+        }
+        let delay = max(0.5, earliest.timeIntervalSince(now) + 0.5)
+        lockoutExpiryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.refreshLockoutCount()
+        }
+    }
+
+    private func refreshLockedIPCount(now: Date = Date()) {
+        pruneExpiredLockouts(now: now)
     }
 
     private func sendJSON(on conn: NWConnection, status: String, object: [String: Any]) {
@@ -1486,15 +1543,21 @@ final class LocalGatewayServer: ObservableObject {
     }
 
     nonisolated static func parseContentLengthStrict(from headerText: String) -> Int? {
+        var parsedValue: Int?
         for line in headerText.components(separatedBy: "\r\n") {
-            let lower = line.lowercased()
-            if lower.hasPrefix("content-length:") {
-                let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                guard let val = Int(raw), val >= 0 else { return nil }
-                return val
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard name == "content-length" else { continue }
+            let raw = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }), let val = Int(raw), val >= 0 else {
+                return nil
             }
+            if let existing = parsedValue, existing != val {
+                return nil
+            }
+            parsedValue = val
         }
-        return 0
+        return parsedValue ?? 0
     }
 
     nonisolated static func parseContentLength(from headerText: String) -> Int {

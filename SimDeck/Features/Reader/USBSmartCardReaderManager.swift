@@ -149,8 +149,17 @@ final class USBSmartCardReaderManager: ObservableObject {
         return notifications.filter { $0.eid == currentEID && $0.isOnCard && $0.status == .pending }.count
     }
 
+    var hasActiveCardOperation: Bool {
+        isBusy || isDownloading || isBatchRemovingNotifications || isRefreshingNotifications || activeNotificationID != nil
+    }
+
+    func clearLastError() {
+        lastError = nil
+    }
+
     private let es9Client = ES9Client()
     private let notificationsStorageKey = "simdeck.euicc.notifications.v1"
+    private var connectionGeneration: UInt64 = 0
 
     init() {
         loadNotificationsFromStorage()
@@ -191,18 +200,23 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func refresh() {
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else { return }
         lastError = nil
-        didAutoReadSlot = nil
         startMonitoring()
         let targetSlot = connectedSlotName.flatMap { name in
             slots.first(where: { $0.name == name })
         } ?? slots.first
         if let slot = targetSlot {
+            didAutoReadSlot = slot.name
             Task { await readCard(slotName: slot.name) }
         }
     }
 
     func disconnect() {
+        connectionGeneration &+= 1
+        if let current = connectedSlotName {
+            slotSummaries.removeValue(forKey: current)
+        }
         connectedSlotName = nil
         euiccInfo = EUICCInfo()
         usimIdentity = nil
@@ -210,12 +224,18 @@ final class USBSmartCardReaderManager: ObservableObject {
         atrHex = nil
         fallbackICCID = nil
         lastError = nil
+        pendingNotificationPrompt = nil
         statusMessage = slots.isEmpty ? "未检测到 USB 读卡器" : "已断开连接"
     }
 
     private func updateSlots(from names: [String]) {
+        let nameSet = Set(names)
         slots = names.sorted().map { SmartCardSlotItem(name: $0) }
+        for cachedName in Array(slotSummaries.keys) where !nameSet.contains(cachedName) {
+            slotSummaries.removeValue(forKey: cachedName)
+        }
         if slots.isEmpty {
+            connectionGeneration &+= 1
             connectedSlotName = nil
             euiccInfo = EUICCInfo()
             usimIdentity = nil
@@ -223,9 +243,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             atrHex = nil
             fallbackICCID = nil
             didAutoReadSlot = nil
+            pendingNotificationPrompt = nil
             statusMessage = "未检测到 USB 读卡器，请确认已通过拓展坞/转接头连接。"
         } else {
-            if let current = connectedSlotName, !names.contains(current) {
+            if let current = connectedSlotName, !nameSet.contains(current) {
+                connectionGeneration &+= 1
                 connectedSlotName = nil
                 euiccInfo = EUICCInfo()
                 usimIdentity = nil
@@ -233,9 +255,10 @@ final class USBSmartCardReaderManager: ObservableObject {
                 atrHex = nil
                 fallbackICCID = nil
                 didAutoReadSlot = nil
+                pendingNotificationPrompt = nil
             }
             statusMessage = "检测到 \(slots.count) 个 USB 读卡器卡槽"
-            if connectedSlotName == nil, !isBusy, !isDownloading, let first = slots.first, didAutoReadSlot != first.name {
+            if connectedSlotName == nil, !hasActiveCardOperation, let first = slots.first, didAutoReadSlot != first.name {
                 didAutoReadSlot = first.name
                 Task { await readCard(slotName: first.name) }
             }
@@ -260,16 +283,22 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func switchToSlot(_ slotName: String) async {
-        guard !isBusy, !isDownloading, slotName != connectedSlotName else { return }
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling, slotName != connectedSlotName else { return }
         await readCard(slotName: slotName)
     }
 
     func readCard(slotName: String) async {
-        guard !isBusy, !isDownloading else { return }
+        guard !hasActiveCardOperation else { return }
         isBusy = true
-        lastError = nil
-        statusMessage = "正在读取 eUICC 信息与 Profile 列表…"
         defer { isBusy = false }
+        lastError = nil
+        _ = await performReadCard(slotName: slotName, appendLogs: false)
+    }
+
+    @discardableResult
+    private func performReadCard(slotName: String, appendLogs: Bool) async -> (succeeded: Bool, error: String?) {
+        let gen = connectionGeneration
+        statusMessage = "正在读取 eUICC 信息与 Profile 列表…"
 
         do {
             var logs: [String] = []
@@ -359,7 +388,16 @@ final class USBSmartCardReaderManager: ObservableObject {
                 return (atr, info, identity, parsedProfiles, fallbackICCID)
             }
 
-            self.debugLogs = logs
+            // Guard against stale in-flight readCard resurrecting disconnected/unplugged state
+            guard gen == connectionGeneration, slots.contains(where: { $0.name == slotName }) else {
+                return (false, nil)
+            }
+
+            if appendLogs {
+                self.debugLogs.append(contentsOf: logs)
+            } else {
+                self.debugLogs = logs
+            }
             self.connectedSlotName = slotName
             self.atrHex = result.0
             self.euiccInfo = result.1
@@ -377,28 +415,43 @@ final class USBSmartCardReaderManager: ObservableObject {
                 lastReadAt: Date()
             )
             self.statusMessage = "已读卡 · \(result.3.count) 个 Profile"
+            return (true, nil)
         } catch {
-            self.lastError = error.localizedDescription
-            self.statusMessage = error.localizedDescription
+            guard gen == connectionGeneration, slots.contains(where: { $0.name == slotName }) else {
+                return (false, nil)
+            }
+            let msg = error.localizedDescription
+            self.lastError = msg
+            self.statusMessage = msg
+            return (false, msg)
         }
     }
 
-    func setProfileEnabled(_ profile: EUICCProfile, enabled: Bool) async {
-        guard let slotName = connectedSlotName, !isBusy, !isDownloading else { return }
+    @discardableResult
+    func setProfileEnabled(_ profile: EUICCProfile, enabled: Bool, allowDuringPatrol: Bool = false) async -> Bool {
+        guard let slotName = connectedSlotName else {
+            lastError = "未连接 USB 读卡器"
+            return false
+        }
+        guard !hasActiveCardOperation else {
+            lastError = "读卡器正忙，请稍候再试"
+            return false
+        }
+        if !allowDuringPatrol && ProfilePatrolScheduler.shared.isPatrolling {
+            lastError = "多卡巡检正在进行中，请先停止巡检后再切卡"
+            return false
+        }
         isBusy = true
+        defer { isBusy = false }
         lastError = nil
         statusMessage = enabled ? "正在启用 \(profile.displayTitle)…" : "正在禁用 \(profile.displayTitle)…"
         var opLogs: [String] = []
         let currentlyEnabled = profiles.first(where: { $0.isEnabled && $0.iccid != profile.iccid })
+        var mutatedCardState = false
 
         do {
             try await withCardSession(slotName: slotName) { card, _ in
-                let selectResp = try await Self.transmit(
-                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0
-                )
-                guard selectResp.sw == 0x9000 else {
-                    throw EUICCError.selectISDRFailed(selectResp.sw)
-                }
+                try await Self.selectISDR(card: card)
 
                 // Use refreshFlag = 0x00 for USB CCID readers (no modem CAT/STK refresh channel)
                 let firstCode = try await Self.sendProfileStateCommand(
@@ -423,15 +476,29 @@ final class USBSmartCardReaderManager: ObservableObject {
                         guard disCode == 0 else {
                             throw EUICCError.es10Error(Self.describeResultCode(disCode, isEnable: false))
                         }
-                        let retryCode = try await Self.sendProfileStateCommand(
-                            card: card,
-                            target: profile,
-                            enable: true,
-                            refreshFlag: false,
-                            logs: &opLogs
-                        )
-                        guard retryCode == 0 else {
-                            throw EUICCError.es10Error(Self.describeResultCode(retryCode, isEnable: true))
+                        mutatedCardState = true
+                        do {
+                            let retryCode = try await Self.sendProfileStateCommand(
+                                card: card,
+                                target: profile,
+                                enable: true,
+                                refreshFlag: false,
+                                logs: &opLogs
+                            )
+                            guard retryCode == 0 else {
+                                throw EUICCError.es10Error(Self.describeResultCode(retryCode, isEnable: true))
+                            }
+                        } catch {
+                            opLogs.append("Switch fallback enable failed (\(error.localizedDescription)); rolling back to \(active.iccid.suffix(4))")
+                            let rbCode = try? await Self.sendProfileStateCommand(
+                                card: card,
+                                target: active,
+                                enable: true,
+                                refreshFlag: false,
+                                logs: &opLogs
+                            )
+                            opLogs.append(rbCode == 0 ? "Rollback re-enabled \(active.iccid.suffix(4))" : "Rollback failed (rc=\(rbCode.map(String.init) ?? "err"))")
+                            throw error
                         }
                     } else {
                         throw EUICCError.es10Error(Self.describeResultCode(firstCode, isEnable: enabled))
@@ -439,18 +506,39 @@ final class USBSmartCardReaderManager: ObservableObject {
                 }
             }
             self.debugLogs.append(contentsOf: opLogs)
-            isBusy = false
-            await readCard(slotName: slotName)
-            await refreshNotifications()
+            let readRes = await performReadCard(slotName: slotName, appendLogs: true)
+            if let currentSlot = connectedSlotName, !euiccInfo.eid.isEmpty {
+                await performRefreshNotifications(slotName: currentSlot, eid: euiccInfo.eid, updateLastError: false)
+            }
+            if !readRes.succeeded {
+                let readErr = readRes.error ?? "切卡后重新读卡失败，无法确认目标 Profile 状态"
+                lastError = readErr
+                statusMessage = readErr
+                return false
+            }
+            guard let refreshed = profiles.first(where: { $0.iccid == profile.iccid }),
+                  refreshed.isEnabled == enabled else {
+                let err = enabled
+                    ? "启用 \(profile.displayTitle) 后卡内状态未生效，请刷新卡片确认"
+                    : "停用 \(profile.displayTitle) 后卡内状态未生效，请刷新卡片确认"
+                lastError = err
+                statusMessage = err
+                return false
+            }
             let pending = pendingNotificationCount
             if pending > 0 {
                 pendingNotificationPrompt = "配置状态已切换，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
             }
+            return true
         } catch {
+            let originalErr = error.localizedDescription
             self.debugLogs.append(contentsOf: opLogs)
-            isBusy = false
-            lastError = error.localizedDescription
-            statusMessage = error.localizedDescription
+            if mutatedCardState, connectedSlotName == slotName {
+                _ = await performReadCard(slotName: slotName, appendLogs: true)
+            }
+            lastError = originalErr
+            statusMessage = originalErr
+            return false
         }
     }
 
@@ -490,24 +578,32 @@ final class USBSmartCardReaderManager: ObservableObject {
         }
     }
 
-    func deleteProfile(_ profile: EUICCProfile) async {
-        guard let slotName = connectedSlotName, !isBusy, !isDownloading else { return }
+    @discardableResult
+    func deleteProfile(_ profile: EUICCProfile) async -> Bool {
+        guard let slotName = connectedSlotName else {
+            lastError = "未连接 USB 读卡器"
+            return false
+        }
+        guard !hasActiveCardOperation else {
+            lastError = "读卡器正忙，请稍候再试"
+            return false
+        }
+        guard !ProfilePatrolScheduler.shared.isPatrolling else {
+            lastError = "多卡巡检正在进行中，请先停止巡检后再删卡"
+            return false
+        }
         if profile.isEnabled {
             lastError = "无法删除正在启用的 eSIM（\(profile.displayTitle)），请先关闭该号码及 Wi-Fi 通话后再删除"
-            return
+            return false
         }
         isBusy = true
+        defer { isBusy = false }
         lastError = nil
         statusMessage = "正在删除 \(profile.displayTitle)…"
 
         do {
             try await withCardSession(slotName: slotName) { card, _ in
-                let selectResp = try await Self.transmit(
-                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
-                )
-                guard selectResp.sw == 0x9000 else {
-                    throw EUICCError.selectISDRFailed(selectResp.sw)
-                }
+                try await Self.selectISDR(card: card)
 
                 let cmd = BERTLV.encode(tag: 0xBF33, value: BERTLV.encode(tag: 0x5A, value: profile.iccidBytes))
                 let resp = try await Self.sendES10(card: card, payload: cmd)
@@ -525,34 +621,38 @@ final class USBSmartCardReaderManager: ObservableObject {
                     throw EUICCError.es10Error("删除失败：\(msg)")
                 }
             }
-            isBusy = false
-            await readCard(slotName: slotName)
-            await refreshNotifications()
+            let readRes = await performReadCard(slotName: slotName, appendLogs: true)
+            if let currentSlot = connectedSlotName, !euiccInfo.eid.isEmpty {
+                await performRefreshNotifications(slotName: currentSlot, eid: euiccInfo.eid, updateLastError: false)
+            }
+            if !readRes.succeeded {
+                let readErr = readRes.error ?? "删卡后重新读卡失败，无法确认卡片状态"
+                lastError = readErr
+                statusMessage = readErr
+                return false
+            }
             let pending = pendingNotificationCount
             if pending > 0 {
                 pendingNotificationPrompt = "删卡完成，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
             }
+            return true
         } catch {
-            isBusy = false
             lastError = error.localizedDescription
             statusMessage = error.localizedDescription
+            return false
         }
     }
 
     func setNickname(_ nickname: String, for profile: EUICCProfile) async {
-        guard let slotName = connectedSlotName, !isBusy, !isDownloading else { return }
+        guard let slotName = connectedSlotName, !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else { return }
         isBusy = true
+        defer { isBusy = false }
         lastError = nil
         statusMessage = "正在修改昵称…"
 
         do {
             try await withCardSession(slotName: slotName) { card, _ in
-                let selectResp = try await Self.transmit(
-                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
-                )
-                guard selectResp.sw == 0x9000 else {
-                    throw EUICCError.selectISDRFailed(selectResp.sw)
-                }
+                try await Self.selectISDR(card: card)
 
                 // Truncate at UTF-8 character boundaries so multi-byte CJK/emoji characters are never split
                 var nickData = Data()
@@ -575,10 +675,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                     throw EUICCError.es10Error("修改昵称失败，状态码 \(code)")
                 }
             }
-            isBusy = false
-            await readCard(slotName: slotName)
+            _ = await performReadCard(slotName: slotName, appendLogs: true)
         } catch {
-            isBusy = false
             lastError = error.localizedDescription
             statusMessage = error.localizedDescription
         }
@@ -593,11 +691,23 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func downloadProfile(lpa: LPAActivationCode, confirmationCode: String? = nil) async {
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            if !isDownloading {
+                downloadError = ProfilePatrolScheduler.shared.isPatrolling
+                    ? "多卡巡检正在进行中，请先停止巡检后再写入 eSIM。"
+                    : "读卡器正忙，请稍候再试。"
+            }
+            return
+        }
         guard let slotName = connectedSlotName ?? slots.first?.name else {
             downloadError = "未检测到 USB 读卡器，请先插入读卡器并读取卡片。"
             return
         }
-        guard !isBusy, !isDownloading else { return }
+        let trimmedConfirmationCode = (confirmationCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if lpa.confirmationCodeRequired && trimmedConfirmationCode.isEmpty {
+            downloadError = EUICCError.confirmationCodeRequired.localizedDescription
+            return
+        }
 
         isBusy = true
         isDownloading = true
@@ -628,6 +738,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         var bppInstalled = false
         var cancelReason: UInt8 = 127 // undefinedReason by default (SGP.22 §5.7.17)
         defer {
+            es9Client.setLogHandler(nil)
             if sessionActive {
                 activeCard?.endSession()
                 sessionActive = false
@@ -636,6 +747,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                 releaseCardSessionLock()
                 lockAcquired = false
             }
+            self.isDownloading = false
+            self.isBusy = false
         }
 
         do {
@@ -666,11 +779,8 @@ final class USBSmartCardReaderManager: ObservableObject {
 
             var stepLogs: [String] = []
 
-            // 1. Select ISD-R
-            let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0)
-            guard sel.sw == 0x9000 else {
-                throw EUICCError.selectISDRFailed(sel.sw)
-            }
+            // 1. Select ISD-R (P2=00 with P2=04 fallback for FCP-only chips)
+            try await Self.selectISDR(card: card)
 
             // 2. GetEUICCChallenge (BF2E 00)
             appendLog("1/7 获取 eUICC Challenge…")
@@ -832,14 +942,20 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
 
             self.debugLogs.append(contentsOf: stepLogs)
-            // Release the download smartcard session BEFORE calling readCard() to avoid deadlocking on TKSmartCard!
+            // Release BOTH the TKSmartCard session AND cardSessionLock BEFORE calling performReadCard()
+            // so we do not self-deadlock on acquireCardSessionLock().
             card.endSession()
             sessionActive = false
+            if lockAcquired {
+                releaseCardSessionLock()
+                lockAcquired = false
+            }
+            // Keep isDownloading & isBusy true (cleaned up by defer) until post-install read & notification sync complete
+            let readRes = await performReadCard(slotName: slotName, appendLogs: true)
+            if readRes.succeeded, let currentSlot = connectedSlotName, !euiccInfo.eid.isEmpty {
+                await performRefreshNotifications(slotName: currentSlot, eid: euiccInfo.eid, updateLastError: false)
+            }
             self.downloadSuccess = true
-            self.isDownloading = false
-            self.isBusy = false
-            await readCard(slotName: slotName)
-            await refreshNotifications()
             let pending = pendingNotificationCount
             if pending > 0 {
                 pendingNotificationPrompt = "下载写入成功，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
@@ -872,8 +988,6 @@ final class USBSmartCardReaderManager: ObservableObject {
                 }
             }
             self.downloadError = error.localizedDescription
-            self.isDownloading = false
-            self.isBusy = false
         }
     }
 
@@ -1500,9 +1614,13 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     private static func selectISDR(card: TKSmartCard) async throws {
-        var sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
+        var sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0)
         if sel.sw != 0x9000 && (sel.sw & 0xFF00) != 0x6100 {
-            sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.isdrAID, le: nil)
+            sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.isdrAID, le: 0)
+        }
+        if sel.sw != 0x9000 && (sel.sw & 0xFF00) != 0x6100 && sel.sw != 0x6A82 {
+            let retry = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.isdrAID, le: nil)
+            if retry.sw == 0x9000 || (retry.sw & 0xFF00) == 0x6100 { sel = retry }
         }
         guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
             throw EUICCError.selectISDRFailed(sel.sw)
@@ -1510,13 +1628,18 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func refreshNotifications() async {
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else { return }
         guard let slotName = connectedSlotName, !euiccInfo.eid.isEmpty else { return }
-        isRefreshingNotifications = true
         lastError = nil
+        await performRefreshNotifications(slotName: slotName, eid: euiccInfo.eid, updateLastError: true)
+    }
+
+    private func performRefreshNotifications(slotName: String, eid: String, updateLastError: Bool) async {
+        let gen = connectionGeneration
+        isRefreshingNotifications = true
         defer { isRefreshingNotifications = false }
 
         do {
-            let eid = euiccInfo.eid
             let fetched: [EUICCNotificationRecord] = try await withCardSession(slotName: slotName) { card, _ in
                 try await Self.selectISDR(card: card)
                 let req = BERTLV.encode(tag: 0xBF28, value: Data())
@@ -1556,6 +1679,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                 return items
             }
 
+            guard gen == connectionGeneration, connectedSlotName == slotName, euiccInfo.eid == eid else { return }
+
             // Merge card notifications with local history (preserve sent/timestamp status)
             var merged = notifications
             let onCardIDs = Set(fetched.map(\.id))
@@ -1584,7 +1709,9 @@ final class USBSmartCardReaderManager: ObservableObject {
             saveNotificationsToStorage()
             debugLogs.append("通知记录刷新完成：卡内 \(fetched.count) 条，本地共 \(notifications.count) 条")
         } catch {
-            lastError = "读取通知记录失败：\(error.localizedDescription)"
+            if updateLastError && gen == connectionGeneration {
+                lastError = "读取通知记录失败：\(error.localizedDescription)"
+            }
             debugLogs.append("❌ 读取通知记录失败：\(error.localizedDescription)")
         }
     }
@@ -1600,21 +1727,39 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func sendNotification(_ record: EUICCNotificationRecord, removeAfterSend: Bool = false) async {
-        guard let slotName = connectedSlotName else {
-            lastError = "未连接读卡器"
-            return
-        }
-        guard !euiccInfo.eid.isEmpty, record.eid == euiccInfo.eid else {
-            lastError = "该通知属于另一张 eSIM 芯片（EID 不匹配），请先切回对应读卡器/芯片后再发送"
-            return
-        }
-        guard !record.address.isEmpty else {
-            lastError = "通知缺少 SM-DP+ 地址"
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            lastError = "读卡器正忙，请稍候再试"
             return
         }
         lastError = nil
+        _ = await performSendNotification(record, removeAfterSend: removeAfterSend, updateLastError: true)
+    }
+
+    private func performSendNotification(
+        _ record: EUICCNotificationRecord,
+        removeAfterSend: Bool,
+        updateLastError: Bool
+    ) async -> String? {
+        guard let slotName = connectedSlotName else {
+            let msg = "未连接读卡器"
+            if updateLastError { lastError = msg }
+            return msg
+        }
+        guard !euiccInfo.eid.isEmpty, record.eid == euiccInfo.eid else {
+            let msg = "该通知属于另一张 eSIM 芯片（EID 不匹配），请先切回对应读卡器/芯片后再发送"
+            if updateLastError { lastError = msg }
+            return msg
+        }
+        guard !record.address.isEmpty else {
+            let msg = "通知缺少 SM-DP+ 地址"
+            if updateLastError { lastError = msg }
+            return msg
+        }
         activeNotificationID = record.id
-        defer { activeNotificationID = nil }
+        defer {
+            es9Client.setLogHandler(nil)
+            activeNotificationID = nil
+        }
 
         es9Client.setLogHandler { [weak self] msg in
             Task { @MainActor [weak self] in
@@ -1674,8 +1819,12 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
             appendDebugLog("✅ 通知 #\(record.seqNumber) (\(record.operation.rawValue)) 已发给 \(record.address)")
             if removeAfterSend, let updatedRec = notifications.first(where: { $0.id == record.id }) {
-                _ = await removeNotification(updatedRec, forceLocalOnly: false)
+                let rmRes = await performRemoveNotification(updatedRec, forceLocalOnly: false, updateLastError: updateLastError)
+                if !rmRes.removed {
+                    return rmRes.error
+                }
             }
+            return nil
         } catch {
             if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
                 let msg = error.localizedDescription
@@ -1683,19 +1832,52 @@ final class USBSmartCardReaderManager: ObservableObject {
                 notifications[idx].lastError = msg
                 saveNotificationsToStorage()
             }
-            lastError = "发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
-            appendDebugLog("❌ 发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)")
+            let fullMsg = "发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
+            if updateLastError { lastError = fullMsg }
+            appendDebugLog("❌ \(fullMsg)")
+            return fullMsg
         }
     }
 
     @discardableResult
     func removeNotification(_ record: EUICCNotificationRecord, forceLocalOnly: Bool = false) async -> (removed: Bool, error: String?) {
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            let msg = "读卡器正忙，请稍候再试"
+            lastError = msg
+            return (false, msg)
+        }
         lastError = nil
-        activeNotificationID = record.id
-        defer { activeNotificationID = nil }
+        return await performRemoveNotification(record, forceLocalOnly: forceLocalOnly, updateLastError: true)
+    }
 
-        let matchesCurrentChip = !euiccInfo.eid.isEmpty && record.eid == euiccInfo.eid
-        if !forceLocalOnly && record.isOnCard && matchesCurrentChip, let slotName = connectedSlotName {
+    private func performRemoveNotification(
+        _ record: EUICCNotificationRecord,
+        forceLocalOnly: Bool,
+        updateLastError: Bool
+    ) async -> (removed: Bool, error: String?) {
+        let prevActiveID = activeNotificationID
+        activeNotificationID = record.id
+        defer { activeNotificationID = prevActiveID }
+
+        if !forceLocalOnly && record.isOnCard {
+            let chipMissingOrMismatch = connectedSlotName == nil ||
+                euiccInfo.eid.isEmpty ||
+                (!record.eid.isEmpty && record.eid != euiccInfo.eid)
+            if chipMissingOrMismatch {
+                let msg = "当前未连接对应 eUICC 芯片，无法从卡内删除该通知"
+                if updateLastError { lastError = msg }
+                if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
+                    notifications[idx].lastError = msg
+                    saveNotificationsToStorage()
+                }
+                debugLogs.append("⚠️ \(msg) (#\(record.seqNumber))")
+                return (false, msg)
+            }
+            guard let slotName = connectedSlotName else {
+                let msg = "当前未连接对应 eUICC 芯片，无法从卡内删除该通知"
+                if updateLastError { lastError = msg }
+                return (false, msg)
+            }
             do {
                 let resp = try await withCardSession(slotName: slotName) { card, _ in
                     try await Self.selectISDR(card: card)
@@ -1707,7 +1889,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 let rc = BERTLV.parse(resp).first(where: { $0.tag == 0xBF30 })?.first(tag: 0x80)?.value.first
                 if let rc, rc != 0 && rc != 1 {
                     let msg = "卡内删除通知 #\(record.seqNumber) 被拒绝 (rc=\(rc))"
-                    lastError = msg
+                    if updateLastError { lastError = msg }
                     if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
                         notifications[idx].lastError = msg
                         saveNotificationsToStorage()
@@ -1718,7 +1900,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 debugLogs.append("已从卡内删除通知 #\(record.seqNumber)")
             } catch {
                 let msg = "从卡内删除通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
-                lastError = msg
+                if updateLastError { lastError = msg }
                 if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
                     notifications[idx].lastError = msg
                     saveNotificationsToStorage()
@@ -1726,8 +1908,6 @@ final class USBSmartCardReaderManager: ObservableObject {
                 debugLogs.append("⚠️ \(msg)")
                 return (false, msg)
             }
-        } else if !forceLocalOnly && record.isOnCard && !matchesCurrentChip {
-            debugLogs.append("ℹ️ 通知 #\(record.seqNumber) 属于其他芯片，仅清理本机历史记录（未操作当前插入卡片）")
         } else if forceLocalOnly {
             debugLogs.append("ℹ️ 仅从本机移除通知 #\(record.seqNumber)")
         }
@@ -1740,6 +1920,11 @@ final class USBSmartCardReaderManager: ObservableObject {
     @discardableResult
     func removeNotifications(_ records: [EUICCNotificationRecord], forceLocalOnly: Bool = false) async -> (removedCount: Int, failedCount: Int, error: String?) {
         guard !records.isEmpty else { return (0, 0, nil) }
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            let msg = "读卡器正忙，请稍候再试"
+            lastError = msg
+            return (0, records.count, msg)
+        }
         lastError = nil
         isBatchRemovingNotifications = true
         defer { isBatchRemovingNotifications = false }
@@ -1747,19 +1932,27 @@ final class USBSmartCardReaderManager: ObservableObject {
         let currentEID = euiccInfo.eid
         var onCardTargets: [EUICCNotificationRecord] = []
         var localOnlyIDs = Set<String>()
+        var failedErrors: [String: String] = [:]
+        var lastErrMsg: String?
 
         for rec in records {
-            let matchesCurrentChip = !currentEID.isEmpty && rec.eid == currentEID
-            if !forceLocalOnly && rec.isOnCard && matchesCurrentChip && connectedSlotName != nil {
-                onCardTargets.append(rec)
-            } else {
+            if forceLocalOnly || !rec.isOnCard {
                 localOnlyIDs.insert(rec.id)
+            } else {
+                let chipMissingOrMismatch = connectedSlotName == nil ||
+                    currentEID.isEmpty ||
+                    (!rec.eid.isEmpty && rec.eid != currentEID)
+                if chipMissingOrMismatch {
+                    let msg = "当前未连接对应 eUICC 芯片，无法从卡内删除该通知"
+                    failedErrors[rec.id] = msg
+                    lastErrMsg = msg
+                } else {
+                    onCardTargets.append(rec)
+                }
             }
         }
 
         var removedIDs = localOnlyIDs
-        var failedErrors: [String: String] = [:]
-        var lastErrMsg: String?
 
         if !onCardTargets.isEmpty, let slotName = connectedSlotName {
             do {
@@ -1825,12 +2018,18 @@ final class USBSmartCardReaderManager: ObservableObject {
     /// Sequentially sends each eligible notification on the current chip to SM-DP+ and optionally removes it from the card upon success.
     @discardableResult
     func sendNotificationsBatch(_ records: [EUICCNotificationRecord], removeAfterSend: Bool = true) async -> (succeeded: Int, failed: Int, error: String?) {
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            let msg = "读卡器正忙，请稍候再试"
+            lastError = msg
+            return (0, records.count, msg)
+        }
         let currentEID = euiccInfo.eid
         let eligible = records.filter {
             !currentEID.isEmpty && $0.eid == currentEID && $0.isOnCard && $0.status != .sent && !$0.address.isEmpty
         }
         guard !eligible.isEmpty else { return (0, 0, nil) }
 
+        lastError = nil
         isBatchRemovingNotifications = true
         defer { isBatchRemovingNotifications = false }
 
@@ -1838,23 +2037,26 @@ final class USBSmartCardReaderManager: ObservableObject {
         var failCount = 0
         var lastErr: String?
         for rec in eligible {
-            await sendNotification(rec, removeAfterSend: removeAfterSend)
+            let stepErr = await performSendNotification(rec, removeAfterSend: removeAfterSend, updateLastError: false)
             let remaining = notifications.first(where: { $0.id == rec.id })
             if removeAfterSend {
                 if remaining == nil {
                     okCount += 1
                 } else {
                     failCount += 1
-                    lastErr = remaining?.lastError ?? lastError ?? "上报或删除 #\(rec.seqNumber) 失败"
+                    lastErr = stepErr ?? remaining?.lastError ?? lastErr ?? "上报或删除 #\(rec.seqNumber) 失败"
                 }
             } else {
                 if remaining?.status == .sent {
                     okCount += 1
                 } else {
                     failCount += 1
-                    lastErr = remaining?.lastError ?? lastError ?? "上报 #\(rec.seqNumber) 失败"
+                    lastErr = stepErr ?? remaining?.lastError ?? lastErr ?? "上报 #\(rec.seqNumber) 失败"
                 }
             }
+        }
+        if let lastErr {
+            lastError = lastErr
         }
         return (okCount, failCount, lastErr)
     }
@@ -1894,11 +2096,13 @@ final class USBSmartCardReaderManager: ObservableObject {
         guard let slotName = connectedSlotName else {
             throw EUICCError.slotUnavailable
         }
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            throw EUICCError.es10Error("读卡器正忙，请稍候再试")
+        }
+        isBusy = true
+        defer { isBusy = false }
         return try await withCardSession(slotName: slotName) { card, atr in
-            let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
-            guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
-                throw EUICCError.selectISDRFailed(sel.sw)
-            }
+            try await Self.selectISDR(card: card)
             let req = Data([0xBF, 0x22, 0x00]) // ES10b GetEUICCInfo2
             let resp = try await Self.sendES10(card: card, payload: req)
             let nodes = BERTLV.parse(resp)
@@ -1954,6 +2158,11 @@ final class USBSmartCardReaderManager: ObservableObject {
         guard let slotName = connectedSlotName else {
             throw EUICCError.slotUnavailable
         }
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            throw EUICCError.es10Error("读卡器正忙，请稍候再试")
+        }
+        isBusy = true
+        defer { isBusy = false }
         return try await withCardSession(slotName: slotName) { card, _ in
             let selUSIM = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.usimAID, le: nil)
             guard selUSIM.sw == 0x9000 || (selUSIM.sw & 0xFF00) == 0x6100 else {
@@ -1995,6 +2204,9 @@ final class USBSmartCardReaderManager: ObservableObject {
         guard let slotName = connectedSlotName else {
             throw EUICCError.slotUnavailable
         }
+        guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
+            throw EUICCError.es10Error("读卡器正忙，请稍候再试")
+        }
         let cleaned = rawHex
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .joined()
@@ -2033,6 +2245,8 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
         }
 
+        isBusy = true
+        defer { isBusy = false }
         let resp = try await withCardSession(slotName: slotName) { card, _ in
             try await Self.transmit(card: card, cla: cla, ins: ins, p1: p1, p2: p2, data: data, le: le)
         }

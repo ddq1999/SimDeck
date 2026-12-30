@@ -17,6 +17,8 @@ final class G711RTPEngine: @unchecked Sendable {
     private var sessionGeneration: UInt64 = 0
     private var isRunning = false
     private var isMuted = false
+    private var isSpeaker = false
+    private var lastInboundSSRC: UInt32?
     private var codec: VoWiFiAudioCodec = .defaultPCMU
     private var seq: UInt16 = UInt16.random(in: 1...50000)
     private var timestamp: UInt32 = UInt32.random(in: 1...1_000_000)
@@ -52,6 +54,7 @@ final class G711RTPEngine: @unchecked Sendable {
         self.outboundAccumulator.removeAll(keepingCapacity: true)
         self.jitterPackets.removeAll(keepingCapacity: true)
         self.lastPlayedSeq = nil
+        self.lastInboundSSRC = nil
         self.jitterPrimed = false
         switch codec.kind {
         case .amrNB:
@@ -83,6 +86,12 @@ final class G711RTPEngine: @unchecked Sendable {
             try session.setPreferredSampleRate(sampleRate)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
+            lock.lock()
+            let shouldUseSpeaker = isSpeaker
+            lock.unlock()
+            if shouldUseSpeaker {
+                try? session.overrideOutputAudioPort(.speaker)
+            }
         } catch {
             stop()
             return
@@ -205,6 +214,9 @@ final class G711RTPEngine: @unchecked Sendable {
     }
 
     func setSpeaker(_ enabled: Bool) {
+        lock.lock()
+        isSpeaker = enabled
+        lock.unlock()
         let session = AVAudioSession.sharedInstance()
         try? session.overrideOutputAudioPort(enabled ? .speaker : .none)
     }
@@ -278,6 +290,7 @@ final class G711RTPEngine: @unchecked Sendable {
         let hasExt = (b[0] & 0x10) != 0
         let pt = b[1] & 0x7F
         let pktSeq = (UInt16(b[2]) << 8) | UInt16(b[3])
+        let ssrc = (UInt32(b[8]) << 24) | (UInt32(b[9]) << 16) | (UInt32(b[10]) << 8) | UInt32(b[11])
 
         var headerLen = 12 + cc * 4
         if hasExt, rtpPacket.count >= headerLen + 4 {
@@ -303,6 +316,13 @@ final class G711RTPEngine: @unchecked Sendable {
         let wbDec = amrWBDec
 
         if running {
+            if let prevSSRC = lastInboundSSRC, prevSSRC != ssrc {
+                lastPlayedSeq = nil
+                jitterPrimed = false
+                jitterPackets.removeAll(keepingCapacity: true)
+            }
+            lastInboundSSRC = ssrc
+
             // Drop duplicate or severely stale packets using wrap-safe 16-bit sequence delta
             let isStale: Bool = {
                 guard let last = lastPlayedSeq else { return false }
@@ -415,10 +435,15 @@ final class G711RTPEngine: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    func stop(resetControls: Bool = true) {
         lock.lock()
         let wasRunning = isRunning
         isRunning = false
+        if resetControls {
+            isMuted = false
+            isSpeaker = false
+        }
+        lastInboundSSRC = nil
         sessionGeneration &+= 1
         let observer = configChangeObserver
         configChangeObserver = nil

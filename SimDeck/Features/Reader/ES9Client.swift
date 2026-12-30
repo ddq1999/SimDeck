@@ -44,7 +44,19 @@ struct ES9GetBPPResponse {
 }
 
 private final class ES9SessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
-    var logHandler: ((String) -> Void)?
+    private let logLock = NSLock()
+    private var _logHandler: ((String) -> Void)?
+
+    var logHandler: ((String) -> Void)? {
+        get {
+            logLock.lock(); defer { logLock.unlock() }
+            return _logHandler
+        }
+        set {
+            logLock.lock(); defer { logLock.unlock() }
+            _logHandler = newValue
+        }
+    }
 
     // Official GSMA Association - RSP2 Root CI1 (SHA256 5E:3E:91:FD:...:6B:B3, valid 2017–2052)
     private static let gsmaRSP2RootCI1DER = Data(base64Encoded:
@@ -272,14 +284,18 @@ final class ES9Client {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let header = json["header"] as? [String: Any],
               let exec = header["functionExecutionStatus"] as? [String: Any],
-              let status = exec["status"] as? String,
-              status.lowercased() == "failed" else {
+              let status = exec["status"] as? String else {
+            return
+        }
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized != "executed-success",
+              normalized != "executed-withwarning" else {
             return
         }
         let sd = exec["statusCodeData"] as? [String: Any]
         let subject = sd?["subjectCode"] as? String ?? "?"
-        let reason = sd?["reasonCode"] as? String ?? "?"
-        let message = sd?["message"] as? String ?? "handleNotification 失败"
+        let reason = sd?["reasonCode"] as? String ?? status
+        let message = sd?["message"] as? String ?? "handleNotification 失败 (\(status))"
         throw ES9Error.serverStatusError("\(subject)/\(reason)", message)
     }
 
@@ -417,11 +433,25 @@ final class ES9Client {
                 state.lock.lock()
                 let snapshot = state.buf
                 let expected = state.expectedTotal
+                let isChunked = state.isChunked
                 state.lock.unlock()
                 if let expected, snapshot.count < expected {
                     finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时截断 (\(snapshot.count)/\(expected)B)")))
-                } else if !snapshot.isEmpty {
+                } else if isChunked {
+                    let hasTerminator: Bool = {
+                        guard let sepRange = snapshot.range(of: sep) else { return false }
+                        let bodyPart = snapshot.subdata(in: sepRange.upperBound..<snapshot.count)
+                        return bodyPart.count >= 5 && bodyPart.suffix(5) == chunkEnd
+                    }()
+                    if hasTerminator {
+                        finish(.success(snapshot))
+                    } else {
+                        finish(.failure(ES9Error.invalidResponse("NW TLS Chunked 响应超时截断 (\(snapshot.count)B)")))
+                    }
+                } else if !snapshot.isEmpty, snapshot.range(of: sep) != nil {
                     finish(.success(snapshot))
+                } else if !snapshot.isEmpty {
+                    finish(.failure(ES9Error.invalidResponse("NW TLS 响应头超时截断 (\(snapshot.count)B)")))
                 } else {
                     finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时")))
                 }

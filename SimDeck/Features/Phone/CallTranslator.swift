@@ -205,6 +205,9 @@ final class CallTranslator: ObservableObject {
         recognitionTask?.cancel()
         recognitionTask = nil
         isLiveActive = false
+        liveTranscript = ""
+        liveTranslation = ""
+        lastTranslatedSnapshot = ""
         statusText = ""
     }
 

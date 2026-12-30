@@ -83,6 +83,7 @@ final class TelegramBotController: ObservableObject {
     private var lastObservedSlotName: String?
     private var heartbeatTask: Task<Void, Never>?
     private var activeActionTask: Task<Void, Never>?
+    private var activeActionID: UUID?
     private let maxLogs = 20
 
     private enum Keys {
@@ -179,9 +180,7 @@ final class TelegramBotController: ObservableObject {
             statusText = "正在监听 \(pollTasks.count) 个 Bot"
         } else {
             statusText = "未启用"
-            if voWiFiManager?.imsRegistration == nil && voWiFiManager?.isRunning != true && !LocalGatewayServer.shared.isToggleOn {
-                BackgroundKeepAlive.shared.stop()
-            }
+            BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: voWiFiManager)
         }
         if dailyHeartbeatEnabled {
             ensureHeartbeatTaskRunning()
@@ -658,7 +657,10 @@ final class TelegramBotController: ObservableObject {
         case "cmd:noop":
             break
         default:
-            if data.hasPrefix("rpl:") {
+            if data.hasPrefix("listp:"), let page = Int(data.dropFirst(6)) {
+                await sendProfileList(token: group.token, chatID: chatID, messageID: messageID, page: page)
+                appendLog(command: "btn:listp:\(page + 1)", result: "翻页第 \(page + 1) 页")
+            } else if data.hasPrefix("rpl:") {
                 let shortID = String(data.dropFirst(4))
                 if let peer = replyTargets[shortID] {
                     await startSMSWizard(group: group, chatID: chatID, prefilledRecipient: peer, messageID: nil)
@@ -1110,7 +1112,7 @@ final class TelegramBotController: ObservableObject {
         await upsertPanel(text: body, replyMarkup: nav, token: token, chatID: chatID, messageID: messageID)
     }
 
-    private func sendProfileList(token: String, chatID: String, messageID: Int64?) async {
+    private func sendProfileList(token: String, chatID: String, messageID: Int64?, page: Int = 0) async {
         let allowSMS = activeGroups[token]?.allowsSMS(for: chatID) ?? false
         guard let reader = usbReader else {
             await upsertPanel(text: "读卡器未初始化。", replyMarkup: mainMenuMarkup(allowSMS: allowSMS), token: token, chatID: chatID, messageID: messageID)
@@ -1139,12 +1141,21 @@ final class TelegramBotController: ObservableObject {
 
         let voOnline = voWiFiManager?.imsRegistration != nil
         let metaStore = ProfileMetadataStore.shared
+        let pageSize = 12
+        let total = reader.profiles.count
+        let totalPages = max(1, (total + pageSize - 1) / pageSize)
+        let safePage = max(0, min(page, totalPages - 1))
+        let startIdx = safePage * pageSize
+        let endIdx = min(startIdx + pageSize, total)
+
+        let pageSuffix = totalPages > 1 ? "  ·  <i>第 \(safePage + 1)/\(totalPages) 页（共 \(total) 张）</i>" : ""
         var lines = [
-            "<b>eSIM 卡片</b>  ·  <i>\(Self.escapeHTML(reader.displaySlotName(slotName)))</i>",
+            "<b>eSIM 卡片</b>  ·  <i>\(Self.escapeHTML(reader.displaySlotName(slotName)))</i>\(pageSuffix)",
             ""
         ]
         var keyboard: [[[String: String]]] = []
-        for (idx, p) in reader.profiles.enumerated() {
+        for idx in startIdx..<endIdx {
+            let p = reader.profiles[idx]
             let num = idx + 1
             let rawTitle = metaStore.displayTitle(for: p)
             let flag = metaStore.displayFlag(for: p)
@@ -1168,8 +1179,20 @@ final class TelegramBotController: ObservableObject {
             }
         }
 
+        if totalPages > 1 {
+            var navRow: [[String: String]] = []
+            if safePage > 0 {
+                navRow.append(["text": "◀ 上一页", "callback_data": "listp:\(safePage - 1)"])
+            }
+            navRow.append(["text": "\(safePage + 1) / \(totalPages)", "callback_data": "cmd:noop"])
+            if safePage + 1 < totalPages {
+                navRow.append(["text": "下一页 ▶", "callback_data": "listp:\(safePage + 1)"])
+            }
+            keyboard.append(navRow)
+        }
+
         var footer: [[String: String]] = [
-            ["text": "↻ 刷新", "callback_data": "cmd:list"]
+            ["text": "↻ 刷新", "callback_data": totalPages > 1 ? "listp:\(safePage)" : "cmd:list"]
         ]
         if reader.slots.count > 1 {
             footer.append(["text": "卡槽 (\(reader.slots.count))", "callback_data": "cmd:slots"])
@@ -1219,8 +1242,15 @@ final class TelegramBotController: ObservableObject {
             }
             return
         }
+        let myID = UUID()
+        activeActionID = myID
         activeActionTask = Task { [weak self] in
-            defer { self?.activeActionTask = nil }
+            defer {
+                if self?.activeActionID == myID {
+                    self?.activeActionTask = nil
+                    self?.activeActionID = nil
+                }
+            }
             await work()
         }
     }
@@ -1234,7 +1264,7 @@ final class TelegramBotController: ObservableObject {
 
     private func runSwitchReaderSlot(index: Int, group: MergedBotPollingGroup, chatID: String) async {
         guard let reader = usbReader, let manager = voWiFiManager else { return }
-        guard !reader.isBusy && !reader.isDownloading else {
+        guard !reader.hasActiveCardOperation else {
             await sendMessage(text: "读卡器正忙或正在写卡，请稍后重试。", replyMarkup: nil, token: group.token, chatID: chatID)
             return
         }
@@ -1250,6 +1280,7 @@ final class TelegramBotController: ObservableObject {
         }
         await reader.switchToSlot(target.name)
         syncActiveCardPolicy()
+        guard !Task.isCancelled else { return }
         if reader.connectedSlotName != target.name || reader.lastError != nil {
             let reason = reader.lastError ?? "目标卡槽未就绪或未检测到卡片"
             appendLog(command: "slot:\(index)", result: "失败：\(reason)")
@@ -1275,7 +1306,7 @@ final class TelegramBotController: ObservableObject {
             await sendMessage(text: "未检测到已连接的 USB 读卡器。", replyMarkup: nil, token: group.token, chatID: chatID)
             return
         }
-        guard !reader.isBusy && !reader.isDownloading else {
+        guard !reader.hasActiveCardOperation else {
             await sendMessage(text: "读卡器正忙或正在写卡，请稍后重试。", replyMarkup: nil, token: group.token, chatID: chatID)
             return
         }
@@ -1294,28 +1325,25 @@ final class TelegramBotController: ObservableObject {
             manager.stop()
         }
 
-        await reader.setProfileEnabled(target, enabled: true)
+        let switched = await reader.setProfileEnabled(target, enabled: true)
         syncActiveCardPolicy()
+        guard !Task.isCancelled else { return }
 
-        if let err = reader.lastError {
+        guard switched, reader.profiles.first(where: \.isEnabled)?.iccid == target.iccid else {
+            let err = reader.lastError ?? "目标卡未能激活，请检查读卡器连接后重试。"
             appendLog(command: "/switch \(index)", result: "失败：\(err)")
             await sendMessage(text: "<b>切卡失败</b>\n\n<blockquote>\(Self.escapeHTML(err))</blockquote>", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID)
             return
         }
 
-        let activeProfile = reader.profiles.first(where: { $0.isEnabled })
-        guard activeProfile?.iccid == target.iccid else {
-            appendLog(command: "/switch \(index)", result: "切卡未生效")
-            await sendMessage(text: "<b>切卡未生效</b>\n\n<blockquote>目标卡未能激活，请检查读卡器连接后重试。</blockquote>", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID)
-            return
-        }
-
+        let activeProfile = reader.profiles.first(where: \.isEnabled)
         let activeName = activeProfile.map { metaStore.displayTitle(for: $0) } ?? targetTitle
         let plmnText = reader.usimIdentity.map { "PLMN \($0.plmn)" } ?? "未读到 USIM 身份"
         appendLog(command: "/switch \(index)\(startVoWiFi ? " on" : "")", result: "已切至 \(activeName)")
 
         if startVoWiFi {
             await sendMessage(text: "已切至 <b>\(targetFlag) \(Self.escapeHTML(activeName))</b>（<code>\(Self.escapeHTML(plmnText))</code>），正在连接 VoWiFi…", replyMarkup: nil, token: group.token, chatID: chatID)
+            guard !Task.isCancelled else { return }
             await runVoWiFiConnect(group: group, chatID: chatID)
         } else {
             await sendMessage(text: "🟢 <b>已切至 \(targetFlag) \(Self.escapeHTML(activeName))</b>  ·  <code>\(Self.escapeHTML(plmnText))</code>\n\n\(buildMenuText(allowSMS: group.allowsSMS(for: chatID)))", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID)
@@ -1324,8 +1352,8 @@ final class TelegramBotController: ObservableObject {
 
     private func runVoWiFiConnect(group: MergedBotPollingGroup, chatID: String) async {
         guard let reader = usbReader, let manager = voWiFiManager else { return }
-        guard !reader.isDownloading else {
-            await sendMessage(text: "正在下载 eSIM 配置文件，请等待写卡完成后再连接 VoWiFi。", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID)
+        guard !reader.hasActiveCardOperation else {
+            await sendMessage(text: "读卡器正忙或正在写卡，请等待完成后再连接 VoWiFi。", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID)
             return
         }
         guard let identity = reader.usimIdentity else {
@@ -1364,6 +1392,7 @@ final class TelegramBotController: ObservableObject {
         guard let manager = voWiFiManager else { return }
         activeActionTask?.cancel()
         activeActionTask = nil
+        activeActionID = nil
         manager.stop()
         appendLog(command: "/vowifi off", result: "已断开")
         await sendMessage(text: "⚪️ <b>已断开 VoWiFi</b>\n\n\(buildMenuText(allowSMS: group.allowsSMS(for: chatID)))", replyMarkup: mainMenuMarkup(allowSMS: group.allowsSMS(for: chatID)), token: group.token, chatID: chatID)
@@ -1567,7 +1596,9 @@ final class TelegramBotController: ObservableObject {
         case "cmd:patrol": return "正在处理巡检…"
         case "sms:confirm": return "正在提交短信…"
         case "sms:cancel": return "已取消"
-        default: return nil
+        default:
+            if data.hasPrefix("listp:") { return "切换页面…" }
+            return nil
         }
     }
 

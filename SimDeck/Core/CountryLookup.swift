@@ -240,11 +240,12 @@ enum CountryLookup {
     /// and separating the country code with two spaces (e.g. "+63  " or "+63  9171234567").
     static func applyCallingCode(_ code: String, toPhoneNumber current: String) -> String {
         let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed == "+" {
+        if trimmed.isEmpty || trimmed == "+" || trimmed == "00" {
             return "+\(code)  "
         }
-        if trimmed.hasPrefix("+") {
-            let digits = trimmed.dropFirst().filter(\.isNumber)
+        if trimmed.hasPrefix("+") || trimmed.hasPrefix("00") {
+            let rawAfterPrefix = trimmed.hasPrefix("+") ? trimmed.dropFirst() : trimmed.dropFirst(2)
+            let digits = rawAfterPrefix.filter(\.isNumber)
             // Find existing calling code prefix (longest match 3 -> 2 -> 1)
             for len in stride(from: min(3, digits.count), through: 1, by: -1) {
                 let prefix = String(digits.prefix(len))

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CryptoKit
 
 /// Advanced eUICC / USIM Engineering Toolbox:
 /// 1. eUICCInfo2 Inspector (SGP.22 version, firmware, NV/RAM, trusted GSMA CI list)
@@ -9,6 +10,7 @@ struct EUICCToolboxSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var usbReader: USBSmartCardReaderManager
     @ObservedObject var voWiFiManager: VoWiFiManager
+    @ObservedObject private var patrolScheduler = ProfilePatrolScheduler.shared
 
     enum ToolTab: String, CaseIterable, Identifiable {
         case info2 = "芯片 Info2"
@@ -45,6 +47,10 @@ struct EUICCToolboxSheet: View {
         ("选择 EF_ICCID (2FE2)", "00 A4 00 0C 02 2F E2")
     ]
 
+    private var isAnyOperationRunning: Bool {
+        info2Loading || smsLoading || apduRunning || usbReader.hasActiveCardOperation || patrolScheduler.isPatrolling
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -54,9 +60,31 @@ struct EUICCToolboxSheet: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .disabled(isAnyOperationRunning)
                 .padding(.horizontal)
                 .padding(.vertical, 10)
                 .background(Color(.systemGroupedBackground))
+
+                if patrolScheduler.isPatrolling {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("多卡巡检进行中，已暂时锁定工程箱操作")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("停止巡检") {
+                            patrolScheduler.stopPatrol()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(.orange)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.12))
+                }
 
                 switch tab {
                 case .info2: info2View
@@ -90,7 +118,7 @@ struct EUICCToolboxSheet: View {
                         if info2Loading { ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(info2Loading || usbReader.isBusy || usbReader.connectedSlotName == nil)
+                .disabled(isAnyOperationRunning || usbReader.connectedSlotName == nil)
 
                 if let info2Error {
                     Text(info2Error).font(.caption).foregroundStyle(.red)
@@ -162,7 +190,7 @@ struct EUICCToolboxSheet: View {
                         if smsLoading { ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(smsLoading || usbReader.isBusy || usbReader.connectedSlotName == nil)
+                .disabled(isAnyOperationRunning || usbReader.connectedSlotName == nil)
 
                 if !storedSMS.isEmpty {
                     Button {
@@ -219,6 +247,7 @@ struct EUICCToolboxSheet: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(isAnyOperationRunning)
                         }
                     }
                     .padding(.vertical, 2)
@@ -231,6 +260,7 @@ struct EUICCToolboxSheet: View {
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
                     .lineLimit(2...4)
+                    .disabled(isAnyOperationRunning)
 
                 Button {
                     Task { await sendAPDU() }
@@ -241,7 +271,7 @@ struct EUICCToolboxSheet: View {
                         if apduRunning { ProgressView().controlSize(.small) }
                     }
                 }
-                .disabled(apduRunning || usbReader.isBusy || usbReader.connectedSlotName == nil || apduInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isAnyOperationRunning || usbReader.connectedSlotName == nil || apduInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if let apduError {
                     Text(apduError).font(.caption).foregroundStyle(.red)
@@ -285,6 +315,7 @@ struct EUICCToolboxSheet: View {
     // MARK: - Actions
 
     private func loadInfo2() async {
+        guard !isAnyOperationRunning else { return }
         info2Loading = true
         info2Error = nil
         defer { info2Loading = false }
@@ -296,6 +327,7 @@ struct EUICCToolboxSheet: View {
     }
 
     private func loadCardSMS() async {
+        guard !isAnyOperationRunning else { return }
         smsLoading = true
         smsStatus = nil
         hasImportedCardSMS = false
@@ -311,9 +343,11 @@ struct EUICCToolboxSheet: View {
 
     private func importAllCardSMS() {
         guard !hasImportedCardSMS else { return }
+        let iccid = usbReader.profiles.first(where: \.isEnabled)?.iccid ?? usbReader.fallbackICCID ?? usbReader.usimIdentity?.imsi ?? ""
         let plmn = usbReader.usimIdentity?.plmn ?? ""
         let msgs = storedSMS.map { item in
             SMSMessage(
+                id: Self.deterministicSMSUUID(iccid: iccid, recordIndex: item.id, sender: item.sender, body: item.text),
                 peer: item.sender,
                 body: item.text,
                 direction: .incoming,
@@ -324,10 +358,29 @@ struct EUICCToolboxSheet: View {
         }
         let res = voWiFiManager.smsStore.mergeAll(msgs)
         hasImportedCardSMS = true
-        smsStatus = "✅ 已导入 \(res.addedKept) 条卡内短信到「信息」页"
+        if res.skippedDuplicates > 0 {
+            smsStatus = "✅ 新增导入 \(res.addedKept) 条，自动跳过 \(res.skippedDuplicates) 条重复短信"
+        } else {
+            smsStatus = "✅ 已导入 \(res.addedKept) 条卡内短信到「信息」页"
+        }
+    }
+
+    private static func deterministicSMSUUID(iccid: String, recordIndex: Int, sender: String, body: String) -> UUID {
+        let key = "\(iccid)|\(recordIndex)|\(sender)|\(body)"
+        let digest = Array(SHA256.hash(data: Data(key.utf8)))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50 // RFC 4122 version 5
+        bytes[8] = (bytes[8] & 0x3F) | 0x80 // RFC 4122 variant
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
     }
 
     private func sendAPDU() async {
+        guard !isAnyOperationRunning else { return }
         apduRunning = true
         apduError = nil
         defer { apduRunning = false }

@@ -4,13 +4,27 @@ struct RootTabView: View {
     @EnvironmentObject private var container: AppContainer
 
     var body: some View {
-        RootTabContent(smsStore: container.voWiFiManager.smsStore)
+        RootTabContent(
+            smsStore: container.voWiFiManager.smsStore,
+            voWiFiManager: container.voWiFiManager
+        )
     }
 }
 
 private struct RootTabContent: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var container: AppContainer
     @ObservedObject var smsStore: SMSStore
+    @ObservedObject var voWiFiManager: VoWiFiManager
+    @ObservedObject private var privacyManager = PrivacyManager.shared
+    @ObservedObject private var contactStore = ContactLookupStore.shared
+
+    private var incomingCaller: String? {
+        if case .incoming(let caller) = voWiFiManager.callState {
+            return caller
+        }
+        return nil
+    }
 
     var body: some View {
         TabView(selection: $container.selectedTab) {
@@ -37,6 +51,7 @@ private struct RootTabContent: View {
                 .tabItem {
                     Label("电话", systemImage: "phone")
                 }
+                .badge(incomingCaller != nil ? Text("!") : nil)
                 .tag(SimDeckTab.phone)
 
             GatewayView(bonjourBrowser: container.bonjourBrowser)
@@ -45,5 +60,100 @@ private struct RootTabContent: View {
                 }
                 .tag(SimDeckTab.gateway)
         }
+        .overlay(alignment: .top) {
+            if let caller = incomingCaller, container.selectedTab != .phone {
+                incomingCallBanner(caller: caller)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : SimDeckMotion.springSoft, value: voWiFiManager.callState)
+        .animation(reduceMotion ? nil : SimDeckMotion.springSoft, value: container.selectedTab)
+    }
+
+    private func incomingCallBanner(caller: String) -> some View {
+        let trimmed = caller.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contactName = trimmed.isEmpty ? nil : contactStore.displayName(forPhoneNumber: trimmed)
+        let formattedNumber: String = {
+            guard !trimmed.isEmpty else { return "未知来电" }
+            return privacyManager.isPrivacyMaskEnabled
+                ? CountryCardTheme.maskPhoneNumber(trimmed)
+                : trimmed
+        }()
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                ZStack {
+                    SimDeckSonarRing(color: .green, size: 34)
+                    Circle()
+                        .fill(Color.green.opacity(0.18))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "phone.arrow.down.left.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.green)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("VoWiFi 来电")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.green)
+                    if let contactName, !contactName.isEmpty {
+                        Text(contactName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(formattedNumber)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(formattedNumber)
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                container.selectedTab = .phone
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    SimDeckHaptics.medium()
+                    Task { await voWiFiManager.hangupCall() }
+                } label: {
+                    Label("挂断", systemImage: "phone.down.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.red, in: Circle())
+                }
+                .buttonStyle(SimDeckPressButtonStyle())
+                .accessibilityLabel("挂断来电")
+
+                Button {
+                    SimDeckHaptics.success()
+                    container.selectedTab = .phone
+                    Task { await voWiFiManager.answerCall() }
+                } label: {
+                    Label("接听", systemImage: "phone.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.green, in: Circle())
+                }
+                .buttonStyle(SimDeckPressButtonStyle())
+                .accessibilityLabel("接听来电")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .simDeckGlass(cornerRadius: 20)
     }
 }

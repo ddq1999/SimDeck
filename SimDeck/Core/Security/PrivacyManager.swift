@@ -21,9 +21,11 @@ final class PrivacyManager: ObservableObject {
     }
     @Published var isUnlocked: Bool
     @Published private(set) var isAuthenticating = false
+    @Published private(set) var isTransitioningFromAuth = false
     @Published var lastAuthError: String?
     @Published var toggleLockAlertError: String?
     private(set) var shouldAutoAuthenticate: Bool
+    private var authTransitionResetTask: Task<Void, Never>?
 
     private enum Keys {
         static let appLockEnabled = "simdeck.privacy.app_lock_enabled"
@@ -67,9 +69,29 @@ final class PrivacyManager: ObservableObject {
     }
 
     func lockIfNeeded() {
+        clearAuthTransition()
         if isAppLockEnabled {
             isUnlocked = false
             shouldAutoAuthenticate = true
+        }
+    }
+
+    func clearAuthTransition() {
+        authTransitionResetTask?.cancel()
+        authTransitionResetTask = nil
+        if isTransitioningFromAuth {
+            isTransitioningFromAuth = false
+        }
+    }
+
+    private func beginAuthTransitionGraceWindow() {
+        authTransitionResetTask?.cancel()
+        isTransitioningFromAuth = true
+        authTransitionResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            self?.isTransitioningFromAuth = false
+            self?.authTransitionResetTask = nil
         }
     }
 
@@ -81,10 +103,17 @@ final class PrivacyManager: ObservableObject {
 
     func authenticate(reason: String = "解锁 SimDeck 以查看卡片与短信") async -> Bool {
         guard !isAuthenticating else { return false }
+        clearAuthTransition()
         isAuthenticating = true
         shouldAutoAuthenticate = false
         lastAuthError = nil
-        defer { isAuthenticating = false }
+        var didPresentSystemAuth = false
+        defer {
+            if didPresentSystemAuth {
+                beginAuthTransitionGraceWindow()
+            }
+            isAuthenticating = false
+        }
 
         let context = LAContext()
         context.localizedFallbackTitle = "使用密码"
@@ -96,6 +125,7 @@ final class PrivacyManager: ObservableObject {
         }
 
         do {
+            didPresentSystemAuth = true
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
             if ok {
                 isUnlocked = true
@@ -103,7 +133,13 @@ final class PrivacyManager: ObservableObject {
             return ok
         } catch {
             let nsErr = error as NSError
-            if nsErr.code != LAError.userCancel.rawValue && nsErr.code != LAError.appCancel.rawValue {
+            if nsErr.code == LAError.notInteractive.rawValue {
+                if !isUnlocked {
+                    shouldAutoAuthenticate = true
+                }
+            } else if nsErr.code != LAError.userCancel.rawValue
+                        && nsErr.code != LAError.appCancel.rawValue
+                        && nsErr.code != LAError.systemCancel.rawValue {
                 lastAuthError = error.localizedDescription
             }
             return false

@@ -96,9 +96,9 @@ final class CloudflareACMEClient: ObservableObject {
 
     /// Automatically renews the Let's Encrypt certificate when within 25 days of expiry (12h retry cooldown).
     func checkAndAutoRenewIfNeeded() async {
-        guard autoRenewEnabled, !isWorking else { return }
+        guard autoRenewEnabled, !isWorking, !useStaging else { return }
         let tls = LocalTLSManager.shared
-        guard tls.mode == .cloudflareACME, tls.hasACMECert, tls.acmeNeedsRenewalSoon else { return }
+        guard tls.mode == .cloudflareACME, tls.hasProductionACMECert, tls.acmeNeedsRenewalSoon else { return }
         let targetDomain = (!tls.acmeDomain.isEmpty ? tls.acmeDomain : domain).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetDomain.isEmpty, !cleanToken.isEmpty else { return }
@@ -329,7 +329,7 @@ final class CloudflareACMEClient: ObservableObject {
                 throw ACMEClientError.acmeError("下载的证书链内容无效")
             }
 
-            try LocalTLSManager.shared.installACMECertificateChain(pem: pem, domain: cleanDomain)
+            try LocalTLSManager.shared.installACMECertificateChain(pem: pem, domain: cleanDomain, isStaging: effectiveStaging)
             if let z = createdZoneID, let r = createdRecordID {
                 await deleteCloudflareRecordBestEffort(zoneID: z, recordID: r, token: cleanToken)
                 createdRecordID = nil

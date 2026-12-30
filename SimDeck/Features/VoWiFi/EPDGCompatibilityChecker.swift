@@ -150,9 +150,14 @@ enum EPDGCompatibilityChecker {
             (try? await EPDGResolver.resolve(host: fqdn).allAddresses) ?? []
         }
 
-        let aResult = await queryDoH(host: fqdn, type: "A")
-        let aaaaResult = await queryDoH(host: fqdn, type: "AAAA")
-        let systemIPs = await sysTask.value
+        let (aResult, aaaaResult, systemIPs) = await withTaskCancellationHandler {
+            let a = await queryDoH(host: fqdn, type: "A")
+            let aaaa = await queryDoH(host: fqdn, type: "AAAA")
+            let sys = await sysTask.value
+            return (a, aaaa, sys)
+        } onCancel: {
+            sysTask.cancel()
+        }
         let latencyMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
         let sysFake = systemIPs.contains { EPDGResolver.isFakeIP($0) }
 
@@ -184,6 +189,8 @@ enum EPDGCompatibilityChecker {
             verdict = .supported
         } else if hasLoopback {
             verdict = .sinkholed
+        } else if let partialErr = aResult.error ?? aaaaResult.error {
+            verdict = .networkError(partialErr)
         } else if status == 3 || status == 0 {
             verdict = .nxdomain
         } else {
@@ -220,12 +227,18 @@ enum EPDGCompatibilityChecker {
         let expectedType = (type == "AAAA") ? 28 : 1
 
         for ep in endpoints {
+            if Task.isCancelled {
+                return ([], nil, ep.name, "检测已取消")
+            }
             guard let url = URL(string: ep.url) else { continue }
             var req = URLRequest(url: url)
             req.timeoutInterval = 8
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
+                if Task.isCancelled {
+                    return ([], nil, ep.name, "检测已取消")
+                }
                 if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     lastErr = "HTTP \(http.statusCode)"
                     continue
@@ -246,6 +259,9 @@ enum EPDGCompatibilityChecker {
                 }
                 return (ips, status, ep.name, nil)
             } catch {
+                if Task.isCancelled || error is CancellationError {
+                    return ([], nil, ep.name, "检测已取消")
+                }
                 lastErr = error.localizedDescription
             }
         }

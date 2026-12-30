@@ -13,6 +13,7 @@ struct VoWiFiConfigSheet: View {
     @State private var isSyncingPassword = false
     @State private var isTestingSocks5 = false
     @State private var socks5TestResult: String?
+    @State private var socks5TestTask: Task<Void, Never>?
 
     private var matchingPresets: [CarrierVoWiFiPreset] {
         guard let plmn = identity?.plmn, !plmn.isEmpty else { return [] }
@@ -221,19 +222,28 @@ struct VoWiFiConfigSheet: View {
                                 }
                         }
                         Button {
+                            socks5TestTask?.cancel()
                             isTestingSocks5 = true
                             socks5TestResult = nil
+                            let policyKey = voWiFiManager.activePolicyKey
                             let cfg = SOCKS5ProxyConfig(
                                 host: voWiFiManager.socks5ProxyHost,
-                                port: UInt16(voWiFiManager.socks5ProxyPort),
+                                port: UInt16(clamping: voWiFiManager.socks5ProxyPort),
                                 username: voWiFiManager.socks5ProxyUsername,
                                 password: socks5PasswordDraft
                             )
-                            Task {
+                            socks5TestTask = Task {
                                 let res = await SOCKS5UDPClient.testUDPAssociate(proxy: cfg)
                                 await MainActor.run {
+                                    guard !Task.isCancelled, policyKey == voWiFiManager.activePolicyKey else { return }
                                     isTestingSocks5 = false
                                     socks5TestResult = res.summary
+                                    socks5TestTask = nil
+                                    if res.ok {
+                                        SimDeckHaptics.success()
+                                    } else {
+                                        SimDeckHaptics.error()
+                                    }
                                 }
                             }
                         } label: {
@@ -385,9 +395,24 @@ struct VoWiFiConfigSheet: View {
                 syncPasswordForActivePolicy()
             }
             .onChange(of: voWiFiManager.activePolicyKey) { _, _ in
+                socks5TestTask?.cancel()
+                socks5TestTask = nil
+                isTestingSocks5 = false
                 syncPasswordForActivePolicy()
                 socks5TestResult = nil
                 presetAppliedToast = nil
+            }
+            .onChange(of: voWiFiManager.socks5ProxyEnabled) { _, enabled in
+                if !enabled {
+                    socks5TestTask?.cancel()
+                    socks5TestTask = nil
+                    isTestingSocks5 = false
+                }
+            }
+            .onDisappear {
+                socks5TestTask?.cancel()
+                socks5TestTask = nil
+                isTestingSocks5 = false
             }
             .sheet(isPresented: $showEPDGChecker) {
                 EPDGCheckSheet(voWiFiManager: voWiFiManager, activeIdentity: identity)

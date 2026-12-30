@@ -149,4 +149,15 @@ final class BackgroundKeepAlive: @unchecked Sendable {
         isRunning = false
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
+
+    @MainActor
+    static func stopIfAllSubsystemsIdle(voWiFiManager: VoWiFiManager?) {
+        let voActive = voWiFiManager.map { $0.enableBackgroundKeepAlive && ($0.isRunning || $0.isReady || $0.isAutoReconnecting) } ?? false
+        let tgActive = TelegramBotController.shared.isRemoteControlEnabled
+        let patrolActive = ProfilePatrolScheduler.shared.isPatrolling
+        let gwActive = LocalGatewayServer.shared.isToggleOn
+        if !voActive && !tgActive && !patrolActive && !gwActive {
+            BackgroundKeepAlive.shared.stop()
+        }
+    }
 }

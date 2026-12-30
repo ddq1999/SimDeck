@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UIKit
+import UserNotifications
 
 @main
 struct SimDeckApp: App {
@@ -9,8 +10,20 @@ struct SimDeckApp: App {
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @StateObject private var lockWindowController = PrivacyOverlayWindowController()
 
+    init() {
+        UNUserNotificationCenter.current().delegate = SimDeckNotificationDelegate.shared
+    }
+
+    private var shouldSuppressBackgroundObscure: Bool {
+        privacyManager.isAuthenticating || privacyManager.isTransitioningFromAuth
+    }
+
+    private var isBackgroundObscured: Bool {
+        scenePhase != .active && privacyManager.isUnlocked && !shouldSuppressBackgroundObscure
+    }
+
     private var shouldShowLockOverlay: Bool {
-        privacyManager.isAppLockEnabled && (!privacyManager.isUnlocked || (scenePhase != .active && !privacyManager.isAuthenticating))
+        privacyManager.isAppLockEnabled && (!privacyManager.isUnlocked || isBackgroundObscured)
     }
 
     var body: some Scene {
@@ -37,6 +50,7 @@ struct SimDeckApp: App {
                             if newPhase == .background {
                                 privacyManager.lockIfNeeded()
                             } else if newPhase == .active {
+                                privacyManager.clearAuthTransition()
                                 LocalGatewayServer.shared.refreshLocalAddresses()
                                 Task {
                                     await CloudflareACMEClient.shared.checkAndAutoRenewIfNeeded()
@@ -56,9 +70,17 @@ struct SimDeckApp: App {
                         .onChange(of: privacyManager.isAuthenticating) { _, _ in
                             syncLockWindow()
                         }
-                        .task {
+                        .onChange(of: privacyManager.isTransitioningFromAuth) { _, _ in
                             syncLockWindow()
-                            await privacyManager.authenticateIfNeededForCurrentLockCycle()
+                        }
+                        .task {
+                            SimDeckNotificationDelegate.shared.onSelectIncomingCall = { [weak appContainer = container] in
+                                appContainer?.selectedTab = .phone
+                            }
+                            syncLockWindow()
+                            if scenePhase == .active {
+                                await privacyManager.authenticateIfNeededForCurrentLockCycle()
+                            }
                         }
                 } else {
                     PersistenceErrorView(
@@ -74,8 +96,53 @@ struct SimDeckApp: App {
         lockWindowController.update(
             visible: shouldShowLockOverlay,
             privacyManager: privacyManager,
-            isBackgroundObscured: scenePhase != .active && privacyManager.isUnlocked
+            isBackgroundObscured: isBackgroundObscured
         )
+    }
+}
+
+/// Ensures local SMS and keep-alive reminder notifications present banners & sound in the foreground,
+/// while avoiding duplicate incoming-call sound and suppressing redundant incoming-call banners when
+/// the in-app incoming call UI is already unobscured.
+private final class SimDeckNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = SimDeckNotificationDelegate()
+    @MainActor var onSelectIncomingCall: (@MainActor () -> Void)?
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        guard notification.request.identifier == "simdeck.incoming_call" else {
+            return [.banner, .list, .sound]
+        }
+        return await MainActor.run { () -> UNNotificationPresentationOptions in
+            let privacy = PrivacyManager.shared
+            if privacy.isAppLockEnabled && !privacy.isUnlocked {
+                return [.banner, .list]
+            }
+            let hasModalPresentation = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+                .flatMap(\.windows)
+                .contains { !$0.isHidden && $0.rootViewController?.presentedViewController != nil }
+            if hasModalPresentation {
+                return [.banner, .list]
+            }
+            return []
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if response.notification.request.identifier == "simdeck.incoming_call" {
+            Task { @MainActor in
+                SimDeckNotificationDelegate.shared.onSelectIncomingCall?()
+            }
+        }
+        completionHandler()
     }
 }
 
@@ -105,9 +172,12 @@ private final class PrivacyOverlayWindowController: ObservableObject {
             host.rootView = overlayView
             if win.isHidden {
                 win.isHidden = false
-                if !isBackgroundObscured {
-                    win.makeKeyAndVisible()
-                }
+            }
+            if let scene = win.windowScene {
+                scene.windows.forEach { if $0 !== win { $0.endEditing(true) } }
+            }
+            if !isBackgroundObscured && !win.isKeyWindow {
+                win.makeKeyAndVisible()
             }
             return
         }
@@ -118,6 +188,8 @@ private final class PrivacyOverlayWindowController: ObservableObject {
             ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             return
         }
+
+        scene.windows.forEach { $0.endEditing(true) }
 
         let host = UIHostingController(rootView: overlayView)
         host.view.backgroundColor = .clear

@@ -283,18 +283,12 @@ enum SimDeckBackupManager {
             throw BackupError.unsupportedSchema(snapshot.schemaVersion)
         }
 
-        // Use main modelContext directly when clean so @Query updates immediately (with rollback on error);
-        // fall back to an isolated context if mainContext has pending unsaved edits.
-        let useIsolated = modelContext.hasChanges
-        let importContext: ModelContext
-        if useIsolated {
-            let isolated = ModelContext(modelContext.container)
-            isolated.autosaveEnabled = false
-            importContext = isolated
-        } else {
-            importContext = modelContext
+        // Flush any pending unsaved main-context edits/deletes first, then import directly
+        // in modelContext (with rollback on error) so @Query updates immediately without split-context races.
+        if modelContext.hasChanges {
+            try modelContext.save()
         }
-        let fetchedExisting = try importContext.fetch(FetchDescriptor<SimCardRecord>())
+        let fetchedExisting = try modelContext.fetch(FetchDescriptor<SimCardRecord>())
 
         var addedCards = 0
         var updatedCards = 0
@@ -306,7 +300,7 @@ enum SimDeckBackupManager {
         )
         var cardsByICCID: [String: SimCardRecord] = [:]
         for card in fetchedExisting {
-            let clean = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = card.iccid.filter(\.isNumber)
             if !clean.isEmpty, cardsByICCID[clean] == nil {
                 cardsByICCID[clean] = card
             }
@@ -314,78 +308,78 @@ enum SimDeckBackupManager {
 
         var cardsToRemind: [SimCardRecord] = []
 
-        for dto in snapshot.cards {
-            let cleanICCID = dto.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matched = cardsByID[dto.id] ?? (cleanICCID.isEmpty ? nil : cardsByICCID[cleanICCID])
-
-            let target: SimCardRecord
-            if let existing = matched {
-                existing.nickname = dto.nickname
-                existing.iccid = dto.iccid
-                existing.carrier = dto.carrier
-                existing.countryCode = dto.countryCode
-                existing.phoneNumber = dto.phoneNumber
-                existing.kindRaw = dto.kindRaw
-                existing.expiryDate = dto.expiryDate
-                existing.renewalCycleDays = dto.renewalCycleDays
-                existing.autoRenewReminderEnabled = dto.autoRenewReminderEnabled
-                existing.reminderLeadDays = dto.reminderLeadDays
-                existing.notes = dto.notes
-                target = existing
-                updatedCards += 1
-            } else {
-                let newCard = SimCardRecord(
-                    id: dto.id,
-                    nickname: dto.nickname,
-                    iccid: dto.iccid,
-                    carrier: dto.carrier,
-                    countryCode: dto.countryCode,
-                    phoneNumber: dto.phoneNumber,
-                    kind: SimCardKind(rawValue: dto.kindRaw) ?? .eSIM,
-                    expiryDate: dto.expiryDate,
-                    renewalCycleDays: dto.renewalCycleDays,
-                    autoRenewReminderEnabled: dto.autoRenewReminderEnabled,
-                    reminderLeadDays: dto.reminderLeadDays,
-                    notes: dto.notes,
-                    createdAt: dto.createdAt
-                )
-                importContext.insert(newCard)
-                cardsByID[newCard.id] = newCard
-                if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
-                    cardsByICCID[cleanICCID] = newCard
-                }
-                target = newCard
-                addedCards += 1
-            }
-
-            idMap[dto.id] = target.id
-            if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
-                cardsByICCID[cleanICCID] = target
-            }
-
-            var existingBillIDs = Set(target.bills.map(\.id))
-            for b in dto.bills where !existingBillIDs.contains(b.id) {
-                existingBillIDs.insert(b.id)
-                let bill = CardBillRecord(
-                    id: b.id,
-                    title: b.title,
-                    amount: b.amount,
-                    currency: b.currency,
-                    date: b.date,
-                    notes: b.notes,
-                    card: target
-                )
-                importContext.insert(bill)
-                addedBills += 1
-            }
-            cardsToRemind.append(target)
-        }
-
-        // Persist SwiftData atomically BEFORE touching UserDefaults/Keychain or scheduling notifications
         do {
-            try importContext.save()
+            for dto in snapshot.cards {
+                let cleanICCID = dto.iccid.filter(\.isNumber)
+                let matched = cardsByID[dto.id] ?? (cleanICCID.isEmpty ? nil : cardsByICCID[cleanICCID])
+
+                let target: SimCardRecord
+                if let existing = matched {
+                    existing.nickname = dto.nickname
+                    existing.iccid = dto.iccid
+                    existing.carrier = dto.carrier
+                    existing.countryCode = dto.countryCode
+                    existing.phoneNumber = dto.phoneNumber
+                    existing.kindRaw = dto.kindRaw
+                    existing.expiryDate = dto.expiryDate
+                    existing.renewalCycleDays = dto.renewalCycleDays
+                    existing.autoRenewReminderEnabled = dto.autoRenewReminderEnabled
+                    existing.reminderLeadDays = dto.reminderLeadDays
+                    existing.notes = dto.notes
+                    target = existing
+                    updatedCards += 1
+                } else {
+                    let newCard = SimCardRecord(
+                        id: dto.id,
+                        nickname: dto.nickname,
+                        iccid: dto.iccid,
+                        carrier: dto.carrier,
+                        countryCode: dto.countryCode,
+                        phoneNumber: dto.phoneNumber,
+                        kind: SimCardKind(rawValue: dto.kindRaw) ?? .eSIM,
+                        expiryDate: dto.expiryDate,
+                        renewalCycleDays: dto.renewalCycleDays,
+                        autoRenewReminderEnabled: dto.autoRenewReminderEnabled,
+                        reminderLeadDays: dto.reminderLeadDays,
+                        notes: dto.notes,
+                        createdAt: dto.createdAt
+                    )
+                    modelContext.insert(newCard)
+                    cardsByID[newCard.id] = newCard
+                    if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
+                        cardsByICCID[cleanICCID] = newCard
+                    }
+                    target = newCard
+                    addedCards += 1
+                }
+
+                idMap[dto.id] = target.id
+                if !cleanICCID.isEmpty, cardsByICCID[cleanICCID] == nil {
+                    cardsByICCID[cleanICCID] = target
+                }
+
+                var existingBillIDs = Set(target.bills.map(\.id))
+                for b in dto.bills where !existingBillIDs.contains(b.id) {
+                    existingBillIDs.insert(b.id)
+                    let bill = CardBillRecord(
+                        id: b.id,
+                        title: b.title,
+                        amount: b.amount,
+                        currency: b.currency,
+                        date: b.date,
+                        notes: b.notes,
+                        card: target
+                    )
+                    modelContext.insert(bill)
+                    addedBills += 1
+                }
+                cardsToRemind.append(target)
+            }
+
+            // Persist SwiftData atomically BEFORE touching UserDefaults/Keychain or scheduling notifications
+            try modelContext.save()
         } catch {
-            importContext.rollback()
+            modelContext.rollback()
             throw error
         }
 
@@ -466,7 +460,7 @@ struct SimDeckBackupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var container: AppContainer
-    let cards: [SimCardRecord]
+    @Query(sort: \SimCardRecord.expiryDate) private var cards: [SimCardRecord]
 
     @State private var exportDoc: SimDeckBackupDocument?
     @State private var showExporter = false
@@ -663,62 +657,74 @@ struct SimDeckBackupSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .fileExporter(
-                isPresented: $showExporter,
-                document: exportDoc,
-                contentType: .json,
-                defaultFilename: encryptExport
-                    ? "SimDeck-Backup-Encrypted-\(Self.dateStamp()).json"
-                    : "SimDeck-Backup-\(Self.dateStamp()).json"
-            ) { result in
-                switch result {
-                case .success:
-                    isError = false
-                    statusMessage = encryptExport ? "✅ 加密备份已导出成功" : "✅ 备份已导出成功"
-                    exportPassword = ""
-                    exportPasswordConfirm = ""
-                case .failure(let err):
-                    isError = true
-                    statusMessage = "导出取消或失败：\(err.localizedDescription)"
-                }
-            }
-            .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: [.json],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first, !isImporting else { return }
-                    isImporting = true
-                    Task {
-                        do {
-                            let data: Data = try await Task.detached(priority: .userInitiated) {
-                                let scoped = url.startAccessingSecurityScopedResource()
-                                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                                return try Data(contentsOf: url)
-                            }.value
-                            if SimDeckBackupManager.isEncryptedBackup(data) {
-                                pendingEncryptedData = data
-                                importPassword = ""
-                                importPasswordError = nil
-                                isError = false
-                                statusMessage = "🔒 已读取加密备份文件，请在上方输入密码后点击「解密并恢复」"
-                                isImporting = false
-                                return
-                            }
-                            try await performImport(plainData: data)
-                            isImporting = false
-                        } catch {
+            .background {
+                Color.clear
+                    .fileExporter(
+                        isPresented: $showExporter,
+                        document: exportDoc,
+                        contentType: .json,
+                        defaultFilename: encryptExport
+                            ? "SimDeck-Backup-Encrypted-\(Self.dateStamp()).json"
+                            : "SimDeck-Backup-\(Self.dateStamp()).json"
+                    ) { result in
+                        switch result {
+                        case .success:
+                            isError = false
+                            statusMessage = encryptExport ? "✅ 加密备份已导出成功" : "✅ 备份已导出成功"
+                            exportPassword = ""
+                            exportPasswordConfirm = ""
+                        case .failure(let err):
                             isError = true
-                            statusMessage = "恢复失败：\(error.localizedDescription)"
-                            isImporting = false
+                            statusMessage = "导出取消或失败：\(err.localizedDescription)"
                         }
                     }
-                case .failure(let err):
-                    isError = true
-                    statusMessage = "读取文件失败：\(err.localizedDescription)"
-                }
+            }
+            .background {
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showImporter,
+                        allowedContentTypes: [.json],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        switch result {
+                        case .success(let urls):
+                            guard let url = urls.first, !isImporting else { return }
+                            pendingEncryptedData = nil
+                            importPassword = ""
+                            importPasswordError = nil
+                            isImporting = true
+                            Task {
+                                do {
+                                    let data: Data = try await Task.detached(priority: .userInitiated) {
+                                        let scoped = url.startAccessingSecurityScopedResource()
+                                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                        return try Data(contentsOf: url)
+                                    }.value
+                                    if SimDeckBackupManager.isEncryptedBackup(data) {
+                                        pendingEncryptedData = data
+                                        importPassword = ""
+                                        importPasswordError = nil
+                                        isError = false
+                                        statusMessage = "🔒 已读取加密备份文件，请在上方输入密码后点击「解密并恢复」"
+                                        isImporting = false
+                                        return
+                                    }
+                                    try await performImport(plainData: data)
+                                    pendingEncryptedData = nil
+                                    importPassword = ""
+                                    importPasswordError = nil
+                                    isImporting = false
+                                } catch {
+                                    isError = true
+                                    statusMessage = "恢复失败：\(error.localizedDescription)"
+                                    isImporting = false
+                                }
+                            }
+                        case .failure(let err):
+                            isError = true
+                            statusMessage = "读取文件失败：\(err.localizedDescription)"
+                        }
+                    }
             }
         }
     }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MessagesView: View {
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
@@ -24,6 +25,10 @@ struct MessagesView: View {
 
     private var isVoWiFiReady: Bool {
         voWiFiManager.imsRegistration != nil
+    }
+
+    private var canMarkMessagesRead: Bool {
+        scenePhase == .active && (!privacyManager.isAppLockEnabled || privacyManager.isUnlocked)
     }
 
     private var filteredConversations: [SMSConversation] {
@@ -57,10 +62,13 @@ struct MessagesView: View {
                                     color: isVoWiFiReady ? .green : .secondary
                                 )
                             }
+                            let displaySelfPhone = privacyManager.isPrivacyMaskEnabled
+                                ? CountryCardTheme.maskPhoneNumber(voWiFiManager.currentPhoneNumber)
+                                : voWiFiManager.currentPhoneNumber
                             Text(isVoWiFiReady
                                  ? (voWiFiManager.currentPhoneNumber.isEmpty
                                     ? "已开启 \(max(10, voWiFiManager.keepaliveSeconds))s 保活与 SMS over IP 监听"
-                                    : "当前监听：\(voWiFiManager.currentPhoneNumber)（\(max(10, voWiFiManager.keepaliveSeconds))s 保活）")
+                                    : "当前监听：\(displaySelfPhone)（\(max(10, voWiFiManager.keepaliveSeconds))s 保活）")
                                  : "请先在「读卡器」页开启 Wi-Fi 通话开关")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -103,14 +111,26 @@ struct MessagesView: View {
             .searchable(text: $searchText, prompt: "搜索号码、内容或运营商标记")
             .onAppear {
                 isMessagesVisible = true
-                smsStore.markAllRead()
+                if canMarkMessagesRead {
+                    smsStore.markAllRead()
+                }
                 consumePendingRecipient()
             }
             .onDisappear {
                 isMessagesVisible = false
             }
+            .onChange(of: scenePhase) { _, _ in
+                if isMessagesVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
+                    smsStore.markAllRead()
+                }
+            }
+            .onChange(of: privacyManager.isUnlocked) { _, _ in
+                if isMessagesVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
+                    smsStore.markAllRead()
+                }
+            }
             .onChange(of: smsStore.unreadCount) { _, newCount in
-                if isMessagesVisible && newCount > 0 {
+                if isMessagesVisible && canMarkMessagesRead && newCount > 0 {
                     smsStore.markAllRead()
                 }
             }
@@ -244,6 +264,26 @@ struct MessagesView: View {
             plmn: conv.plmn,
             fallbackDisplay: conv.recipientDisplay
         )
+        let maskedConvRecipient = (privacyManager.isPrivacyMaskEnabled && !conv.recipient.isEmpty)
+            ? CountryCardTheme.maskPhoneNumber(conv.recipient)
+            : conv.recipient
+        let fallbackConvDisplay = privacyManager.isPrivacyMaskEnabled
+            ? SMSMessage(
+                peer: conv.peer,
+                body: "",
+                direction: .incoming,
+                status: "",
+                plmn: conv.plmn,
+                recipient: maskedConvRecipient
+            ).recipientDisplay
+            : conv.recipientDisplay
+        let displayLineBadge = privacyManager.isPrivacyMaskEnabled
+            ? metadataStore.lineBadge(
+                forPhoneNumber: conv.recipient,
+                plmn: conv.plmn,
+                fallbackDisplay: fallbackConvDisplay
+            )
+            : lineBadge
         let savedFlag = metadataStore.metadata(matchingPhoneNumber: conv.recipient)?.flag ?? ""
         let avatarFlag = savedFlag.isEmpty ? SMSMessage.flagFor(plmn: conv.plmn, number: conv.recipient) : savedFlag
         let contactName = privacyManager.isPrivacyMaskEnabled ? nil : contacts.displayName(forPhoneNumber: conv.peer)
@@ -279,8 +319,8 @@ struct MessagesView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if !lineBadge.isEmpty {
-                        Text(lineBadge)
+                    if !displayLineBadge.isEmpty {
+                        Text(displayLineBadge)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.blue)
                             .lineLimit(1)
@@ -362,16 +402,32 @@ struct MessagesView: View {
 
     @ViewBuilder
     private func quickReplySheet(for conv: SMSConversation) -> some View {
+        let activeFallback = privacyManager.isPrivacyMaskEnabled
+            ? CountryCardTheme.maskPhoneNumber(voWiFiManager.currentPhoneNumber)
+            : voWiFiManager.currentPhoneNumber
         let activeLineBadge = metadataStore.lineBadge(
             forPhoneNumber: voWiFiManager.currentPhoneNumber,
             plmn: voWiFiManager.currentPLMN,
-            fallbackDisplay: voWiFiManager.currentPhoneNumber
+            fallbackDisplay: activeFallback
         )
+        let origFallback = privacyManager.isPrivacyMaskEnabled
+            ? SMSMessage(
+                peer: conv.peer,
+                body: "",
+                direction: .incoming,
+                status: "",
+                plmn: conv.plmn,
+                recipient: conv.recipient.isEmpty ? "" : CountryCardTheme.maskPhoneNumber(conv.recipient)
+            ).recipientDisplay
+            : conv.recipientDisplay
         let origLineBadge = metadataStore.lineBadge(
             forPhoneNumber: conv.recipient,
             plmn: conv.plmn,
-            fallbackDisplay: conv.recipientDisplay
+            fallbackDisplay: origFallback
         )
+        let quickReplyPeerDisplay = privacyManager.isPrivacyMaskEnabled
+            ? CountryCardTheme.maskPhoneNumber(conv.peer)
+            : conv.peer
         let lineMismatched = Self.isLineMismatched(
             convRecipient: conv.recipient,
             convPLMN: conv.plmn,
@@ -381,7 +437,7 @@ struct MessagesView: View {
         NavigationStack {
             Form {
                 Section("快捷回复") {
-                    LabeledContent("收件人", value: conv.peer)
+                    LabeledContent("收件人", value: quickReplyPeerDisplay)
                     if !activeLineBadge.isEmpty {
                         LabeledContent("当前发信线路", value: activeLineBadge)
                     } else if !origLineBadge.isEmpty {
@@ -474,20 +530,81 @@ struct MessagesView: View {
 
 private struct SMSThreadView: View {
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.scenePhase) private var scenePhase
     let peer: String
-    let recipient: String
-    let plmn: String
-    let recipientDisplay: String
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var privacyManager = PrivacyManager.shared
     @ObservedObject private var contacts = ContactLookupStore.shared
+    @State private var currentRecipient: String
+    @State private var currentPLMN: String
+    @State private var switchedLineTarget: (recipient: String, plmn: String)?
     @State private var replyText = ""
     @State private var isThreadVisible = false
+    private let initialRecipientDisplay: String
+
+    private var canMarkMessagesRead: Bool {
+        scenePhase == .active && (!privacyManager.isAppLockEnabled || privacyManager.isUnlocked)
+    }
+
+    init(
+        peer: String,
+        recipient: String,
+        plmn: String,
+        recipientDisplay: String,
+        voWiFiManager: VoWiFiManager,
+        smsStore: SMSStore
+    ) {
+        self.peer = peer
+        self._currentRecipient = State(initialValue: recipient)
+        self._currentPLMN = State(initialValue: plmn)
+        self.initialRecipientDisplay = recipientDisplay
+        self.voWiFiManager = voWiFiManager
+        self.smsStore = smsStore
+    }
+
+    private var activeRecipientDisplay: String {
+        let maskedRecipient = (privacyManager.isPrivacyMaskEnabled && !currentRecipient.isEmpty)
+            ? CountryCardTheme.maskPhoneNumber(currentRecipient)
+            : currentRecipient
+        let fallback = SMSMessage(
+            peer: peer,
+            body: "",
+            direction: .incoming,
+            status: "",
+            plmn: currentPLMN,
+            recipient: maskedRecipient
+        ).recipientDisplay
+        let badge = metadataStore.lineBadge(
+            forPhoneNumber: currentRecipient,
+            plmn: currentPLMN,
+            fallbackDisplay: fallback
+        )
+        if !badge.isEmpty { return badge }
+        return (privacyManager.isPrivacyMaskEnabled && !initialRecipientDisplay.isEmpty)
+            ? CountryCardTheme.maskPhoneNumber(initialRecipientDisplay)
+            : initialRecipientDisplay
+    }
+
+    private var switchedLineNotice: String? {
+        guard let target = switchedLineTarget else { return nil }
+        let displayRecipient = (privacyManager.isPrivacyMaskEnabled && !target.recipient.isEmpty)
+            ? CountryCardTheme.maskPhoneNumber(target.recipient)
+            : target.recipient
+        let fallback = displayRecipient.isEmpty
+            ? (target.plmn.isEmpty ? "当前在线卡" : "PLMN \(target.plmn)")
+            : displayRecipient
+        let lineLabel = metadataStore.lineBadge(
+            forPhoneNumber: target.recipient,
+            plmn: target.plmn,
+            fallbackDisplay: fallback
+        )
+        return "已切换至当前发信线路：\(lineLabel.isEmpty ? "当前在线卡" : lineLabel)"
+    }
 
     private var threadMessages: [SMSMessage] {
-        let targetKey = recipient.isEmpty ? plmn : recipient
+        let targetKey = currentRecipient.isEmpty ? currentPLMN : currentRecipient
         return smsStore.messages
             .filter { msg in
                 let msgKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
@@ -498,11 +615,11 @@ private struct SMSThreadView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !recipientDisplay.isEmpty {
+            if !activeRecipientDisplay.isEmpty {
                 HStack {
                     Image(systemName: "simcard")
                         .font(.caption)
-                    Text("接收/发送号码：\(recipientDisplay)")
+                    Text("接收/发送号码：\(activeRecipientDisplay)")
                         .font(.caption.weight(.medium))
                     Spacer()
                 }
@@ -510,6 +627,19 @@ private struct SMSThreadView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 6)
                 .background(Color.blue.opacity(0.08))
+            }
+            if let notice = switchedLineNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.caption2)
+                    Text(notice)
+                        .font(.caption2)
+                    Spacer()
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemBackground))
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -558,9 +688,9 @@ private struct SMSThreadView: View {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
-                .onChange(of: threadMessages.count) { _, _ in
-                    if let last = threadMessages.last {
-                        withAnimation(SimDeckMotion.outExpo) { proxy.scrollTo(last.id, anchor: .bottom) }
+                .onChange(of: threadMessages.last?.id) { _, newLastID in
+                    if let newLastID {
+                        withAnimation(SimDeckMotion.outExpo) { proxy.scrollTo(newLastID, anchor: .bottom) }
                     }
                 }
             }
@@ -587,15 +717,18 @@ private struct SMSThreadView: View {
                 }
                 .buttonStyle(.plain)
             } else if MessagesView.isLineMismatched(
-                convRecipient: recipient,
-                convPLMN: plmn,
+                convRecipient: currentRecipient,
+                convPLMN: currentPLMN,
                 activePhone: voWiFiManager.currentPhoneNumber,
                 activePLMN: voWiFiManager.currentPLMN
             ) {
+                let activePhoneDisplay = privacyManager.isPrivacyMaskEnabled
+                    ? CountryCardTheme.maskPhoneNumber(voWiFiManager.currentPhoneNumber)
+                    : voWiFiManager.currentPhoneNumber
                 let activeLine = metadataStore.lineBadge(
                     forPhoneNumber: voWiFiManager.currentPhoneNumber,
                     plmn: voWiFiManager.currentPLMN,
-                    fallbackDisplay: voWiFiManager.currentPhoneNumber
+                    fallbackDisplay: activePhoneDisplay
                 )
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -618,6 +751,15 @@ private struct SMSThreadView: View {
                     SimDeckHaptics.light()
                     let text = replyText
                     replyText = ""
+                    let sendRecipient = voWiFiManager.currentPhoneNumber
+                    let sendPLMN = voWiFiManager.currentPLMN
+                    let currentKey = currentRecipient.isEmpty ? currentPLMN : currentRecipient
+                    let sendKey = sendRecipient.isEmpty ? sendPLMN : sendRecipient
+                    if sendKey != currentKey {
+                        currentRecipient = sendRecipient
+                        currentPLMN = sendPLMN
+                        switchedLineTarget = (recipient: sendRecipient, plmn: sendPLMN)
+                    }
                     Task {
                         await voWiFiManager.sendSMS(to: peer, text: text)
                     }
@@ -654,13 +796,25 @@ private struct SMSThreadView: View {
         }
         .onAppear {
             isThreadVisible = true
-            smsStore.markAllRead()
+            if canMarkMessagesRead {
+                smsStore.markAllRead()
+            }
         }
         .onDisappear {
             isThreadVisible = false
         }
+        .onChange(of: scenePhase) { _, _ in
+            if isThreadVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
+                smsStore.markAllRead()
+            }
+        }
+        .onChange(of: privacyManager.isUnlocked) { _, _ in
+            if isThreadVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
+                smsStore.markAllRead()
+            }
+        }
         .onChange(of: smsStore.unreadCount) { _, newCount in
-            if isThreadVisible && newCount > 0 {
+            if isThreadVisible && canMarkMessagesRead && newCount > 0 {
                 smsStore.markAllRead()
             }
         }

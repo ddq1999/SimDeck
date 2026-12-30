@@ -485,6 +485,8 @@ private struct CallRecordingDetailSheet: View {
     @State private var progressTimer: Timer?
     @State private var isTranscribing = false
     @State private var isTranslating = false
+    @State private var transcribeTask: Task<Void, Never>?
+    @State private var translateTask: Task<Void, Never>?
     @State private var statusMessage: String?
     @State private var showSystemTranslation = false
 
@@ -614,10 +616,15 @@ private struct CallRecordingDetailSheet: View {
             }
             .onDisappear {
                 stopPlayback()
+                transcribeTask?.cancel()
+                transcribeTask = nil
+                translateTask?.cancel()
+                translateTask = nil
             }
             .onReceive(NotificationCenter.default.publisher(for: .simDeckVoiceCallBecameActive)) { _ in
-                if isPlaying {
-                    stopPlayback()
+                let hadPlayer = isPlaying || audioPlayer != nil
+                stopPlayback()
+                if hadPlayer {
                     statusMessage = "检测到 VoWiFi 通话已激活，已自动停止录音播放。"
                 }
             }
@@ -644,12 +651,16 @@ private struct CallRecordingDetailSheet: View {
             return
         }
         do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
             if audioPlayer == nil {
-                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try AVAudioSession.sharedInstance().setActive(true)
                 audioPlayer = try AVAudioPlayer(contentsOf: fileURL)
             }
-            audioPlayer?.play()
+            guard let player = audioPlayer, player.play() else {
+                stopPlayback()
+                statusMessage = "播放失败：音频会话暂时不可用"
+                return
+            }
             isPlaying = true
             progressTimer?.invalidate()
             progressTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
@@ -662,6 +673,7 @@ private struct CallRecordingDetailSheet: View {
                 }
             }
         } catch {
+            stopPlayback()
             statusMessage = "播放失败：\(error.localizedDescription)"
         }
     }
@@ -672,33 +684,56 @@ private struct CallRecordingDetailSheet: View {
         audioPlayer?.stop()
         audioPlayer = nil
         isPlaying = false
+        playbackTime = 0
     }
 
     private func runTranscribe() {
+        transcribeTask?.cancel()
         isTranscribing = true
         statusMessage = nil
-        Task {
+        let targetID = liveItem.id
+        let url = fileURL
+        let locale = translator.sourceLocaleID
+        transcribeTask = Task {
+            defer {
+                isTranscribing = false
+                transcribeTask = nil
+            }
             do {
-                let text = try await translator.transcribeFile(url: fileURL, localeID: translator.sourceLocaleID)
-                recorder.updateText(id: liveItem.id, transcript: text)
+                let text = try await translator.transcribeFile(url: url, localeID: locale)
+                guard !Task.isCancelled else { return }
+                recorder.updateText(id: targetID, transcript: text)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 statusMessage = "转写失败：\(error.localizedDescription)"
             }
-            isTranscribing = false
         }
     }
 
     private func runAPITranslate() {
+        translateTask?.cancel()
         isTranslating = true
         statusMessage = nil
-        Task {
+        let targetID = liveItem.id
+        let textToTranslate = liveItem.transcript
+        let targetLang = translator.targetLanguage
+        translateTask = Task {
+            defer {
+                isTranslating = false
+                translateTask = nil
+            }
             do {
-                let out = try await translator.translateText(liveItem.transcript, targetLanguage: translator.targetLanguage)
-                recorder.updateText(id: liveItem.id, translation: out)
+                let out = try await translator.translateText(textToTranslate, targetLanguage: targetLang)
+                guard !Task.isCancelled else { return }
+                recorder.updateText(id: targetID, translation: out)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 statusMessage = "翻译失败：\(error.localizedDescription)"
             }
-            isTranslating = false
         }
     }
 

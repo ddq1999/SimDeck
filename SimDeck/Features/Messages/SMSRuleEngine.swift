@@ -86,7 +86,7 @@ struct SMSAutomationRule: Identifiable, Codable, Equatable {
             .components(separatedBy: CharacterSet(charactersIn: "|,，"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        if tokens.isEmpty { return true }
+        if tokens.isEmpty { return false }
         return tokens.contains { text.localizedCaseInsensitiveContains($0) }
     }
 }
@@ -165,6 +165,20 @@ final class SMSRuleEngine: ObservableObject {
         rules.removeAll { $0.id == id }
         keychain.delete(for: "rule.webhook.\(id.uuidString)")
         save()
+    }
+
+    func pruneDeletedBotID(_ botID: UUID) {
+        var changed = false
+        for idx in rules.indices {
+            let before = rules[idx].targetBotIDs.count
+            rules[idx].targetBotIDs.removeAll { $0 == botID }
+            if rules[idx].targetBotIDs.count != before {
+                changed = true
+            }
+        }
+        if changed {
+            save()
+        }
     }
 
     func evaluate(message: SMSMessage) -> SMSRuleEvaluation {
@@ -441,6 +455,18 @@ private struct SMSRuleEditorSheet: View {
     @State private var autoReplyText = ""
     @State private var markAsRead = false
 
+    private var validSelectedBotIDs: Set<UUID> {
+        let existingIDs = Set(forwarder.telegramBots.map(\.id))
+        return selectedBotIDs.intersection(existingIDs)
+    }
+
+    private func hasNonEmptyKeywordTokens(_ pattern: String) -> Bool {
+        pattern
+            .components(separatedBy: CharacterSet(charactersIn: "|,，"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .contains { !$0.isEmpty }
+    }
+
     private var validationError: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "请填写规则名称"
@@ -458,10 +484,17 @@ private struct SMSRuleEditorSheet: View {
             if !bp.isEmpty && (try? NSRegularExpression(pattern: bp)) == nil {
                 return "正文正则表达式语法无效"
             }
+        } else {
+            if !sp.isEmpty && !hasNonEmptyKeywordTokens(sp) {
+                return "发件人关键词不能仅包含分隔符"
+            }
+            if !bp.isEmpty && !hasNonEmptyKeywordTokens(bp) {
+                return "正文关键词不能仅包含分隔符"
+            }
         }
         switch actionType {
         case .routeToBots:
-            if selectedBotIDs.isEmpty {
+            if validSelectedBotIDs.isEmpty {
                 return "请至少选择一个定向转发的 Telegram Bot"
             }
         case .customWebhook:
@@ -573,7 +606,8 @@ private struct SMSRuleEditorSheet: View {
                     lineFilter = r.lineFilter
                     useRegex = r.useRegex
                     actionType = r.actionType
-                    selectedBotIDs = Set(r.targetBotIDs)
+                    let existingIDs = Set(forwarder.telegramBots.map(\.id))
+                    selectedBotIDs = Set(r.targetBotIDs).intersection(existingIDs)
                     autoReplyText = r.autoReplyText
                     markAsRead = r.markAsRead
                     webhookURL = engine.webhookURL(for: r.id)
@@ -594,7 +628,7 @@ private struct SMSRuleEditorSheet: View {
                             useRegex: useRegex,
                             lineFilter: lineFilter.trimmingCharacters(in: .whitespacesAndNewlines),
                             actionType: actionType,
-                            targetBotIDs: Array(selectedBotIDs),
+                            targetBotIDs: Array(validSelectedBotIDs),
                             autoReplyText: autoReplyText,
                             markAsRead: markAsRead
                         )

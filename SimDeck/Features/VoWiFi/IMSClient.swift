@@ -192,6 +192,8 @@ final class IMSClient: @unchecked Sendable {
     private var activeCallDTMFRate: Int = 8000
     private var activeCallEarlyMediaStarted: Bool = false
     private var activeCallMediaKey: String = ""
+    private var cancelledCallIDs: Set<String> = []
+    private var cancelledCallContexts: [String: (remoteTarget: String, fromHdr: String, cseq: Int, route: String?, branch: String)] = [:]
     private var rtpTxCount: Int = 0
     private var rtpRxCount: Int = 0
 
@@ -1066,6 +1068,10 @@ final class IMSClient: @unchecked Sendable {
         self.onIncomingSMS = nil
         self.onCallStateChanged = nil
         clearCallState()
+        withCallLock {
+            cancelledCallIDs.removeAll()
+            cancelledCallContexts.removeAll()
+        }
         session.setIncomingESPHandler(nil)
         concatAssembler.clear()
         rxStateLock.lock()
@@ -1362,10 +1368,29 @@ final class IMSClient: @unchecked Sendable {
             lines.append("Content-Length: 0")
             lines.append("")
             lines.append("")
+            // Track cancelled Call-ID separately so activeCallID clears immediately (new incoming calls
+            // won't be rejected with 486 Busy Here) while 487 Request Terminated is cleanly ACKed.
+            withCallLock {
+                cancelledCallIDs.insert(callIDVal)
+                cancelledCallContexts[callIDVal] = (
+                    remoteTarget: remoteTarget,
+                    fromHdr: fromHdr,
+                    cseq: origCSeq,
+                    route: recRoute,
+                    branch: branch
+                )
+            }
+            clearCallState()
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard let self else { return }
+                self.withCallLock {
+                    self.cancelledCallIDs.remove(callIDVal)
+                    self.cancelledCallContexts.removeValue(forKey: callIDVal)
+                }
+            }
             try? await sendSIPDatagram(Data(lines.joined(separator: "\r\n").utf8), label: "SIP CANCEL")
             log("📞 已发送 CANCEL 取消呼叫")
-            // Keep dialog briefly to ACK the expected 487 Request Terminated (prevents 3x SBC retransmits)
-            clearCallState(keepFor487: true)
             cb?(.ended("已挂断"))
             return
         }
@@ -1374,24 +1399,21 @@ final class IMSClient: @unchecked Sendable {
         cb?(.ended("已挂断"))
     }
 
-    private func clearCallState(keepFor487: Bool = false) {
+    private func clearCallState() {
         rtpEngine.stop()
-        let stats: (tx: Int, rx: Int, hadCall: Bool, cancelledID: String?) = withCallLock {
+        let stats: (tx: Int, rx: Int, hadCall: Bool) = withCallLock {
             let had = (activeCallID != nil)
             let tx = rtpTxCount
             let rx = rtpRxCount
-            let cancelledID = keepFor487 ? activeCallID : nil
             rtpTxCount = 0
             rtpRxCount = 0
-            if !keepFor487 {
-                activeCallID = nil
-                activeCallFromTag = ""
-                activeCallToTag = nil
-                activeCallFromHeader = ""
-                activeCallToHeader = ""
-                activeCallRemoteTarget = ""
-                activeCallRecordRoute = nil
-            }
+            activeCallID = nil
+            activeCallFromTag = ""
+            activeCallToTag = nil
+            activeCallFromHeader = ""
+            activeCallToHeader = ""
+            activeCallRemoteTarget = ""
+            activeCallRecordRoute = nil
             activeCallRemoteIP = ""
             activeCallRemoteRTPPort = 0
             activeCallLocalRTPPort = 0
@@ -1401,21 +1423,10 @@ final class IMSClient: @unchecked Sendable {
             activeCallMediaKey = ""
             activeIncomingInviteHeaders = nil
             activeCallAutoProbeEnabled = false
-            return (tx, rx, had, cancelledID)
+            return (tx, rx, had)
         }
         if stats.hadCall && (stats.tx > 0 || stats.rx > 0) {
             log("   [RTP 统计] 发送=\(stats.tx) 包, 接收=\(stats.rx) 包")
-        }
-        if let cid = stats.cancelledID {
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard let self else { return }
-                self.withCallLock {
-                    if self.activeCallID == cid && !self.activeCallConnected {
-                        self.activeCallID = nil
-                    }
-                }
-            }
         }
     }
 
@@ -1430,7 +1441,7 @@ final class IMSClient: @unchecked Sendable {
             return (activeCallLocalRTPPort, activeLocalIP, activeUseIPv6)
         }
 
-        rtpEngine.stop()
+        rtpEngine.stop(resetControls: false)
         rtpEngine.start(codec: codec) { [weak self] rtpPacket in
             guard let self else { return }
             self.sendRTPPacket(rtpPacket, localIP: params.localIP, localPort: params.localRTP, remoteIP: remoteIP, remotePort: remotePort, useIPv6: params.useIPv6)
@@ -2178,13 +2189,33 @@ final class IMSClient: @unchecked Sendable {
     }
 
     private func handleCallSIPResponse(code: Int, reason: String, headers: [String: String], bodyData: Data) {
-        callLock.lock()
-        guard let callIDVal = activeCallID, headers["call-id"] == callIDVal else {
-            callLock.unlock()
-            return
-        }
         let cseqHeader = headers["cseq"]?.uppercased() ?? ""
         guard cseqHeader.contains("INVITE") else {
+            return
+        }
+        let respCallID = headers["call-id"] ?? ""
+
+        callLock.lock()
+        if code == 487, !respCallID.isEmpty, cancelledCallIDs.remove(respCallID) != nil {
+            let ctx = cancelledCallContexts.removeValue(forKey: respCallID)
+            callLock.unlock()
+            if let ctx {
+                let toHdr = headers["to"] ?? "<\(ctx.remoteTarget)>"
+                let fromHdr = headers["from"] ?? ctx.fromHdr
+                sendCallACK(
+                    callID: respCallID,
+                    remoteTarget: ctx.remoteTarget,
+                    fromHdr: fromHdr,
+                    toHdr: toHdr,
+                    cseq: ctx.cseq,
+                    route: ctx.route,
+                    branch: ctx.branch
+                )
+            }
+            log("📞 已确认呼叫取消 (487 ACK)")
+            return
+        }
+        guard let callIDVal = activeCallID, respCallID == callIDVal else {
             callLock.unlock()
             return
         }
@@ -2237,12 +2268,6 @@ final class IMSClient: @unchecked Sendable {
         let orderedProfiles = SDPProbeProfile.ordered(forPLMN: identity.plmn)
         let curProfile = orderedProfiles[min(probeIdx, orderedProfiles.count - 1)]
         let nextMediaKey = "\(remoteIP):\(remotePort):\(codec.kind.rawValue):\(codec.payloadType):\(codec.octetAligned)"
-
-        if code == 200 && alreadyConnected {
-            // RFC 3261 §13.2.2.4: re-ACK retransmitted 200 OK so carrier SBC doesn't drop call after Timer H (~32s)
-            sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: nil)
-            return
-        }
 
         if code == 200 && !alreadyConnected {
             activeCallConnected = true

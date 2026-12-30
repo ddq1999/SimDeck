@@ -7,6 +7,7 @@ struct DownloadESIMSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var usbReader: USBSmartCardReaderManager
     @ObservedObject private var vault = LPAVaultStore.shared
+    @ObservedObject private var patrolScheduler = ProfilePatrolScheduler.shared
 
     var initialLPA: String = ""
     var initialConfirmationCode: String = ""
@@ -21,6 +22,18 @@ struct DownloadESIMSheet: View {
 
     private var parsedLPA: LPAActivationCode? {
         LPAActivationCode.parse(lpaInput)
+    }
+
+    private var requiresConfirmationCode: Bool {
+        parsedLPA?.confirmationCodeRequired == true
+    }
+
+    private var trimmedConfirmationCode: String {
+        confirmationCode.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isMissingRequiredConfirmationCode: Bool {
+        requiresConfirmationCode && trimmedConfirmationCode.isEmpty
     }
 
     var body: some View {
@@ -93,20 +106,25 @@ struct DownloadESIMSheet: View {
                     }
                 }
 
-                Section("确认码（可选）") {
-                    TextField("仅当运营商要求时填写", text: $confirmationCode)
+                Section(requiresConfirmationCode ? "确认码（必填）" : "确认码（可选）") {
+                    TextField(requiresConfirmationCode ? "运营商要求输入确认码" : "仅当运营商要求时填写", text: $confirmationCode)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .disabled(usbReader.isDownloading)
+                    if isMissingRequiredConfirmationCode {
+                        Text("此激活码要求填写确认码后才可下载写入")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
 
                 Section {
                     Button {
-                        guard let lpa = parsedLPA else { return }
+                        guard let lpa = parsedLPA, !isMissingRequiredConfirmationCode, !usbReader.downloadSuccess else { return }
                         Task {
                             await usbReader.downloadProfile(
                                 lpa: lpa,
-                                confirmationCode: confirmationCode.isEmpty ? nil : confirmationCode
+                                confirmationCode: trimmedConfirmationCode.isEmpty ? nil : trimmedConfirmationCode
                             )
                         }
                     } label: {
@@ -116,10 +134,14 @@ struct DownloadESIMSheet: View {
                                 ProgressView()
                                     .padding(.trailing, 6)
                                 Text("正在下载并写入 eSIM…")
-                            } else if usbReader.isBusy {
+                            } else if usbReader.hasActiveCardOperation || patrolScheduler.isPatrolling {
                                 ProgressView()
                                     .padding(.trailing, 6)
-                                Text("读卡器正忙，请稍候…")
+                                Text(patrolScheduler.isPatrolling ? "多卡巡检进行中，请先停止…" : "读卡器正忙，请稍候…")
+                            } else if usbReader.downloadSuccess {
+                                Image(systemName: "checkmark.circle.fill")
+                                Text("写入完成（修改激活码后可再次写入）")
+                                    .fontWeight(.semibold)
                             } else {
                                 Text("开始下载并写入当前卡")
                                     .fontWeight(.semibold)
@@ -127,7 +149,14 @@ struct DownloadESIMSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(parsedLPA == nil || usbReader.isDownloading || usbReader.isBusy || usbReader.slots.isEmpty)
+                    .disabled(
+                        parsedLPA == nil ||
+                        isMissingRequiredConfirmationCode ||
+                        usbReader.hasActiveCardOperation ||
+                        patrolScheduler.isPatrolling ||
+                        usbReader.slots.isEmpty ||
+                        usbReader.downloadSuccess
+                    )
 
                     if usbReader.slots.isEmpty {
                         Text("请先插入 USB 读卡器并确认检测到卡槽。")
@@ -140,6 +169,16 @@ struct DownloadESIMSheet: View {
                     Section {
                         Label("已成功写入卡内并自动刷新列表！", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                        Button {
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("写入完成 · 关闭")
+                                    .fontWeight(.semibold)
+                                Spacer()
+                            }
+                        }
                     }
                 }
 
@@ -163,13 +202,12 @@ struct DownloadESIMSheet: View {
                         HStack {
                             Text("下载进度日志（\(usbReader.downloadLogs.count)）")
                             Spacer()
-                            Button {
-                                UIPasteboard.general.string = usbReader.downloadLogs.joined(separator: "\n")
-                            } label: {
-                                Label("复制日志", systemImage: "doc.on.doc")
-                                    .font(.caption.weight(.medium))
-                                    .textCase(nil)
-                            }
+                            SimDeckCopyButton(
+                                textToCopy: usbReader.downloadLogs.joined(separator: "\n"),
+                                label: "复制日志",
+                                copiedLabel: "已复制"
+                            )
+                            .textCase(nil)
                         }
                     }
                 }
@@ -195,6 +233,11 @@ struct DownloadESIMSheet: View {
                 }
                 if !initialConfirmationCode.isEmpty && confirmationCode.isEmpty {
                     confirmationCode = initialConfirmationCode
+                }
+            }
+            .onChange(of: lpaInput) { _, _ in
+                if !usbReader.isDownloading && (usbReader.downloadSuccess || usbReader.downloadError != nil) {
+                    usbReader.resetDownloadState()
                 }
             }
             .sheet(isPresented: $showingSaveToVault) {

@@ -38,9 +38,7 @@ final class VoWiFiManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(enableBackgroundKeepAlive, forKey: Self.backgroundKeepAliveKey)
             if !enableBackgroundKeepAlive {
-                if !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling && !LocalGatewayServer.shared.isToggleOn {
-                    BackgroundKeepAlive.shared.stop()
-                }
+                BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
             } else if imsRegistration != nil || isRunning {
                 BackgroundKeepAlive.shared.start()
             }
@@ -132,8 +130,25 @@ final class VoWiFiManager: ObservableObject {
         usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
     ) {
         if enabled {
+            handshakeGeneration &+= 1
             cancelAutoReconnect()
             handshakeTask?.cancel()
+            handshakeTask = nil
+            stopIncomingRing()
+            CallRecorder.shared.stopRecording(
+                finalTranscript: CallTranslator.shared.liveTranscript,
+                finalTranslation: CallTranslator.shared.liveTranslation
+            )
+            CallTranslator.shared.stopLive()
+            BackgroundKeepAlive.shared.setVoiceCallActive(false)
+            callEndedResetTask?.cancel()
+            callState = .idle
+            pendingCallNumber = ""
+            pendingCallStartDate = nil
+            isCallMuted = false
+            isCallSpeaker = false
+            activeIMSClient?.setCallMuted(false)
+            activeIMSClient?.setCallSpeaker(false)
             keepaliveTask?.cancel()
             keepaliveTask = nil
             reRegisterTask?.cancel()
@@ -145,16 +160,22 @@ final class VoWiFiManager: ObservableObject {
             activeSession = nil
 
             guard let identity else {
+                resolvedResult = nil
+                espTunnel = nil
+                imsRegistration = nil
+                currentPhoneNumber = ""
+                currentPLMN = ""
+                currentIMSI = ""
                 isEnabled = false
                 isRunning = false
                 activeStage = nil
                 completedStageIndex = -1
                 failedStage = .resolve
                 statusSummary = "请先在「读卡器」读取包含有效 USIM 的 eSIM 卡"
+                BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
                 return
             }
 
-            handshakeGeneration &+= 1
             let gen = handshakeGeneration
             isEnabled = true
             isRunning = true
@@ -165,6 +186,9 @@ final class VoWiFiManager: ObservableObject {
             resolvedResult = nil
             espTunnel = nil
             imsRegistration = nil
+            currentPhoneNumber = ""
+            currentPLMN = ""
+            currentIMSI = ""
             statusSummary = "正在准备连接 VoWiFi…"
 
             handshakeTask = Task {
@@ -618,14 +642,15 @@ final class VoWiFiManager: ObservableObject {
                     log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
 
                     // Start SMS over IP + Voice Call listener & best-effort SUBSCRIBE reg
-                    ims.setCallStateHandler { [weak self] newState in
-                        Task { @MainActor [weak self] in
-                            self?.handleCallStateUpdate(newState)
+                    ims.setCallStateHandler { [weak self, weak ims] newState in
+                        Task { @MainActor [weak self, weak ims] in
+                            guard let self, let ims, self.activeIMSClient === ims else { return }
+                            self.handleCallStateUpdate(newState)
                         }
                     }
-                    ims.startIncomingListener { [weak self] sender, text in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
+                    ims.startIncomingListener { [weak self, weak ims] sender, text in
+                        Task { @MainActor [weak self, weak ims] in
+                            guard let self, let ims, self.activeIMSClient === ims else { return }
                             self.smsStore.append(SMSMessage(
                                 peer: sender,
                                 body: text,
@@ -645,23 +670,27 @@ final class VoWiFiManager: ObservableObject {
                         BackgroundKeepAlive.shared.start()
                         log("   已启用后台保活（静音音频，不打断其他 App 播放）")
                     }
-                    session.setConnectionClosedHandler { [weak self] errMsg in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isEnabled else { return }
+                    session.setConnectionClosedHandler { [weak self, weak session] errMsg in
+                        Task { @MainActor [weak self, weak session] in
+                            guard let self, let session,
+                                  self.activeSession === session,
+                                  self.handshakeGeneration == gen,
+                                  self.isEnabled else { return }
                             self.handleUnexpectedDisconnect(reason: errMsg)
                         }
                     }
                     self.keepaliveTask?.cancel()
                     let interval = max(10, self.keepaliveSeconds)
                     log("   已启动 \(interval)s NAT-T 保活与短信监听")
-                    self.keepaliveTask = Task { [weak self] in
+                    self.keepaliveTask = Task { [weak self, weak session] in
                         var beatTick = 0
                         while !Task.isCancelled {
                             try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
                             guard !Task.isCancelled else { break }
                             beatTick += 1
                             await MainActor.run {
-                                self?.activeSession?.sendNATKeepalive()
+                                guard let self, let session, self.activeSession === session, self.handshakeGeneration == gen else { return }
+                                session.sendNATKeepalive()
                                 if beatTick % 3 == 0 {
                                     VoWiFiDiagnosticsTracker.shared.recordHeartbeat()
                                 }
@@ -673,13 +702,13 @@ final class VoWiFiManager: ObservableObject {
                     self.reRegisterTask?.cancel()
                     let refreshInterval = max(180, Int(Double(reg.expiresSeconds) * 0.75))
                     log("   已启动 SIP 注册续期（每 \(refreshInterval)s，Expires=\(reg.expiresSeconds)s）")
-                    self.reRegisterTask = Task { [weak self] in
+                    self.reRegisterTask = Task { [weak self, weak ims] in
                         while !Task.isCancelled {
                             try? await Task.sleep(nanoseconds: UInt64(refreshInterval) * 1_000_000_000)
                             guard !Task.isCancelled else { break }
-                            guard let self, self.isEnabled, let client = self.activeIMSClient else { break }
-                            await client.sendReRegister()
-                            await client.sendSubscribeReg()
+                            guard let self, let ims, self.isEnabled, self.activeIMSClient === ims else { break }
+                            await ims.sendReRegister()
+                            await ims.sendSubscribeReg()
                         }
                     }
                 } catch {
@@ -795,26 +824,28 @@ final class VoWiFiManager: ObservableObject {
         pendingCallStartDate = nil
         isCallMuted = false
         isCallSpeaker = false
+        activeIMS.setCallMuted(false)
+        activeIMS.setCallSpeaker(false)
         do {
             try await activeIMS.makeCall(to: clean)
         } catch {
-            callState = .ended("呼叫失败：\(error.localizedDescription)")
-            scheduleCallIdleReset()
+            handleCallStateUpdate(.ended("呼叫失败：\(error.localizedDescription)"))
         }
     }
 
     func answerCall() async {
         guard !isCallActionInProgress else { return }
+        guard case .incoming = callState else { return }
         guard let ims = activeIMSClient else { return }
         isCallActionInProgress = true
         defer { isCallActionInProgress = false }
         _ = await ensureMicrophonePermission()
         guard let activeIMS = activeIMSClient, activeIMS === ims else { return }
+        guard case .incoming = callState else { return }
         do {
             try await activeIMS.answerIncomingCall()
         } catch {
-            callState = .ended("接听失败：\(error.localizedDescription)")
-            scheduleCallIdleReset()
+            handleCallStateUpdate(.ended("接听失败：\(error.localizedDescription)"))
         }
     }
 
@@ -899,6 +930,8 @@ final class VoWiFiManager: ObservableObject {
             pendingCallStartDate = nil
             isCallMuted = false
             isCallSpeaker = false
+            activeIMSClient?.setCallMuted(false)
+            activeIMSClient?.setCallSpeaker(false)
             startIncomingRingAndNotification(caller: number)
         case .connected(_, let start):
             BackgroundKeepAlive.shared.setVoiceCallActive(true)
@@ -915,7 +948,7 @@ final class VoWiFiManager: ObservableObject {
             BackgroundKeepAlive.shared.setVoiceCallActive(false)
             if !pendingCallNumber.isEmpty {
                 let dur = pendingCallStartDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
-                let dir: VoWiFiCallRecord.Direction = (pendingCallDirection == .incoming && dur == 0) ? .missed : pendingCallDirection
+                let dir: VoWiFiCallRecord.Direction = (pendingCallDirection == .incoming && pendingCallStartDate == nil) ? .missed : pendingCallDirection
                 appendCallRecord(VoWiFiCallRecord(
                     number: pendingCallNumber,
                     direction: dir,
@@ -927,7 +960,9 @@ final class VoWiFiManager: ObservableObject {
             pendingCallStartDate = nil
             isCallMuted = false
             isCallSpeaker = false
-            if (isEnabled && enableBackgroundKeepAlive) || TelegramBotController.shared.isRemoteControlEnabled || LocalGatewayServer.shared.isToggleOn {
+            activeIMSClient?.setCallMuted(false)
+            activeIMSClient?.setCallSpeaker(false)
+            if (isEnabled && enableBackgroundKeepAlive) || TelegramBotController.shared.isRemoteControlEnabled || ProfilePatrolScheduler.shared.isPatrolling || LocalGatewayServer.shared.isToggleOn {
                 BackgroundKeepAlive.shared.start()
             }
             scheduleCallIdleReset()
@@ -939,18 +974,39 @@ final class VoWiFiManager: ObservableObject {
 
     private func startIncomingRingAndNotification(caller: String) {
         stopIncomingRing()
+        let shouldMaskPrivacy = PrivacyManager.shared.isPrivacyMaskEnabled || PrivacyManager.shared.isAppLockEnabled
+        let displayCaller: String
+        if shouldMaskPrivacy {
+            let masked = CountryCardTheme.maskPhoneNumber(caller)
+            displayCaller = masked.isEmpty ? "未知来电" : masked
+        } else {
+            displayCaller = caller.isEmpty ? "未知来电" : caller
+        }
+        let lineFallback = shouldMaskPrivacy
+            ? CountryCardTheme.maskPhoneNumber(currentPhoneNumber)
+            : currentPhoneNumber
         let lineBadge = ProfileMetadataStore.shared.lineBadge(
             forPhoneNumber: currentPhoneNumber,
             plmn: currentPLMN,
-            fallbackDisplay: currentPhoneNumber
+            fallbackDisplay: lineFallback
         )
+        let notificationBody: String
+        if shouldMaskPrivacy {
+            notificationBody = lineBadge.isEmpty
+                ? "\(displayCaller) 正在呼叫…（隐私保护）"
+                : "\(displayCaller) → \(lineBadge)"
+        } else {
+            notificationBody = lineBadge.isEmpty
+                ? "\(displayCaller) 正在呼叫…"
+                : "\(displayCaller) → \(lineBadge)"
+        }
         // Fire immediate local notification (works when app is in background with keepalive active)
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             let deliver = {
                 let content = UNMutableNotificationContent()
                 content.title = "VoWiFi 来电"
-                content.body = lineBadge.isEmpty ? "\(caller) 正在呼叫…" : "\(caller) → \(lineBadge)"
+                content.body = notificationBody
                 content.sound = .default
                 if #available(iOS 15.0, *) {
                     content.interruptionLevel = .timeSensitive
@@ -1051,6 +1107,8 @@ final class VoWiFiManager: ObservableObject {
         pendingCallStartDate = nil
         isCallMuted = false
         isCallSpeaker = false
+        activeIMSClient?.setCallMuted(false)
+        activeIMSClient?.setCallSpeaker(false)
         keepaliveTask?.cancel()
         keepaliveTask = nil
         reRegisterTask?.cancel()
@@ -1069,8 +1127,8 @@ final class VoWiFiManager: ObservableObject {
         activeStage = nil
         failedStage = .tunnel
         let willAutoReconnect = wasActive && autoReconnectEnabled && lastIdentity != nil && lastUSIMAuth != nil
-        if !willAutoReconnect && !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling && !LocalGatewayServer.shared.isToggleOn {
-            BackgroundKeepAlive.shared.stop()
+        if !willAutoReconnect {
+            BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
         }
         statusSummary = "连接已断开：\(reason)"
         appendLogLine("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
@@ -1134,10 +1192,9 @@ final class VoWiFiManager: ObservableObject {
                 }
             }
             guard !Task.isCancelled, let self, self.autoReconnectGeneration == recGen else { return }
+            self.isAutoReconnecting = false
             VoWiFiDiagnosticsTracker.shared.recordAutoReconnectExhausted(plmn: droppedPLMN)
-            if !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
-                BackgroundKeepAlive.shared.stop()
-            }
+            BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
             self.statusSummary = "连接已断开（已自动重连 \(maxAttempts) 次失败）"
             self.appendLogLine("[\(Self.timestamp())] ❌ 已自动重连 \(maxAttempts) 次均失败，发送断线通知")
             TelegramBotController.shared.notifyVoWiFiDisconnected(
@@ -1173,13 +1230,12 @@ final class VoWiFiManager: ObservableObject {
         pendingCallStartDate = nil
         isCallMuted = false
         isCallSpeaker = false
+        activeIMSClient?.setCallMuted(false)
+        activeIMSClient?.setCallSpeaker(false)
         keepaliveTask?.cancel()
         keepaliveTask = nil
         reRegisterTask?.cancel()
         reRegisterTask = nil
-        if !TelegramBotController.shared.isRemoteControlEnabled && !ProfilePatrolScheduler.shared.isPatrolling && !LocalGatewayServer.shared.isToggleOn {
-            BackgroundKeepAlive.shared.stop()
-        }
         activeIMSClient?.stopIncomingListener()
         activeIMSClient = nil
         handshakeTask?.cancel()
@@ -1201,6 +1257,7 @@ final class VoWiFiManager: ObservableObject {
         completedStageIndex = -1
         activeStage = nil
         failedStage = nil
+        BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
         statusSummary = "已停止"
         VoWiFiDiagnosticsTracker.shared.recordManualStop(plmn: stoppedPLMN)
         logs.append("[\(Self.timestamp())] 已手动断开 VoWiFi 会话")

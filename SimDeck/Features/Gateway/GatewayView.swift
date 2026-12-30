@@ -68,14 +68,17 @@ struct GatewayView: View {
                     Button {
                         showingTLSSheet = true
                     } label: {
+                        let displayMode = localServer.effectiveDisplayTLSMode
+                        let badgeText = localTLS.badgeText(for: displayMode)
+                        let isInsecureOrStaging = (displayMode == .off) || (displayMode == .cloudflareACME && localTLS.acmeIsStaging)
                         HStack {
-                            Label("HTTPS / TLS 证书设置", systemImage: localTLS.mode == .off ? "lock.open" : "lock.fill")
-                                .foregroundStyle(localTLS.mode == .off ? .orange : .green)
+                            Label("HTTPS / TLS 证书设置", systemImage: displayMode == .off ? "lock.open" : "lock.fill")
+                                .foregroundStyle(isInsecureOrStaging ? .orange : .green)
                             Spacer()
                             SimDeckStatusPill(
-                                title: localTLS.mode.shortBadge,
-                                color: localTLS.mode == .off ? .orange : .green,
-                                isPulsing: localServer.isRunning && localTLS.mode != .off
+                                title: badgeText,
+                                color: isInsecureOrStaging ? .orange : .green,
+                                isPulsing: localServer.isRunning && !isInsecureOrStaging
                             )
                         }
                     }
@@ -189,8 +192,10 @@ struct GatewayView: View {
                                 let host = svc.name
                                     .lowercased()
                                     .replacingOccurrences(of: " ", with: "-")
-                                    .filter { $0.isLetter || $0.isNumber || $0 == "-" }
-                                let url = host.isEmpty ? "http://192.168.1.1:8080" : "http://\(host).local:8080"
+                                    .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+                                    .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                                let defaultPort = svc.type.lowercased().contains("_simdeck") ? 8765 : 8080
+                                let url = host.isEmpty ? "http://192.168.1.1:\(defaultPort)" : "http://\(host).local:\(defaultPort)"
                                 addDraft = AddGatewayDraft(name: svc.name, url: url)
                             } label: {
                                 HStack(spacing: 10) {
@@ -289,6 +294,9 @@ struct GatewayView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("重置后所有已登录的手机/电脑 Web 控制台都需要使用新令牌重新登录。")
+            }
+            .onAppear {
+                localServer.refreshLockoutCount()
             }
             .onDisappear {
                 bonjourBrowser.stop()

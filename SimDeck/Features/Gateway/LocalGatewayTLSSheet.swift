@@ -36,14 +36,7 @@ struct LocalGatewayTLSSheet: View {
                         }
                     }
                     .onChange(of: tlsManager.mode) { _, newMode in
-                        let hasCertForMode: Bool = {
-                            switch newMode {
-                            case .off, .selfSigned: return true
-                            case .importedP12: return tlsManager.hasImportedP12
-                            case .cloudflareACME: return tlsManager.hasACMECert
-                            }
-                        }()
-                        if hasCertForMode {
+                        if tlsManager.hasUsableIdentity(for: newMode) {
                             if server.isToggleOn {
                                 server.restartIfRunning()
                             } else if resumeServerAfterCertReady {
@@ -52,8 +45,9 @@ struct LocalGatewayTLSSheet: View {
                             }
                         } else if server.isToggleOn {
                             resumeServerAfterCertReady = true
+                            server.stop()
                             statusIsError = false
-                            statusBanner = "已切换为「\(newMode.title)」，请先在下方导入或签发证书后自动启用。"
+                            statusBanner = "已切换为「\(newMode.title)」并暂停原服务，防止明文暴露；请先在下方导入或签发证书后自动启用 HTTPS。"
                         }
                     }
                 } header: {
@@ -84,7 +78,12 @@ struct LocalGatewayTLSSheet: View {
                                 exportedCERURL = tlsManager.exportSelfSignedCERFile()
                                 tlsManager.mode = .selfSigned
                                 if wasSelfSigned {
-                                    server.restartIfRunning()
+                                    if server.isToggleOn {
+                                        server.restartIfRunning()
+                                    } else if resumeServerAfterCertReady {
+                                        resumeServerAfterCertReady = false
+                                        server.start()
+                                    }
                                 }
                                 statusIsError = false
                                 statusBanner = "✅ 已生成自签 ECDSA P-256 证书并切换为自签 HTTPS"
@@ -126,11 +125,7 @@ struct LocalGatewayTLSSheet: View {
                         if tlsManager.hasImportedP12 {
                             Spacer()
                             Button("清除", role: .destructive) {
-                                let wasP12 = (tlsManager.mode == .importedP12)
                                 tlsManager.clearImportedP12()
-                                if !wasP12 {
-                                    server.restartIfRunning()
-                                }
                                 statusIsError = false
                                 statusBanner = "已清除导入的 .p12 证书"
                             }
@@ -159,6 +154,12 @@ struct LocalGatewayTLSSheet: View {
                     Toggle("使用 Let's Encrypt 测试环境 (Staging)", isOn: $acmeClient.useStaging)
                         .font(.caption)
 
+                    if acmeClient.useStaging && tlsManager.hasACMECert && !tlsManager.acmeIsStaging {
+                        Text("当前已有正式绿锁证书，Staging 测试将不会覆盖现有正式证书。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+
                     Toggle("到期前 25 天自动续签证书", isOn: $acmeClient.autoRenewEnabled)
                         .font(.caption)
 
@@ -178,7 +179,9 @@ struct LocalGatewayTLSSheet: View {
                             }
                             .font(.caption)
                         }
-                        let syncTarget = selectedSyncIP.isEmpty ? (server.localAddresses.first ?? "") : selectedSyncIP
+                        let syncTarget = server.localAddresses.contains(selectedSyncIP)
+                            ? selectedSyncIP
+                            : (server.localAddresses.first ?? "")
                         Button {
                             Task {
                                 await acmeClient.syncARecordToLANIP(syncTarget)
@@ -208,15 +211,22 @@ struct LocalGatewayTLSSheet: View {
                                     }
                                 }
                                 statusIsError = false
-                                statusBanner = "✅ 绿锁证书已就绪，可通过 https://\(tlsManager.acmeDomain):\(server.port) 访问"
+                                if tlsManager.acmeIsStaging {
+                                    statusBanner = "⚠️ Staging 测试证书（非绿锁）已就绪，仅用于联调；请关闭 Staging 后申请正式绿锁证书。"
+                                } else {
+                                    statusBanner = "✅ 绿锁证书已就绪，可通过 https://\(tlsManager.acmeDomain):\(server.port) 访问"
+                                }
                             } else if !acmeClient.lastStatus.isEmpty {
                                 statusIsError = true
                                 statusBanner = acmeClient.lastStatus
                             }
                         }
                     } label: {
+                        let acmeButtonTitle = acmeClient.useStaging
+                            ? "申请 Let's Encrypt 测试证书 (Staging)"
+                            : (tlsManager.hasProductionACMECert ? "续期 / 重新签发正式绿锁证书" : "一键申请 Cloudflare 绿锁证书")
                         HStack {
-                            Label(tlsManager.hasACMECert ? "续期 / 重新签发 Let's Encrypt 证书" : "一键申请 Cloudflare 绿锁证书", systemImage: "checkmark.seal.fill")
+                            Label(acmeButtonTitle, systemImage: "checkmark.seal.fill")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             if acmeClient.isWorking {
@@ -229,11 +239,21 @@ struct LocalGatewayTLSSheet: View {
                     if tlsManager.hasACMECert {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text("已签发域名：\(tlsManager.acmeDomain)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
+                                if tlsManager.acmeIsStaging {
+                                    Text("⚠️ Staging 测试证书（非绿锁）：\(tlsManager.acmeDomain)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text("已签发域名：\(tlsManager.acmeDomain)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                }
                                 Spacer()
-                                if let exp = tlsManager.acmeExpiresAt {
+                                if tlsManager.acmeIsStaging {
+                                    Text("待签发正式证书")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                } else if let exp = tlsManager.acmeExpiresAt {
                                     Text("预计到期 \(exp.formatted(date: .abbreviated, time: .omitted))")
                                         .font(.caption2)
                                         .foregroundStyle(tlsManager.acmeNeedsRenewalSoon ? .orange : .secondary)
@@ -286,6 +306,11 @@ struct LocalGatewayTLSSheet: View {
                 }
                 if tlsManager.hasSelfSignedCert && exportedCERURL == nil {
                     exportedCERURL = tlsManager.exportSelfSignedCERFile()
+                }
+            }
+            .onChange(of: server.localAddresses) { _, addrs in
+                if !addrs.contains(selectedSyncIP) {
+                    selectedSyncIP = addrs.first ?? ""
                 }
             }
             .fileImporter(

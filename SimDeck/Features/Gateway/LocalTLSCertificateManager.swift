@@ -302,22 +302,28 @@ final class LocalTLSManager: ObservableObject {
     @Published private(set) var acmeDomain: String = ""
     @Published private(set) var acmeFingerprint: String = ""
     @Published private(set) var acmeExpiresAt: Date?
+    @Published private(set) var acmeIsStaging: Bool = false
 
     private let keychain = KeychainStore(service: "com.example.simdeck.localtls")
 
     private enum Keys {
         static let mode = "simdeck.localtls.mode.v1"
         static let selfSignedTag = "com.example.simdeck.tls.selfsigned.key.v1"
+        static let selfSignedActiveKeyTag = "simdeck.tls.selfsigned.active_key_tag.v1"
         static let selfSignedLabel = "com.example.simdeck.tls.selfsigned.cert.v1"
+        static let selfSignedActiveCertLabel = "simdeck.tls.selfsigned.active_cert_label.v1"
         static let selfSignedDER = "selfsigned.cert.der.v1"
         static let p12B64 = "imported.p12.b64.v1"
         static let p12Password = "imported.p12.pwd.v1"
         static let p12Summary = "simdeck.localtls.p12.summary.v1"
         static let acmeKeyTag = "com.example.simdeck.tls.acme.leaf.key.v1"
+        static let acmeActiveKeyTag = "simdeck.tls.acme.active_key_tag.v1"
         static let acmeCertLabel = "com.example.simdeck.tls.acme.leaf.cert.v1"
+        static let acmeActiveCertLabel = "simdeck.tls.acme.active_cert_label.v1"
         static let acmeChainPEM = "acme.chain.pem.v1"
         static let acmeDomain = "simdeck.localtls.acme.domain.v1"
         static let acmeExpires = "simdeck.localtls.acme.expires.v1"
+        static let acmeIsStaging = "simdeck.localtls.acme.is_staging.v1"
     }
 
     private init() {
@@ -335,18 +341,67 @@ final class LocalTLSManager: ObservableObject {
         if let b64 = keychain.get(for: Keys.selfSignedDER), let der = Data(base64Encoded: b64) {
             selfSignedFingerprint = DERBuilder.sha256Fingerprint(der)
         }
-        if let pem = keychain.get(for: Keys.acmeChainPEM), let first = DERBuilder.parsePEMCertificates(pem).first {
-            acmeFingerprint = DERBuilder.sha256Fingerprint(first)
+        if let pem = keychain.get(for: Keys.acmeChainPEM) {
+            let ders = DERBuilder.parsePEMCertificates(pem)
+            if let first = ders.first {
+                acmeFingerprint = DERBuilder.sha256Fingerprint(first)
+            }
+            if UserDefaults.standard.object(forKey: Keys.acmeIsStaging) != nil {
+                acmeIsStaging = UserDefaults.standard.bool(forKey: Keys.acmeIsStaging)
+            } else {
+                acmeIsStaging = Self.isStagingCertificateChain(ders: ders)
+            }
+        } else {
+            acmeIsStaging = false
         }
     }
 
     var hasSelfSignedCert: Bool { !selfSignedFingerprint.isEmpty }
     var hasImportedP12: Bool { keychain.get(for: Keys.p12B64) != nil }
     var hasACMECert: Bool { !acmeFingerprint.isEmpty && keychain.get(for: Keys.acmeChainPEM) != nil }
+    var hasProductionACMECert: Bool { hasACMECert && !acmeIsStaging }
+
+    func hasUsableIdentity(for targetMode: LocalTLSMode) -> Bool {
+        switch targetMode {
+        case .off, .selfSigned:
+            return true
+        case .importedP12:
+            return hasImportedP12
+        case .cloudflareACME:
+            return hasACMECert
+        }
+    }
+
+    func badgeText(for targetMode: LocalTLSMode) -> String {
+        if targetMode == .cloudflareACME && acmeIsStaging {
+            return "HTTPS · Staging"
+        }
+        return targetMode.shortBadge
+    }
 
     var acmeNeedsRenewalSoon: Bool {
-        guard let exp = acmeExpiresAt else { return false }
+        guard !acmeIsStaging, let exp = acmeExpiresAt else { return false }
         return exp.timeIntervalSinceNow < 25 * 86400
+    }
+
+    static func isStagingCertificateChain(ders: [Data]) -> Bool {
+        let markers = [
+            Data("(STAGING)".utf8),
+            Data("Fake LE".utf8)
+        ]
+        for der in ders {
+            for marker in markers {
+                if der.range(of: marker) != nil {
+                    return true
+                }
+            }
+            if let cert = SecCertificateCreateWithData(nil, der as CFData),
+               let summary = SecCertificateCopySubjectSummary(cert) as String?,
+               (summary.contains("(STAGING)") || summary.contains("Fake LE")) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Option A: On-Device Self-Signed ECDSA P-256 Certificate
@@ -354,10 +409,18 @@ final class LocalTLSManager: ObservableObject {
     func generateSelfSignedCertificate(lanIPs: [String]) throws {
         var ips = lanIPs
         if !ips.contains("127.0.0.1") { ips.append("127.0.0.1") }
-        let activeTagKey = "simdeck.tls.selfsigned.active_key_tag.v1"
-        let previousTag = UserDefaults.standard.string(forKey: activeTagKey) ?? Keys.selfSignedTag
-        let stagingTag = "\(Keys.selfSignedTag).\(UUID().uuidString)"
-        let privKey = try generatePermanentECKey(tag: stagingTag)
+        let previousTag = UserDefaults.standard.string(forKey: Keys.selfSignedActiveKeyTag) ?? Keys.selfSignedTag
+        let previousCertLabel = UserDefaults.standard.string(forKey: Keys.selfSignedActiveCertLabel) ?? Keys.selfSignedLabel
+        let previousDERB64 = keychain.get(for: Keys.selfSignedDER)
+        let previousDER = previousDERB64.flatMap { Data(base64Encoded: $0) }
+
+        let stagingKeyTag = "\(Keys.selfSignedTag).\(UUID().uuidString)"
+        let stagingCertLabel = "\(Keys.selfSignedLabel).\(UUID().uuidString)"
+        let privKey = try generatePermanentECKey(tag: stagingKeyTag)
+        var storedNewCert = false
+        var updatedDER = false
+        var builtCertDER: Data?
+
         do {
             let certDER = try DERBuilder.buildSelfSignedCertificate(
                 privateKey: privKey,
@@ -365,17 +428,42 @@ final class LocalTLSManager: ObservableObject {
                 dnsNames: ["localhost", "simdeck.local"],
                 ipAddresses: ips
             )
-            try storeCertificateInKeychain(der: certDER, label: Keys.selfSignedLabel)
+            builtCertDER = certDER
+            try storeCertificateInKeychain(der: certDER, label: stagingCertLabel)
+            storedNewCert = true
+            _ = try findKeychainIdentity(certLabel: stagingCertLabel, expectedDER: certDER)
+
             guard keychain.set(certDER.base64EncodedString(), for: Keys.selfSignedDER) else {
                 throw LocalTLSError.keychainError("保存自签证书 DER 失败")
             }
-            UserDefaults.standard.set(stagingTag, forKey: activeTagKey)
-            if previousTag != stagingTag {
+            updatedDER = true
+
+            UserDefaults.standard.set(stagingKeyTag, forKey: Keys.selfSignedActiveKeyTag)
+            UserDefaults.standard.set(stagingCertLabel, forKey: Keys.selfSignedActiveCertLabel)
+            selfSignedFingerprint = DERBuilder.sha256Fingerprint(certDER)
+
+            if previousCertLabel != stagingCertLabel && previousDER != certDER {
+                deleteCertificateInKeychain(label: previousCertLabel)
+            }
+            if previousTag != stagingKeyTag {
                 deletePermanentKey(tag: previousTag)
             }
-            selfSignedFingerprint = DERBuilder.sha256Fingerprint(certDER)
         } catch {
-            deletePermanentKey(tag: stagingTag)
+            if updatedDER {
+                if let prev = previousDERB64 {
+                    keychain.set(prev, for: Keys.selfSignedDER)
+                } else {
+                    keychain.delete(for: Keys.selfSignedDER)
+                }
+            }
+            if storedNewCert {
+                if let der = builtCertDER, previousDER == der {
+                    try? storeCertificateInKeychain(der: der, label: previousCertLabel)
+                } else {
+                    deleteCertificateInKeychain(label: stagingCertLabel)
+                }
+            }
+            deletePermanentKey(tag: stagingKeyTag)
             throw error
         }
     }
@@ -441,32 +529,82 @@ final class LocalTLSManager: ObservableObject {
         return try DERBuilder.buildPKCS10CSR(privateKey: privKey, domain: domain)
     }
 
-    func installACMECertificateChain(pem: String, domain: String) throws {
+    func installACMECertificateChain(
+        pem: String,
+        domain: String,
+        isStaging: Bool? = nil,
+        allowOverwriteProductionWithStaging: Bool = false
+    ) throws {
         let ders = DERBuilder.parsePEMCertificates(pem)
         guard let leafDER = ders.first else {
             throw LocalTLSError.certBuildFailed("ACME 返回的证书链为空")
         }
-        guard keychain.set(pem, for: Keys.acmeChainPEM) else {
-            throw LocalTLSError.keychainError("保存 ACME 证书链失败")
+
+        let staging = isStaging ?? Self.isStagingCertificateChain(ders: ders)
+        let hasValidProdCert = hasACMECert && !acmeIsStaging && ((acmeExpiresAt ?? .distantPast) > Date())
+        if staging && hasValidProdCert && !allowOverwriteProductionWithStaging {
+            discardPendingACMEKey()
+            throw LocalTLSError.certBuildFailed("当前已有有效的正式绿锁证书（\(acmeDomain)），已阻止 Staging 测试证书覆盖；DNS-01 联调已通过，请关闭 Staging 后再签发正式证书。")
         }
-        try storeCertificateInKeychain(der: leafDER, label: Keys.acmeCertLabel)
-        let activeTagKey = "simdeck.tls.acme.active_key_tag.v1"
-        let previousTag = UserDefaults.standard.string(forKey: activeTagKey) ?? Keys.acmeKeyTag
-        if let newTag = pendingACMEKeyTag {
-            UserDefaults.standard.set(newTag, forKey: activeTagKey)
-            pendingACMEKeyTag = nil
-            if previousTag != newTag {
-                deletePermanentKey(tag: previousTag)
+
+        let previousPEM = keychain.get(for: Keys.acmeChainPEM)
+        let previousDER = previousPEM.flatMap { DERBuilder.parsePEMCertificates($0).first }
+        let previousKeyTag = UserDefaults.standard.string(forKey: Keys.acmeActiveKeyTag) ?? Keys.acmeKeyTag
+        let previousCertLabel = UserDefaults.standard.string(forKey: Keys.acmeActiveCertLabel) ?? Keys.acmeCertLabel
+        let newCertLabel = "\(Keys.acmeCertLabel).\(UUID().uuidString)"
+        var storedNewCert = false
+        var updatedPEM = false
+
+        do {
+            try storeCertificateInKeychain(der: leafDER, label: newCertLabel)
+            storedNewCert = true
+            _ = try findKeychainIdentity(certLabel: newCertLabel, expectedDER: leafDER)
+
+            guard keychain.set(pem, for: Keys.acmeChainPEM) else {
+                throw LocalTLSError.keychainError("保存 ACME 证书链失败")
             }
+            updatedPEM = true
+
+            UserDefaults.standard.set(newCertLabel, forKey: Keys.acmeActiveCertLabel)
+            if let newTag = pendingACMEKeyTag {
+                UserDefaults.standard.set(newTag, forKey: Keys.acmeActiveKeyTag)
+                pendingACMEKeyTag = nil
+                if previousKeyTag != newTag {
+                    deletePermanentKey(tag: previousKeyTag)
+                }
+            }
+            if previousCertLabel != newCertLabel && previousDER != leafDER {
+                deleteCertificateInKeychain(label: previousCertLabel)
+            }
+
+            acmeDomain = domain
+            acmeFingerprint = DERBuilder.sha256Fingerprint(leafDER)
+            acmeIsStaging = staging
+            // Let's Encrypt certificates are valid for 90 days
+            let expires = Date().addingTimeInterval(90 * 86400)
+            acmeExpiresAt = expires
+            UserDefaults.standard.set(domain, forKey: Keys.acmeDomain)
+            UserDefaults.standard.set(expires.timeIntervalSince1970, forKey: Keys.acmeExpires)
+            UserDefaults.standard.set(staging, forKey: Keys.acmeIsStaging)
+            mode = .cloudflareACME
+        } catch {
+            if updatedPEM {
+                if let prev = previousPEM {
+                    keychain.set(prev, for: Keys.acmeChainPEM)
+                } else {
+                    keychain.delete(for: Keys.acmeChainPEM)
+                }
+            }
+            if storedNewCert {
+                if previousDER == leafDER {
+                    try? storeCertificateInKeychain(der: leafDER, label: previousCertLabel)
+                } else {
+                    deleteCertificateInKeychain(label: newCertLabel)
+                }
+            }
+            discardPendingACMEKey()
+            throw error
         }
-        acmeDomain = domain
-        acmeFingerprint = DERBuilder.sha256Fingerprint(leafDER)
-        // Let's Encrypt certificates are valid for 90 days
-        let expires = Date().addingTimeInterval(90 * 86400)
-        acmeExpiresAt = expires
-        UserDefaults.standard.set(domain, forKey: Keys.acmeDomain)
-        UserDefaults.standard.set(expires.timeIntervalSince1970, forKey: Keys.acmeExpires)
-        mode = .cloudflareACME
     }
 
     // MARK: - NWParameters Factory for LocalGatewayServer
@@ -488,7 +626,9 @@ final class LocalTLSManager: ObservableObject {
             if !hasSelfSignedCert {
                 try generateSelfSignedCertificate(lanIPs: lanIPs)
             }
-            let identity = try findKeychainIdentity(certLabel: Keys.selfSignedLabel)
+            let certLabel = UserDefaults.standard.string(forKey: Keys.selfSignedActiveCertLabel) ?? Keys.selfSignedLabel
+            let expectedDER = keychain.get(for: Keys.selfSignedDER).flatMap { Data(base64Encoded: $0) }
+            let identity = try findKeychainIdentity(certLabel: certLabel, expectedDER: expectedDER)
             guard let wrapped = sec_identity_create(identity) else {
                 throw LocalTLSError.keychainError("创建自签 sec_identity 失败")
             }
@@ -515,7 +655,8 @@ final class LocalTLSManager: ObservableObject {
                 throw LocalTLSError.missingCertificate("尚未签发 Cloudflare 绿锁证书，请先申请")
             }
             let ders = DERBuilder.parsePEMCertificates(pem)
-            let identity = try findKeychainIdentity(certLabel: Keys.acmeCertLabel)
+            let certLabel = UserDefaults.standard.string(forKey: Keys.acmeActiveCertLabel) ?? Keys.acmeCertLabel
+            let identity = try findKeychainIdentity(certLabel: certLabel, expectedDER: ders.first)
             let intermediates: [SecCertificate] = ders.dropFirst().compactMap {
                 SecCertificateCreateWithData(nil, $0 as CFData)
             }
@@ -544,6 +685,14 @@ final class LocalTLSManager: ObservableObject {
             kSecAttrApplicationTag as String: Data(tag.utf8)
         ]
         SecItemDelete(query as CFDictionary)
+    }
+
+    private func deleteCertificateInKeychain(label: String) {
+        let delQuery: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrLabel as String: label
+        ]
+        SecItemDelete(delQuery as CFDictionary)
     }
 
     private func generatePermanentECKey(tag: String) throws -> SecKey {
@@ -575,12 +724,6 @@ final class LocalTLSManager: ObservableObject {
         guard let cert = SecCertificateCreateWithData(nil, der as CFData) else {
             throw LocalTLSError.certBuildFailed("DER 数据不是合法 X.509 证书")
         }
-        let delQuery: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: label
-        ]
-        SecItemDelete(delQuery as CFDictionary)
-
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: cert,
@@ -588,12 +731,27 @@ final class LocalTLSManager: ObservableObject {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         let status = SecItemAdd(addQuery as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassCertificate,
+                kSecValueRef as String: cert
+            ]
+            let updateAttrs: [String: Any] = [
+                kSecAttrLabel as String: label,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+            guard updateStatus == errSecSuccess else {
+                throw LocalTLSError.keychainError("更新证书标签失败 (OSStatus=\(updateStatus))")
+            }
+            return
+        }
         guard status == errSecSuccess else {
             throw LocalTLSError.keychainError("写入证书失败 (OSStatus=\(status))")
         }
     }
 
-    private func findKeychainIdentity(certLabel: String) throws -> SecIdentity {
+    private func findKeychainIdentity(certLabel: String, expectedDER: Data? = nil) throws -> SecIdentity {
         let query: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecAttrLabel as String: certLabel,
@@ -603,7 +761,17 @@ final class LocalTLSManager: ObservableObject {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess, let ref = item {
-            return (ref as! SecIdentity)
+            let identity = ref as! SecIdentity
+            if let expectedDER {
+                var certRef: SecCertificate?
+                if SecIdentityCopyCertificate(identity, &certRef) == errSecSuccess,
+                   let certRef,
+                   (SecCertificateCopyData(certRef) as Data) == expectedDER {
+                    return identity
+                }
+            } else {
+                return identity
+            }
         }
         // Fallback: enumerate identities and match by certificate DER
         let allQuery: [String: Any] = [
@@ -614,11 +782,11 @@ final class LocalTLSManager: ObservableObject {
         var allItem: CFTypeRef?
         if SecItemCopyMatching(allQuery as CFDictionary, &allItem) == errSecSuccess,
            let list = allItem as? [SecIdentity] {
-            let targetDER: Data? = {
-                if certLabel == Keys.selfSignedLabel, let b64 = keychain.get(for: Keys.selfSignedDER) {
+            let targetDER: Data? = expectedDER ?? {
+                if certLabel.hasPrefix(Keys.selfSignedLabel), let b64 = keychain.get(for: Keys.selfSignedDER) {
                     return Data(base64Encoded: b64)
                 }
-                if certLabel == Keys.acmeCertLabel, let pem = keychain.get(for: Keys.acmeChainPEM) {
+                if certLabel.hasPrefix(Keys.acmeCertLabel), let pem = keychain.get(for: Keys.acmeChainPEM) {
                     return DERBuilder.parsePEMCertificates(pem).first
                 }
                 return nil

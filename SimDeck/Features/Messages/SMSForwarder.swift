@@ -219,6 +219,7 @@ final class SMSForwarder: ObservableObject {
         telegramBots.removeAll { $0.id == id }
         pendingRetries.removeAll { $0.botID == id }
         saveRetries()
+        SMSRuleEngine.shared.pruneDeletedBotID(id)
     }
 
     func forwardIfEnabled(message: SMSMessage) {
@@ -297,12 +298,14 @@ final class SMSForwarder: ObservableObject {
                 replyMarkupForSMS = nil
             }
 
+            var matchedBotCount = 0
             for bot in telegramBots where bot.isValid {
                 if let restrictedBotIDs {
                     guard restrictedBotIDs.contains(bot.id) else { continue }
                 } else {
                     guard bot.forwardEnabled else { continue }
                 }
+                matchedBotCount += 1
                 let markup = (bot.remoteControlEnabled && bot.remoteSMSEnabled) ? replyMarkupForSMS : nil
                 for chatID in bot.parsedChatIDs {
                     let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
@@ -313,6 +316,10 @@ final class SMSForwarder: ObservableObject {
                         enqueueRetry(channel: .telegram, botID: bot.id, chatID: chatID, title: title, message: message)
                     }
                 }
+            }
+            if let restrictedBotIDs, !restrictedBotIDs.isEmpty, matchedBotCount == 0 {
+                appendLog(channel: "规则定向转发", succeeded: false, summary: "目标 Bot 已删除或配置无效，短信未转发")
+                summaries.append("规则定向转发: ⚠️ 目标 Bot 已删除或配置无效")
             }
         }
 
@@ -464,24 +471,59 @@ final class SMSForwarder: ObservableObject {
         }
     }
 
+    private static func splitForTelegram(_ text: String, maxUTF16Units: Int = 4000) -> [String] {
+        guard text.utf16.count > maxUTF16Units else { return [text] }
+        var chunks: [String] = []
+        var current = ""
+        var currentUnits = 0
+        for ch in text {
+            let chUnits = ch.utf16.count
+            if currentUnits + chUnits > maxUTF16Units, !current.isEmpty {
+                chunks.append(current)
+                current = ""
+                currentUnits = 0
+            }
+            current.append(ch)
+            currentUnits += chUnits
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
     private func sendTelegram(token: String, chatID: String, text: String, replyMarkup: [String: Any]?) async -> (ok: Bool, retryable: Bool, detail: String) {
         guard let url = URL(string: "https://api.telegram.org/bot\(token)/sendMessage") else {
             return (false, false, "Bot Token 格式无效")
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 12
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var payload: [String: Any] = [
-            "chat_id": chatID,
-            "text": text,
-            "disable_web_page_preview": true
-        ]
-        if let replyMarkup {
-            payload["reply_markup"] = replyMarkup
+        let chunks = Self.splitForTelegram(text, maxUTF16Units: 4000)
+        var lastResult: (ok: Bool, retryable: Bool, detail: String) = (true, false, "HTTP 200")
+        for (idx, chunk) in chunks.enumerated() {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 12
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var payload: [String: Any] = [
+                "chat_id": chatID,
+                "text": chunk,
+                "disable_web_page_preview": true
+            ]
+            if idx == chunks.count - 1, let replyMarkup {
+                payload["reply_markup"] = replyMarkup
+            }
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            let res = await execute(req)
+            if !res.ok {
+                return chunks.count > 1
+                    ? (false, res.retryable, "第 \(idx + 1)/\(chunks.count) 段失败: \(res.detail)")
+                    : res
+            }
+            lastResult = res
         }
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        return await execute(req)
+        if chunks.count > 1 {
+            return (true, false, "\(lastResult.detail) (共 \(chunks.count) 段)")
+        }
+        return lastResult
     }
 
     private func sendWebhook(message: SMSMessage) async -> (ok: Bool, retryable: Bool, detail: String) {
@@ -568,6 +610,7 @@ struct SMSForwardSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var forwarder = SMSForwarder.shared
     @ObservedObject private var botController = TelegramBotController.shared
+    @ObservedObject private var ruleEngine = SMSRuleEngine.shared
     @State private var isTesting = false
     @State private var testResult: String?
     @State private var showingAddBot = false
@@ -585,7 +628,7 @@ struct SMSForwardSettingsSheet: View {
                         HStack {
                             Label("短信自动化规则引擎（分流 / 静音 / 自动回复）", systemImage: "line.3.horizontal.decrease.circle")
                             Spacer()
-                            Text("\(SMSRuleEngine.shared.rules.filter(\.isEnabled).count) 条生效")
+                            Text("\(ruleEngine.rules.filter(\.isEnabled).count) 条生效")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

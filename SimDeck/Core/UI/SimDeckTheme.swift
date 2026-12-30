@@ -220,6 +220,7 @@ struct SimDeckPressButtonStyle: ButtonStyle {
 
 /// Magic UI / Animate UI inspired copy button that morphs from copy icon to green checkmark in-place.
 struct SimDeckCopyButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let textToCopy: String
     var label: String? = nil
     var copiedLabel: String = "已复制"
@@ -231,9 +232,8 @@ struct SimDeckCopyButton: View {
     var body: some View {
         Button {
             UIPasteboard.general.string = textToCopy
-            let haptic = UIImpactFeedbackGenerator(style: .light)
-            haptic.impactOccurred()
-            withAnimation(SimDeckMotion.spring) {
+            SimDeckHaptics.light()
+            withAnimation(reduceMotion ? nil : SimDeckMotion.spring) {
                 isCopied = true
             }
             onCopied?()
@@ -241,7 +241,7 @@ struct SimDeckCopyButton: View {
             resetTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled else { return }
-                withAnimation(SimDeckMotion.springSoft) {
+                withAnimation(reduceMotion ? nil : SimDeckMotion.springSoft) {
                     isCopied = false
                 }
             }
@@ -264,7 +264,12 @@ struct SimDeckCopyButton: View {
             )
         }
         .buttonStyle(SimDeckPressButtonStyle(scale: 0.93))
-        .onDisappear { resetTask?.cancel() }
+        .accessibilityLabel(isCopied ? copiedLabel : (label ?? "复制"))
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+            isCopied = false
+        }
     }
 }
 

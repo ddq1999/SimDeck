@@ -81,7 +81,7 @@ struct PatrolRunReport: Identifiable, Codable, Equatable {
 final class ProfilePatrolScheduler: ObservableObject {
     static let shared = ProfilePatrolScheduler()
 
-    @Published var selectedICCIDs: Set<String> {
+    @Published var excludedICCIDs: Set<String> {
         didSet { saveSelection() }
     }
     @Published var dwellSeconds: Int {
@@ -94,7 +94,12 @@ final class ProfilePatrolScheduler: ObservableObject {
     @Published var dailyScheduleEnabled: Bool {
         didSet {
             UserDefaults.standard.set(dailyScheduleEnabled, forKey: Keys.dailyEnabled)
-            if dailyScheduleEnabled { ensureScheduleTimerRunning() }
+            if dailyScheduleEnabled {
+                ensureScheduleTimerRunning()
+            } else {
+                scheduleTask?.cancel()
+                scheduleTask = nil
+            }
         }
     }
     @Published var scheduleHour: Int {
@@ -122,7 +127,7 @@ final class ProfilePatrolScheduler: ObservableObject {
     private var scheduleTask: Task<Void, Never>?
 
     private enum Keys {
-        static let selectedICCIDs = "simdeck.patrol.selected_iccids.v1"
+        static let excludedICCIDs = "simdeck.patrol.excluded_iccids.v1"
         static let dwellSeconds = "simdeck.patrol.dwell_seconds.v1"
         static let dailyEnabled = "simdeck.patrol.daily_enabled.v1"
         static let scheduleHour = "simdeck.patrol.hour.v1"
@@ -134,7 +139,7 @@ final class ProfilePatrolScheduler: ObservableObject {
     }
 
     private init() {
-        selectedICCIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.selectedICCIDs) ?? [])
+        excludedICCIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.excludedICCIDs) ?? [])
         let savedDwell = UserDefaults.standard.integer(forKey: Keys.dwellSeconds)
         dwellSeconds = (20...120).contains(savedDwell) ? savedDwell : 45
         dailyScheduleEnabled = UserDefaults.standard.bool(forKey: Keys.dailyEnabled)
@@ -169,11 +174,25 @@ final class ProfilePatrolScheduler: ObservableObject {
         }
     }
 
+    func isProfileSelected(iccid: String) -> Bool {
+        !excludedICCIDs.contains(iccid)
+    }
+
+    func effectiveTargets(from profiles: [EUICCProfile]) -> [EUICCProfile] {
+        profiles.filter { !excludedICCIDs.contains($0.iccid) }
+    }
+
+    func selectAllProfiles(_ profiles: [EUICCProfile]) {
+        for profile in profiles {
+            excludedICCIDs.remove(profile.iccid)
+        }
+    }
+
     func toggleProfileSelection(iccid: String) {
-        if selectedICCIDs.contains(iccid) {
-            selectedICCIDs.remove(iccid)
+        if excludedICCIDs.contains(iccid) {
+            excludedICCIDs.remove(iccid)
         } else {
-            selectedICCIDs.insert(iccid)
+            excludedICCIDs.insert(iccid)
         }
     }
 
@@ -195,21 +214,24 @@ final class ProfilePatrolScheduler: ObservableObject {
         guard let reader = usbReader, let manager = voWiFiManager else {
             return "读卡器或 VoWiFi 服务未就绪"
         }
+        if manager.callState != .idle {
+            let msg = "正在通话中，已暂停自动巡检"
+            currentStepText = msg
+            return msg
+        }
         guard reader.connectedSlotName != nil else {
             return "USB 读卡器未连接，无法巡检"
         }
-        guard !reader.isBusy && !reader.isDownloading else {
+        guard !reader.hasActiveCardOperation else {
             return "读卡器正忙或正在写卡，请稍后再启动巡检"
         }
         let allProfiles = reader.profiles
         guard !allProfiles.isEmpty else {
             return "当前卡内未读取到任何 eSIM Profile"
         }
-        let targets: [EUICCProfile] = selectedICCIDs.isEmpty
-            ? allProfiles
-            : allProfiles.filter { selectedICCIDs.contains($0.iccid) }
+        let targets = effectiveTargets(from: allProfiles)
         guard !targets.isEmpty else {
-            return "已勾选的巡检卡片不在当前读卡器中"
+            return "请至少勾选 1 张需要巡检的卡片"
         }
 
         isPatrolling = true
@@ -226,7 +248,7 @@ final class ProfilePatrolScheduler: ObservableObject {
     func stopPatrol() {
         patrolTask?.cancel()
         patrolTask = nil
-        if isPatrolling, let manager = voWiFiManager, manager.isRunning || manager.isAutoReconnecting {
+        if isPatrolling, let manager = voWiFiManager, manager.callState == .idle, manager.isRunning || manager.isAutoReconnecting {
             manager.stop()
         }
     }
@@ -242,22 +264,27 @@ final class ProfilePatrolScheduler: ObservableObject {
         let wasVoWiFiOnline = manager.isToggleOn
         var results: [PatrolCardResult] = []
         var cancelled = false
+        var pausedForCall = false
 
         // Keep background audio keep-alive active across card switches so iOS does not suspend patrol mid-run
         BackgroundKeepAlive.shared.start()
 
         defer {
             isPatrolling = false
-            currentStepText = ""
+            currentStepText = pausedForCall ? "正在通话中，已暂停自动巡检" : ""
             patrolTask = nil
-            if !manager.isToggleOn && !TelegramBotController.shared.isRemoteControlEnabled && !LocalGatewayServer.shared.isToggleOn {
-                BackgroundKeepAlive.shared.stop()
-            }
+            BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: manager)
         }
 
         for (idx, profile) in targets.enumerated() {
             if Task.isCancelled {
                 cancelled = true
+                break
+            }
+            if manager.callState != .idle {
+                cancelled = true
+                pausedForCall = true
+                currentStepText = "正在通话中，已暂停自动巡检"
                 break
             }
             currentIndex = idx + 1
@@ -274,8 +301,10 @@ final class ProfilePatrolScheduler: ObservableObject {
             // Switch profile if not already enabled, and strictly verify switch succeeded
             let currentlyEnabled = reader.profiles.first(where: \.isEnabled)?.iccid == profile.iccid
             if !currentlyEnabled {
-                await reader.setProfileEnabled(profile, enabled: true)
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                let switched = await reader.setProfileEnabled(profile, enabled: true, allowDuringPatrol: true)
+                if switched {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
             }
             if Task.isCancelled { cancelled = true; break }
 
@@ -349,13 +378,20 @@ final class ProfilePatrolScheduler: ObservableObject {
                         cancelled = true
                         break
                     }
+                    if manager.callState != .idle {
+                        cancelled = true
+                        pausedForCall = true
+                        break
+                    }
                     currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 监听积压短信中（剩余 \(sec)s）"
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 let receivedDelta = manager.smsStore.messages.filter {
                     $0.direction == .incoming && !existingSMSIDs.contains($0.id)
                 }.count
-                if cancelled {
+                if pausedForCall {
+                    note = note.isEmpty ? "检测到通话已暂停" : "\(note)；检测到通话已暂停"
+                } else if cancelled {
                     note = note.isEmpty ? "已中止" : "\(note)；已中止"
                 }
                 results.append(PatrolCardResult(
@@ -367,6 +403,7 @@ final class ProfilePatrolScheduler: ObservableObject {
                     keepAliveSMSSent: kaSent,
                     note: note
                 ))
+                if pausedForCall { break }
             } else {
                 results.append(PatrolCardResult(
                     iccid: profile.iccid,
@@ -381,15 +418,18 @@ final class ProfilePatrolScheduler: ObservableObject {
         }
 
         // Restore original primary profile and VoWiFi state in an uncancelled task so user cancellation still restores cleanly
-        if restorePrimaryCard, let primary = originalPrimary {
+        // (Skip restoration if a live voice call is active so we never drop the call.)
+        if restorePrimaryCard, !pausedForCall, manager.callState == .idle, let primary = originalPrimary {
             currentStepText = "正在恢复主力卡 \(ProfileMetadataStore.shared.displayTitle(for: primary))…"
             await Task { @MainActor in
+                guard manager.callState == .idle else { return }
                 if manager.isToggleOn {
                     manager.stop()
                     try? await Task.sleep(nanoseconds: 600_000_000)
                 }
+                guard manager.callState == .idle else { return }
                 if reader.profiles.first(where: \.isEnabled)?.iccid != primary.iccid {
-                    await reader.setProfileEnabled(primary, enabled: true)
+                    _ = await reader.setProfileEnabled(primary, enabled: true, allowDuringPatrol: true)
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
                 if reader.profiles.first(where: \.isEnabled)?.iccid == primary.iccid,
@@ -435,7 +475,9 @@ final class ProfilePatrolScheduler: ObservableObject {
                 }
                 try? await Task.sleep(nanoseconds: 45_000_000_000)
             }
-            self?.scheduleTask = nil
+            if !Task.isCancelled {
+                self?.scheduleTask = nil
+            }
         }
     }
 
@@ -454,6 +496,12 @@ final class ProfilePatrolScheduler: ObservableObject {
         let today = fmt.string(from: now)
         if UserDefaults.standard.string(forKey: Keys.lastRunDate) == today { return }
 
+        // Never interrupt an active voice call; defer until call ends within the grace window
+        if let mgr = voWiFiManager, mgr.callState != .idle {
+            currentStepText = "正在通话中，已暂停自动巡检"
+            return
+        }
+
         _ = startPatrol(trigger: "每日定时")
         if isPatrolling {
             UserDefaults.standard.set(today, forKey: Keys.lastRunDate)
@@ -461,7 +509,7 @@ final class ProfilePatrolScheduler: ObservableObject {
     }
 
     private func saveSelection() {
-        UserDefaults.standard.set(Array(selectedICCIDs), forKey: Keys.selectedICCIDs)
+        UserDefaults.standard.set(Array(excludedICCIDs), forKey: Keys.excludedICCIDs)
     }
 
     private func saveKeepAliveRules() {
@@ -484,6 +532,10 @@ struct ProfilePatrolSheet: View {
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @State private var editingKeepAliveProfile: EUICCProfile?
     @State private var toast: String?
+
+    private var effectiveTargets: [EUICCProfile] {
+        scheduler.effectiveTargets(from: usbReader.profiles)
+    }
 
     var body: some View {
         NavigationStack {
@@ -517,7 +569,12 @@ struct ProfilePatrolSheet: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(usbReader.connectedSlotName == nil || usbReader.profiles.isEmpty)
+                        .disabled(usbReader.connectedSlotName == nil || effectiveTargets.isEmpty || usbReader.hasActiveCardOperation)
+                        if usbReader.connectedSlotName != nil && !usbReader.profiles.isEmpty && effectiveTargets.isEmpty {
+                            Text("请先在下方至少勾选 1 张需要巡检的卡片")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                     if let toast {
                         Text(toast).font(.caption).foregroundStyle(.secondary)
@@ -554,23 +611,16 @@ struct ProfilePatrolSheet: View {
 
                 Section {
                     if usbReader.profiles.isEmpty {
-                        Text("连接 USB 读卡器并读取 eSIM 后可勾选需要巡检的卡片；未勾选任何卡时默认巡检全部。")
+                        Text("连接 USB 读卡器并读取 eSIM 后可勾选需要巡检的卡片。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(usbReader.profiles) { profile in
-                            let selected = scheduler.selectedICCIDs.isEmpty || scheduler.selectedICCIDs.contains(profile.iccid)
+                            let selected = scheduler.isProfileSelected(iccid: profile.iccid)
                             let ka = scheduler.keepAliveRule(for: profile.iccid)
                             HStack(spacing: 10) {
                                 Button {
-                                    if scheduler.selectedICCIDs.isEmpty {
-                                        // Seed with all except tapped
-                                        var all = Set(usbReader.profiles.map(\.iccid))
-                                        all.remove(profile.iccid)
-                                        scheduler.selectedICCIDs = all
-                                    } else {
-                                        scheduler.toggleProfileSelection(iccid: profile.iccid)
-                                    }
+                                    scheduler.toggleProfileSelection(iccid: profile.iccid)
                                 } label: {
                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                                         .foregroundStyle(selected ? Color.accentColor : .secondary)
@@ -598,10 +648,10 @@ struct ProfilePatrolSheet: View {
                     }
                 } header: {
                     HStack {
-                        Text("巡检卡片队列")
+                        Text("巡检卡片队列（已选 \(effectiveTargets.count)/\(usbReader.profiles.count)）")
                         Spacer()
-                        if !scheduler.selectedICCIDs.isEmpty {
-                            Button("全选") { scheduler.selectedICCIDs.removeAll() }
+                        if effectiveTargets.count < usbReader.profiles.count {
+                            Button("全选") { scheduler.selectAllProfiles(usbReader.profiles) }
                                 .font(.caption)
                         }
                     }

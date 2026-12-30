@@ -10,6 +10,8 @@ struct EPDGCheckSheet: View {
     @State private var isChecking = false
     @State private var result: EPDGCheckResult?
     @State private var cachedNotice = false
+    @State private var checkTask: Task<Void, Never>?
+    @State private var lastResultUsedCustomHost = false
 
     private var previewFlag: String {
         let digits = plmnInput.filter(\.isNumber)
@@ -34,7 +36,7 @@ struct EPDGCheckSheet: View {
                         Button {
                             plmnInput = id.plmn
                             customHostInput = ""
-                            Task { await runCheck() }
+                            startCheck()
                         } label: {
                             HStack {
                                 Text(CountryLookup.flag(forPLMN: id.plmn))
@@ -75,7 +77,7 @@ struct EPDGCheckSheet: View {
                         .font(.caption.monospaced())
 
                     Button {
-                        Task { await runCheck() }
+                        startCheck()
                     } label: {
                         HStack {
                             Spacer()
@@ -130,25 +132,27 @@ struct EPDGCheckSheet: View {
                                 .foregroundStyle(res.systemIsFakeIP ? .orange : .secondary)
                         }
 
-                        if res.verdict == .supported, let firstIP = res.allRealIPs.first, !res.plmn.isEmpty {
+                        let hasCustomHost = !customHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || lastResultUsedCustomHost
+                        if res.verdict == .supported, let firstIP = res.allRealIPs.first, !res.plmn.isEmpty, !hasCustomHost {
                             Button {
                                 UserDefaults.standard.set(firstIP, forKey: "simdeck.real_epdg.\(res.plmn)")
                                 if activeIdentity?.plmn == res.plmn {
                                     voWiFiManager.loadCachedRealEPDGIP(for: activeIdentity)
                                 }
                                 cachedNotice = true
+                                SimDeckHaptics.success()
                             } label: {
                                 Label(cachedNotice ? "已缓存真实 IP (\(firstIP))" : "缓存真实 ePDG IP (\(firstIP))", systemImage: cachedNotice ? "checkmark.circle.fill" : "square.and.arrow.down")
                                     .font(.caption.weight(.semibold))
+                                    .foregroundStyle(cachedNotice ? Color.green : Color.accentColor)
                             }
                         }
 
-                        Button {
-                            UIPasteboard.general.string = res.formattedReport()
-                        } label: {
-                            Label("复制检测报告", systemImage: "doc.on.doc")
-                                .font(.caption)
-                        }
+                        SimDeckCopyButton(
+                            textToCopy: res.formattedReport(),
+                            label: "复制检测报告",
+                            copiedLabel: "已复制报告"
+                        )
                     }
 
                     Section(res.verdict == .supported ? "拉起注意事项" : "无法拉起时，需要做什么") {
@@ -171,7 +175,7 @@ struct EPDGCheckSheet: View {
                         Button {
                             plmnInput = preset.plmn
                             customHostInput = ""
-                            Task { await runCheck() }
+                            startCheck()
                         } label: {
                             HStack(spacing: 10) {
                                 Text(CountryLookup.flag(forPLMN: preset.plmn))
@@ -200,15 +204,28 @@ struct EPDGCheckSheet: View {
                     plmnInput = id.plmn
                 }
             }
+            .onDisappear {
+                checkTask?.cancel()
+                checkTask = nil
+                isChecking = false
+            }
         }
     }
 
-    private func runCheck() async {
+    private func startCheck() {
+        checkTask?.cancel()
         isChecking = true
         cachedNotice = false
-        let res = await EPDGCompatibilityChecker.check(plmn: plmnInput, customHost: customHostInput)
-        result = res
-        isChecking = false
+        let plmnSnapshot = plmnInput
+        let customSnapshot = customHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        checkTask = Task {
+            let res = await EPDGCompatibilityChecker.check(plmn: plmnSnapshot, customHost: customSnapshot)
+            guard !Task.isCancelled else { return }
+            result = res
+            lastResultUsedCustomHost = !customSnapshot.isEmpty
+            isChecking = false
+            checkTask = nil
+        }
     }
 
     private func iconName(for verdict: EPDGCheckVerdict) -> String {

@@ -18,6 +18,7 @@ final class CardVisualStore: ObservableObject {
     private let maskedStorageKey = "simdeck.card_phone_masked.v1"
     private var themeOverrides: [String: String] = [:]
     private var maskedCardIDs: Set<String> = []
+    private var writeGenerations: [String: UInt64] = [:]
 
     private let bgDir: URL = {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -86,26 +87,63 @@ final class CardVisualStore: ObservableObject {
         return memoryImages.object(forKey: key as NSString) != nil || FileManager.default.fileExists(atPath: file.path)
     }
 
+    private func bumpGeneration(for key: String) -> UInt64 {
+        let next = (writeGenerations[key] ?? 0) &+ 1
+        writeGenerations[key] = next
+        return next
+    }
+
     func setCustomBackground(imageData: Data, for cardID: UUID) {
         let key = cardID.uuidString
+        let gen = bumpGeneration(for: key)
         let file = bgDir.appendingPathComponent("\(key).jpg")
-        // Decode, downscale, encode, and write atomically off the MainActor to keep UI silky smooth.
+        let tempFile = bgDir.appendingPathComponent("\(key).\(gen).tmp")
+        // Decode, downscale, encode, and stage to a temp file off the MainActor to keep UI silky smooth.
         Task.detached(priority: .userInitiated) { [weak self] in
             var resultImage: UIImage?
+            var stagedData: Data?
             if let source = UIImage(data: imageData) {
                 let resized = Self.downscaleOffMain(image: source, maxDimension: 1200)
                 if let jpeg = resized.jpegData(compressionQuality: 0.82) {
-                    try? jpeg.write(to: file, options: .atomic)
+                    stagedData = jpeg
                     resultImage = resized
                 }
             }
             if resultImage == nil {
-                try? imageData.write(to: file, options: .atomic)
+                stagedData = imageData
                 resultImage = UIImage(data: imageData)
             }
+            var wroteTemp = false
+            if let stagedData {
+                do {
+                    try stagedData.write(to: tempFile, options: .atomic)
+                    wroteTemp = true
+                } catch {
+                    wroteTemp = false
+                }
+            }
             let finalImg = resultImage
+            let didWriteTemp = wroteTemp
             await MainActor.run {
-                guard let self else { return }
+                guard let self, self.writeGenerations[key] == gen else {
+                    if didWriteTemp { try? FileManager.default.removeItem(at: tempFile) }
+                    return
+                }
+                if didWriteTemp {
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        do {
+                            _ = try FileManager.default.replaceItemAt(file, withItemAt: tempFile)
+                        } catch {
+                            try? FileManager.default.removeItem(at: file)
+                            try? FileManager.default.moveItem(at: tempFile, to: file)
+                        }
+                    } else {
+                        try? FileManager.default.moveItem(at: tempFile, to: file)
+                    }
+                    if FileManager.default.fileExists(atPath: tempFile.path) {
+                        try? FileManager.default.removeItem(at: tempFile)
+                    }
+                }
                 if let finalImg {
                     self.memoryImages.setObject(finalImg, forKey: key as NSString)
                 }
@@ -116,6 +154,7 @@ final class CardVisualStore: ObservableObject {
 
     func clearCustomBackground(for cardID: UUID) {
         let key = cardID.uuidString
+        _ = bumpGeneration(for: key)
         let file = bgDir.appendingPathComponent("\(key).jpg")
         try? FileManager.default.removeItem(at: file)
         memoryImages.removeObject(forKey: key as NSString)
@@ -125,6 +164,7 @@ final class CardVisualStore: ObservableObject {
     /// Removes all persisted visual customization when a card is deleted.
     func removeAllData(for cardID: UUID) {
         let key = cardID.uuidString
+        _ = bumpGeneration(for: key)
         let file = bgDir.appendingPathComponent("\(key).jpg")
         try? FileManager.default.removeItem(at: file)
         memoryImages.removeObject(forKey: key as NSString)
@@ -890,31 +930,43 @@ struct CardAppearanceSheet: View {
             Form {
                 Section("实时预览") {
                     let previewKey = currentOverride == "AUTO" ? (resolvedISO ?? "OBSIDIAN") : currentOverride
-                    ZStack {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text(CountryCardTheme.englishName(forISO: resolvedISO))
+                                .font(.caption2.weight(.bold))
+                                .tracking(1.2)
+                                .foregroundStyle(
+                                    visualStore.hasCustomBackground(for: cardID) || !CountryCardTheme.usesLightBackground(themeKey: previewKey)
+                                        ? Color.white.opacity(0.92)
+                                        : Color.black.opacity(0.68)
+                                )
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 156)
+                    .background {
                         if let custom = visualStore.customBackgroundImage(for: cardID) {
-                            Image(uiImage: custom)
-                                .resizable()
-                                .scaledToFill()
+                            GeometryReader { geo in
+                                Image(uiImage: custom)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                                    .clipped()
+                            }
+                            .overlay {
+                                LinearGradient(
+                                    colors: [Color.black.opacity(0.32), .clear, Color.black.opacity(0.55)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            }
                         } else {
                             CountryCardArtwork(themeKey: previewKey, seed: cardTitle)
                         }
-                        VStack {
-                            HStack {
-                                Spacer()
-                                Text(CountryCardTheme.englishName(forISO: resolvedISO))
-                                    .font(.caption2.weight(.bold))
-                                    .tracking(1.2)
-                                    .foregroundStyle(
-                                        visualStore.hasCustomBackground(for: cardID) || !CountryCardTheme.usesLightBackground(themeKey: previewKey)
-                                            ? Color.white.opacity(0.92)
-                                            : Color.black.opacity(0.68)
-                                    )
-                            }
-                            Spacer()
-                        }
-                        .padding(16)
                     }
-                    .frame(height: 156)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                     .listRowBackground(Color.clear)
