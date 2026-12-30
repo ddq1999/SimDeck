@@ -1,0 +1,78 @@
+version: 2.1
+
+parameters:
+  run_tests:
+    type: boolean
+    default: true
+
+jobs:
+  build-unsigned-ipa:
+    macos:
+      xcode: "27.1.0"
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - checkout
+      - run:
+          name: Check Xcode version
+          command: |
+            xcodebuild -version
+            sw_vers
+      - run:
+          name: Install XcodeGen
+          command: |
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen
+            fi
+            xcodegen --version
+      - run:
+          name: Generate Xcode project
+          command: xcodegen generate
+      - when:
+          condition: << pipeline.parameters.run_tests >>
+          steps:
+            - run:
+                name: Run simulator regression tests
+                command: bash scripts/test-ios.sh
+      - run:
+          name: Build unsigned Release app
+          command: |
+            set -o pipefail
+            xcodebuild \
+              -project SimDeck.xcodeproj \
+              -scheme SimDeck \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build/DerivedData \
+              -skipPackagePluginValidation \
+              -skipMacroValidation \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              AD_HOC_CODE_SIGNING_ALLOWED=NO \
+              build
+      - run:
+          name: Package unsigned IPA
+          command: |
+            set -euo pipefail
+            APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SimDeck.app"
+            test -d "$APP_PATH"
+            rm -rf build/ipa build/SimDeck-unsigned.ipa
+            mkdir -p build/ipa/Payload
+            cp -R "$APP_PATH" build/ipa/Payload/
+            (cd build/ipa && zip -rq ../SimDeck-unsigned.ipa Payload)
+            ls -lh build/SimDeck-unsigned.ipa
+            shasum -a 256 build/SimDeck-unsigned.ipa
+      - store_artifacts:
+          path: build/SimDeck-unsigned.ipa
+          destination: SimDeck-unsigned.ipa
+
+workflows:
+  build-unsigned-ipa:
+    jobs:
+      - build-unsigned-ipa
