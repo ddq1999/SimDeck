@@ -1059,45 +1059,54 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const effectiveTimeout = (typeof timeoutMs === 'number' && timeoutMs > 0)
       ? timeoutMs
       : ((method === 'GET' && (path === '/api/snapshot' || path === '/api/status')) ? 12000 : (method === 'GET' ? 12000 : 60000));
-    const opts = {
-      method,
-      headers: { 'Authorization': 'Bearer ' + STATE.token },
-      cache: 'no-store'
-    };
-    if(body !== undefined){
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
-    }
-    let controller = null;
-    let timer = null;
-    if(typeof AbortController !== 'undefined'){
-      controller = new AbortController();
-      opts.signal = controller.signal;
-      timer = setTimeout(() => controller.abort(), effectiveTimeout);
-    }
-    try{
-      const resp = await fetch(path, opts);
-      const text = await resp.text();
-      let data = {};
-      try { data = text ? JSON.parse(text) : {}; } catch(_) {}
-      if(resp.status === 401){
-        throw Object.assign(new Error('令牌无效或已轮换，请重新登录'), { status: 401, data });
+    const maxAttempts = (method === 'GET') ? 2 : 1;
+    const reqGen = STATE.sessionGen;
+    for(let attempt = 1; attempt <= maxAttempts; attempt++){
+      const opts = {
+        method,
+        headers: { 'Authorization': 'Bearer ' + STATE.token },
+        cache: 'no-store'
+      };
+      if(body !== undefined){
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
       }
-      if(resp.status === 429){
-        const waitSec = (data.retry_after_seconds != null) ? data.retry_after_seconds : 120;
-        throw Object.assign(new Error('失败次数过多，已锁定 ' + waitSec + ' 秒'), { status: 429, data });
+      let controller = null;
+      let timer = null;
+      if(typeof AbortController !== 'undefined'){
+        controller = new AbortController();
+        opts.signal = controller.signal;
+        timer = setTimeout(() => controller.abort(), effectiveTimeout);
       }
-      if(!resp.ok){
-        throw Object.assign(new Error(data.error || ('请求失败 (' + resp.status + ')')), { status: resp.status, data });
+      try{
+        const resp = await fetch(path, opts);
+        const text = await resp.text();
+        let data = {};
+        try { data = text ? JSON.parse(text) : {}; } catch(_) {}
+        if(resp.status === 401){
+          throw Object.assign(new Error('令牌无效或已轮换，请重新登录'), { status: 401, data });
+        }
+        if(resp.status === 429){
+          const waitSec = (data.retry_after_seconds != null) ? data.retry_after_seconds : 120;
+          throw Object.assign(new Error('失败次数过多，已锁定 ' + waitSec + ' 秒'), { status: 429, data });
+        }
+        if(!resp.ok){
+          throw Object.assign(new Error(data.error || ('请求失败 (' + resp.status + ')')), { status: resp.status, data });
+        }
+        return data;
+      }catch(err){
+        if(err && err.name === 'AbortError'){
+          throw Object.assign(new Error('请求超时，请检查网络连接'), { isTimeout: true });
+        }
+        const isTransientNetErr = !err || (err.status == null && !err.isTimeout);
+        if(attempt < maxAttempts && isTransientNetErr && reqGen === STATE.sessionGen){
+          await new Promise(r => setTimeout(r, 350));
+          continue;
+        }
+        throw err;
+      }finally{
+        if(timer !== null) clearTimeout(timer);
       }
-      return data;
-    }catch(err){
-      if(err && err.name === 'AbortError'){
-        throw Object.assign(new Error('请求超时，请检查网络连接'), { isTimeout: true });
-      }
-      throw err;
-    }finally{
-      if(timer !== null) clearTimeout(timer);
     }
   }
 

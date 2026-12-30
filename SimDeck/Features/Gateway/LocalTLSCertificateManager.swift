@@ -610,8 +610,11 @@ final class LocalTLSManager: ObservableObject {
     // MARK: - NWParameters Factory for LocalGatewayServer
 
     func makeNWParameters(lanIPs: [String]) throws -> NWParameters {
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+
         guard mode != .off else {
-            let params = NWParameters.tcp
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             return params
         }
@@ -619,7 +622,7 @@ final class LocalTLSManager: ObservableObject {
         let secIdentity: sec_identity_t
         switch mode {
         case .off:
-            let params = NWParameters.tcp
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             return params
         case .selfSigned:
@@ -672,7 +675,8 @@ final class LocalTLSManager: ObservableObject {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, secIdentity)
         sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
-        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
+        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
         return params
     }

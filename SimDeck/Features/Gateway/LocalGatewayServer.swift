@@ -59,6 +59,7 @@ final class LocalGatewayServer: ObservableObject {
     @Published private(set) var requestCount = 0
     @Published private(set) var blockedAuthCount = 0
     @Published private(set) var lockedIPCount = 0
+    @Published private(set) var lastConnectionNote = ""
     @Published private(set) var localAddresses: [String] = []
     @Published private(set) var accessToken: String = ""
 
@@ -227,6 +228,7 @@ final class LocalGatewayServer: ObservableObject {
         }
         desiredRunning = true
         restartBackoffAttempt = 0
+        lastConnectionNote = ""
         restartTask?.cancel()
         restartTask = nil
         recoveryTask?.cancel()
@@ -441,15 +443,17 @@ final class LocalGatewayServer: ObservableObject {
         }
 
         let becameSatisfied = (prevStatus != .satisfied && status == .satisfied)
-        let addressesChanged = (sortedFresh != lastAddressFingerprint)
+        let prevSet = Set(lastAddressFingerprint)
+        let freshSet = Set(sortedFresh)
+        let lostExistingIP = !prevSet.isSubset(of: freshSet)
         lastPathStatus = status
         lastAddressFingerprint = sortedFresh
 
-        if becameSatisfied || addressesChanged {
+        if becameSatisfied || lostExistingIP {
             pathRecycleDebounceTask?.cancel()
-            let reason = becameSatisfied ? "网络恢复" : "网卡/IP 变更"
+            let reason = becameSatisfied ? "网络恢复" : "监听网卡变更"
             pathRecycleDebounceTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled, let self, self.desiredRunning else { return }
                 self.refreshLocalAddresses()
                 self.lastAddressFingerprint = self.localAddresses.sorted()
@@ -492,9 +496,9 @@ final class LocalGatewayServer: ObservableObject {
         if isStarting {
             return
         }
-        if !prevAddrs.isEmpty && prevAddrs != currentAddrs {
+        if !prevAddrs.isEmpty && !Set(prevAddrs).isSubset(of: Set(currentAddrs)) {
             lastAddressFingerprint = currentAddrs
-            recycleListenerPreservingSession(reason: "前台检测到 IP 变更")
+            recycleListenerPreservingSession(reason: "前台检测到网卡变更")
             return
         }
 
@@ -642,6 +646,9 @@ final class LocalGatewayServer: ObservableObject {
     nonisolated private func accept(connection: NWConnection) {
         let remoteIP = Self.extractRemoteIP(connection.endpoint)
         guard Self.isPrivateNetworkIP(remoteIP) else {
+            Task { @MainActor [weak self] in
+                self?.lastConnectionNote = "已拦截非私网来源：\(remoteIP.isEmpty ? "未知" : remoteIP)"
+            }
             connection.cancel()
             return
         }
@@ -652,22 +659,28 @@ final class LocalGatewayServer: ObservableObject {
             switch state {
             case .ready:
                 waitingGrace.cancel()
-            case .waiting:
+            case .waiting(let err):
                 let timeout = DispatchWorkItem { [weak self, weak connection] in
                     guard let conn = connection else { return }
+                    Task { @MainActor [weak self] in
+                        self?.lastConnectionNote = "连接等待超时（\(remoteIP)）：\(err.localizedDescription)"
+                    }
                     self?.connections.remove(conn)
                     conn.cancel()
                 }
                 if waitingGrace.setIfNil(timeout) {
-                    q.asyncAfter(deadline: .now() + 3.0, execute: timeout)
+                    q.asyncAfter(deadline: .now() + 10.0, execute: timeout)
                 }
             case .cancelled:
                 waitingGrace.cancel()
                 if let conn = connection {
                     self?.connections.remove(conn)
                 }
-            case .failed:
+            case .failed(let err):
                 waitingGrace.cancel()
+                Task { @MainActor [weak self] in
+                    self?.lastConnectionNote = "连接/TLS 异常（\(remoteIP)）：\(err.localizedDescription)"
+                }
                 if let conn = connection {
                     self?.connections.remove(conn)
                     conn.cancel()
@@ -856,6 +869,7 @@ final class LocalGatewayServer: ObservableObject {
             refreshLockedIPCount(now: now)
         }
         requestCount += 1
+        if !lastConnectionNote.isEmpty { lastConnectionNote = "" }
 
         switch (method, path) {
         case ("GET", "/api/snapshot"):
@@ -1917,7 +1931,11 @@ final class LocalGatewayServer: ObservableObject {
 
     nonisolated private func finishGracefulClose(on conn: NWConnection, totalBytes: Int) {
         let q = netQueue
-        let hardDeadlineSec = min(15.0, max(5.0, Double(totalBytes) / 262_144.0))
+        // Give remote Tailscale/DERP/5G clients ample time to receive and ACK the full buffered
+        // response + TLS close_notify before falling back to conn.cancel() (which sends TCP RST).
+        // Fast clients finish in ~1ms as soon as drainUntilEOF observes EOF.
+        let drainGraceSec = min(20.0, max(6.0, Double(totalBytes) / 32_768.0))
+        let hardDeadlineSec = drainGraceSec + 10.0
         let hardCancelWork = DispatchWorkItem { [weak self, weak conn] in
             guard let conn else { return }
             self?.connections.remove(conn)
@@ -1933,7 +1951,7 @@ final class LocalGatewayServer: ObservableObject {
                 self?.connections.remove(conn)
                 conn.cancel()
             }
-            q.asyncAfter(deadline: .now() + 0.25, execute: cancelWork)
+            q.asyncAfter(deadline: .now() + drainGraceSec, execute: cancelWork)
 
             @Sendable func drainUntilEOF() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] _, _, isComplete, err in

@@ -137,6 +137,12 @@ struct GatewayView: View {
                             }
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            if !localServer.lastConnectionNote.isEmpty {
+                                Text(localServer.lastConnectionNote)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(2)
+                            }
                         }
                         .padding(.vertical, 2)
                         .transition(.opacity.combined(with: .move(edge: .top)))
