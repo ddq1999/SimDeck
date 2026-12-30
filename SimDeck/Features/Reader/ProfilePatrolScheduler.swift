@@ -370,7 +370,7 @@ final class ProfilePatrolScheduler: ObservableObject {
             // Switch profile if not already enabled, and strictly verify switch succeeded
             let currentlyEnabled = reader.profiles.first(where: \.isEnabled)?.iccid == profile.iccid
             if !currentlyEnabled {
-                let switched = await reader.setProfileEnabled(profile, enabled: true, allowDuringPatrol: true)
+                let switched = await reader.setProfileEnabled(profile, enabled: true, allowDuringPatrol: true, refreshNotifications: false)
                 if switched {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
@@ -541,7 +541,7 @@ final class ProfilePatrolScheduler: ObservableObject {
         guard manager.callState == .idle else { return deferred }
         guard matches(), let profile = reader.profiles.first(where: { $0.iccid == request.iccid }) else { return disconnected }
         if !profile.isEnabled {
-            guard await reader.setProfileEnabled(profile, enabled: true, allowDuringPatrol: true) else {
+            guard await reader.setProfileEnabled(profile, enabled: true, allowDuringPatrol: true, refreshNotifications: false) else {
                 return "\(label) · 切回失败：\(reader.lastError ?? "请重新读卡并重试")"
             }
             try? await Task.sleep(for: .milliseconds(1500))

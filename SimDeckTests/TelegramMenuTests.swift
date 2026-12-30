@@ -10,11 +10,14 @@ final class TelegramMenuTests: XCTestCase {
         for allow in [true, false] {
             for connected in [true, false] {
                 let rows = TelegramMenu.mainRows(cards: 7, unread: 2, connected: connected, allowSMS: allow)
+                let actions = callbacks(rows)
                 XCTAssertEqual(rows.map(\.count), [2, 2, 2])
-                XCTAssertEqual(callbacks(rows).contains("cmd:sms_start"), allow)
-                XCTAssertEqual(callbacks(rows).contains("cmd:patrol"), !allow)
-                XCTAssertTrue(callbacks(rows).contains("cmd:more"))
-                XCTAssertFalse(callbacks(rows).contains("cmd:vowifi_off"))
+                XCTAssertEqual(actions.contains("cmd:sms_start"), allow)
+                XCTAssertEqual(actions.contains("cmd:patrol"), !allow)
+                XCTAssertEqual(actions.contains("cmd:vowifi_on"), !connected)
+                XCTAssertEqual(actions.contains("cmd:connection"), connected)
+                XCTAssertTrue(actions.contains("cmd:more"))
+                XCTAssertFalse(actions.contains("cmd:vowifi_off"))
                 XCTAssertTrue(JSONSerialization.isValidJSONObject(TelegramMenu.keyboard(rows)))
             }
         }

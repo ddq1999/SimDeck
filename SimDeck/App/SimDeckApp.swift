@@ -51,7 +51,8 @@ struct SimDeckApp: App {
                                 privacyManager.lockIfNeeded()
                             } else if newPhase == .active {
                                 privacyManager.clearAuthTransition()
-                                LocalGatewayServer.shared.refreshLocalAddresses()
+                                LocalGatewayServer.shared.ensureHealthyOnForeground()
+                                BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: container.voWiFiManager)
                                 Task {
                                     await CloudflareACMEClient.shared.checkAndAutoRenewIfNeeded()
                                 }

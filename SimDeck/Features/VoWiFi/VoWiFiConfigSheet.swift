@@ -32,10 +32,31 @@ struct VoWiFiConfigSheet: View {
 
     private func applyPreset(_ preset: CarrierVoWiFiPreset) {
         voWiFiManager.customAPN = preset.apn
-        voWiFiManager.customIMSDomain = preset.imsDomain
         voWiFiManager.customSMSC = preset.smsc
         voWiFiManager.useDoHBypassFakeIP = preset.recommendDoH
-        presetAppliedToast = "已套用 \(preset.name) 推荐配置"
+
+        var notes: [String] = []
+        if let activePLMN = identity?.plmn, !activePLMN.isEmpty, activePLMN != preset.plmn {
+            // Avoid poisoning IMS Domain with a mismatched PLMN (e.g. applying 23415 preset to a 23487 SIM)
+            voWiFiManager.customIMSDomain = ""
+            notes.append("当前卡 PLMN \(activePLMN) 与预设 \(preset.plmn) 不同，IMS Domain 保持自动推导")
+        } else {
+            voWiFiManager.customIMSDomain = preset.imsDomain
+        }
+
+        let isUKOrLebara = preset.plmn.hasPrefix("234") || preset.id.hasPrefix("lebara-")
+        if isUKOrLebara,
+           voWiFiManager.deviceModelPreset == .custom,
+           voWiFiManager.customIMEI.filter(\.isNumber).isEmpty {
+            voWiFiManager.deviceModelPreset = .iPhone16Pro
+            notes.append("已自动启用 iPhone 16 Pro 模拟 IMEI 以防 403 拒签")
+        }
+
+        if notes.isEmpty {
+            presetAppliedToast = "已套用 \(preset.name) 推荐配置"
+        } else {
+            presetAppliedToast = "已套用 \(preset.name)（\(notes.joined(separator: "；"))）"
+        }
     }
 
     var body: some View {

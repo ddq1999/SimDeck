@@ -468,7 +468,13 @@ final class G711RTPEngine: @unchecked Sendable {
         if let wbE { E_IF_exit(wbE) }
         if let wbD { D_IF_exit(wbD) }
         if wasRunning {
-            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            let session = AVAudioSession.sharedInstance()
+            if resetControls {
+                try? session.overrideOutputAudioPort(.none)
+            }
+            if !BackgroundKeepAlive.shared.isKeepAliveRunning {
+                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            }
         }
     }
 

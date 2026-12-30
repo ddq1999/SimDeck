@@ -18,7 +18,7 @@ enum TelegramMenu {
         [
             [button(cards > 0 ? "卡片 · \(cards)" : "卡片", "cmd:list"),
              button(unread > 0 ? "收件箱 · \(unread)" : "收件箱", "cmd:recent")],
-            [button(connected ? "管理连接" : "连接 VoWiFi", "cmd:connection"),
+            [connected ? button("管理连接", "cmd:connection") : button("开启 VoWiFi", "cmd:vowifi_on"),
              allowSMS ? button("写短信", "cmd:sms_start") : button("多卡巡检", "cmd:patrol")],
             [refresh("cmd:status"), button("更多 ›", "cmd:more")]
         ]

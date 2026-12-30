@@ -313,8 +313,9 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     @discardableResult
-    private func performReadCard(slotName: String, appendLogs: Bool) async -> (succeeded: Bool, error: String?) {
+    private func performReadCard(slotName: String, appendLogs: Bool, skipEUICCInfo2: Bool = false) async -> (succeeded: Bool, error: String?) {
         let gen = connectionGeneration
+        let cachedInfo = self.euiccInfo
         statusMessage = "正在读取 eUICC 信息与 Profile 列表…"
 
         do {
@@ -373,25 +374,31 @@ final class USBSmartCardReaderManager: ObservableObject {
                 }
 
                 // 5. GetEUICCInfo2 (BF22 00) -> extCardResource (tag 84 in SGP.22)
-                let info2Cmd = BERTLV.encode(tag: 0xBF22, value: Data())
-                do {
-                    let info2Resp = try await Self.sendES10(card: card, payload: info2Cmd, label: "Info2", logs: &logs)
-                    let nodes = BERTLV.parse(info2Resp)
-                    if let extBytes = nodes.first(where: { $0.tag == 0xBF22 })?.first(tag: 0x84)?.value {
-                        let extNodes = BERTLV.parse(extBytes)
-                        // ETSI TS 102 226: 81=installedApp, 82=freeNonVolatileMemory, 83=freeVolatileMemory
-                        if let freeNV = extNodes.first(where: { $0.tag == 0x82 })?.value {
-                            info.freeNonVolatileBytes = BERTLV.parseUnsignedInt(freeNV)
+                if skipEUICCInfo2 && !cachedInfo.eid.isEmpty && info.eid == cachedInfo.eid {
+                    info.freeNonVolatileBytes = cachedInfo.freeNonVolatileBytes
+                    info.freeVolatileBytes = cachedInfo.freeVolatileBytes
+                    logs.append("Info2 skipped (cached chip metadata)")
+                } else {
+                    let info2Cmd = BERTLV.encode(tag: 0xBF22, value: Data())
+                    do {
+                        let info2Resp = try await Self.sendES10(card: card, payload: info2Cmd, label: "Info2", logs: &logs)
+                        let nodes = BERTLV.parse(info2Resp)
+                        if let extBytes = nodes.first(where: { $0.tag == 0xBF22 })?.first(tag: 0x84)?.value {
+                            let extNodes = BERTLV.parse(extBytes)
+                            // ETSI TS 102 226: 81=installedApp, 82=freeNonVolatileMemory, 83=freeVolatileMemory
+                            if let freeNV = extNodes.first(where: { $0.tag == 0x82 })?.value {
+                                info.freeNonVolatileBytes = BERTLV.parseUnsignedInt(freeNV)
+                            }
+                            if let freeV = extNodes.first(where: { $0.tag == 0x83 })?.value {
+                                info.freeVolatileBytes = BERTLV.parseUnsignedInt(freeV)
+                            }
+                            logs.append("Info2 mem: NV=\(info.freeNonVolatileBytes ?? 0) RAM=\(info.freeVolatileBytes ?? 0)")
+                        } else if !info2Resp.isEmpty {
+                            logs.append("Info2 extCardResource(84) miss: \(Self.hexPreview(info2Resp))")
                         }
-                        if let freeV = extNodes.first(where: { $0.tag == 0x83 })?.value {
-                            info.freeVolatileBytes = BERTLV.parseUnsignedInt(freeV)
-                        }
-                        logs.append("Info2 mem: NV=\(info.freeNonVolatileBytes ?? 0) RAM=\(info.freeVolatileBytes ?? 0)")
-                    } else if !info2Resp.isEmpty {
-                        logs.append("Info2 extCardResource(84) miss: \(Self.hexPreview(info2Resp))")
+                    } catch {
+                        logs.append("Info2 err: \(error.localizedDescription)")
                     }
-                } catch {
-                    logs.append("Info2 err: \(error.localizedDescription)")
                 }
 
                 // 6. GetProfilesInfo (BF2D 00)
@@ -447,7 +454,12 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     @discardableResult
-    func setProfileEnabled(_ profile: EUICCProfile, enabled: Bool, allowDuringPatrol: Bool = false) async -> Bool {
+    func setProfileEnabled(
+        _ profile: EUICCProfile,
+        enabled: Bool,
+        allowDuringPatrol: Bool = false,
+        refreshNotifications: Bool = true
+    ) async -> Bool {
         guard let slotName = connectedSlotName else {
             lastError = "未连接 USB 读卡器"
             return false
@@ -471,6 +483,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         var opLogs: [String] = []
         let currentlyEnabled = profiles.first(where: { $0.isEnabled && $0.iccid != profile.iccid })
         let switchTarget = downloadTarget
+        let knownChip = !euiccInfo.eid.isEmpty
 
         do {
             try await withCardSession(slotName: slotName) { card, _ in
@@ -529,8 +542,8 @@ final class USBSmartCardReaderManager: ObservableObject {
                 }
             }
             self.debugLogs.append(contentsOf: opLogs)
-            let readRes = await performReadCard(slotName: slotName, appendLogs: true)
-            if let currentSlot = connectedSlotName, !euiccInfo.eid.isEmpty {
+            let readRes = await performReadCard(slotName: slotName, appendLogs: true, skipEUICCInfo2: knownChip)
+            if refreshNotifications, let currentSlot = connectedSlotName, !euiccInfo.eid.isEmpty {
                 await performRefreshNotifications(slotName: currentSlot, eid: euiccInfo.eid, updateLastError: false)
             }
             if !readRes.succeeded {
@@ -557,7 +570,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             let originalErr = error.localizedDescription
             self.debugLogs.append(contentsOf: opLogs)
             if connectedSlotName == slotName {
-                _ = await performReadCard(slotName: slotName, appendLogs: true)
+                _ = await performReadCard(slotName: slotName, appendLogs: true, skipEUICCInfo2: knownChip)
             }
             lastError = originalErr
             statusMessage = originalErr

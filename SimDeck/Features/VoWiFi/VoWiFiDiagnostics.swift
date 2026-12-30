@@ -58,15 +58,37 @@ struct CarrierVoWiFiPreset: Identifiable, Equatable {
             tip: "Telefónica DE 底层，部分子品牌使用 PLMN 26203。"
         ),
         .init(
+            id: "lebara-de",
+            flag: "🇩🇪",
+            name: "Lebara DE（德国 · O2 DE）",
+            plmn: "26207",
+            apn: "ims",
+            imsDomain: "ims.mnc007.mcc262.3gppnetwork.org",
+            smsc: "+491760000443",
+            recommendDoH: false,
+            tip: "Telefónica O2 DE 底层网络，建议关闭 DoH 以保留代理域名分流规则。"
+        ),
+        .init(
+            id: "lebara-uk-23487",
+            flag: "🇬🇧",
+            name: "Lebara UK（英国 · PLMN 23487）",
+            plmn: "23487",
+            apn: "ims",
+            imsDomain: "ims.mnc087.mcc234.3gppnetwork.org",
+            smsc: "+447785016005",
+            recommendDoH: false,
+            tip: "Lebara UK 独立 MNC 087 核心网，建议关闭 DoH 配合英国节点域名规则，并启用预设机型 IMEI。"
+        ),
+        .init(
             id: "lebara-uk",
             flag: "🇬🇧",
-            name: "Lebara UK（英国）",
+            name: "Lebara UK（英国 · 23415 Vodafone）",
             plmn: "23415",
             apn: "ims",
             imsDomain: "ims.mnc015.mcc234.3gppnetwork.org",
             smsc: "+447785016005",
-            recommendDoH: true,
-            tip: "Vodafone UK 底层网络，支持收发短信与 AMR-WB 语音。"
+            recommendDoH: false,
+            tip: "Vodafone UK 底层网络，支持收发短信与 AMR-WB 语音；建议关闭 DoH 配合英国节点域名分流。"
         ),
         .init(
             id: "voxi-uk",
@@ -135,6 +157,17 @@ struct CarrierVoWiFiPreset: Identifiable, Equatable {
             tip: "需在 Free 官网后台手动开启 VoWiFi 选项。"
         ),
         .init(
+            id: "lebara-fr",
+            flag: "🇫🇷",
+            name: "Lebara FR（法国 · SFR）",
+            plmn: "20810",
+            apn: "ims",
+            imsDomain: "ims.mnc010.mcc208.3gppnetwork.org",
+            smsc: "+33609001390",
+            recommendDoH: false,
+            tip: "SFR 底层网络，建议关闭 DoH 以保留法国/欧洲节点域名分流规则。"
+        ),
+        .init(
             id: "movistar-es",
             flag: "🇪🇸",
             name: "Movistar / O2 ES（西班牙）",
@@ -179,6 +212,28 @@ struct CarrierVoWiFiPreset: Identifiable, Equatable {
             tip: "KPN 核心网通常优先 IPv6 P-CSCF，已自动支持双栈隧道。"
         ),
         .init(
+            id: "lebara-nl",
+            flag: "🇳🇱",
+            name: "Lebara NL（荷兰 · Vodafone）",
+            plmn: "20404",
+            apn: "ims",
+            imsDomain: "ims.mnc004.mcc204.3gppnetwork.org",
+            smsc: "+316540950000",
+            recommendDoH: false,
+            tip: "Vodafone NL 底层网络（部分卡为 KPN 20408），建议关闭 DoH 配合荷兰/欧洲出口规则。"
+        ),
+        .init(
+            id: "lebara-dk",
+            flag: "🇩🇰",
+            name: "Lebara DK（丹麦 · Telenor）",
+            plmn: "23802",
+            apn: "ims",
+            imsDomain: "ims.mnc002.mcc238.3gppnetwork.org",
+            smsc: "+4540590000",
+            recommendDoH: false,
+            tip: "Telenor DK 底层网络，建议关闭 DoH 配合丹麦/欧洲出口规则。"
+        ),
+        .init(
             id: "orange-pl",
             flag: "🇵🇱",
             name: "Orange PL / Flex（波兰）",
@@ -199,6 +254,17 @@ struct CarrierVoWiFiPreset: Identifiable, Equatable {
             smsc: "+41794999000",
             recommendDoH: true,
             tip: "支持国际漫游 Wi-Fi Calling，默认使用 AES-GCM/CBC。"
+        ),
+        .init(
+            id: "lebara-ch",
+            flag: "🇨🇭",
+            name: "Lebara CH（瑞士 · Sunrise）",
+            plmn: "22802",
+            apn: "ims",
+            imsDomain: "ims.mnc002.mcc228.3gppnetwork.org",
+            smsc: "+41765980000",
+            recommendDoH: false,
+            tip: "Sunrise CH 底层网络，建议关闭 DoH 配合瑞士/欧洲出口规则。"
         ),
         .init(
             id: "a1-at",
@@ -434,6 +500,17 @@ struct CarrierVoWiFiPreset: Identifiable, Equatable {
             smsc: "+61418706700",
             recommendDoH: true,
             tip: "澳洲主力运营商，支持海外 Wi-Fi Calling 收发短信。"
+        ),
+        .init(
+            id: "lebara-au",
+            flag: "🇦🇺",
+            name: "Lebara AU（澳大利亚 · Vodafone）",
+            plmn: "50503",
+            apn: "ims",
+            imsDomain: "ims.mnc003.mcc505.3gppnetwork.org",
+            smsc: "+61415011501",
+            recommendDoH: false,
+            tip: "Vodafone AU 底层网络，建议关闭 DoH 配合澳洲出口规则。"
         ),
         .init(
             id: "spark-nz",

@@ -38,11 +38,7 @@ final class VoWiFiManager: ObservableObject {
     @Published var enableBackgroundKeepAlive: Bool = true {
         didSet {
             UserDefaults.standard.set(enableBackgroundKeepAlive, forKey: Self.backgroundKeepAliveKey)
-            if !enableBackgroundKeepAlive {
-                BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
-            } else if imsRegistration != nil || isRunning {
-                BackgroundKeepAlive.shared.start()
-            }
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
         }
     }
     @Published var autoReconnectEnabled: Bool = false {
@@ -179,7 +175,7 @@ final class VoWiFiManager: ObservableObject {
                 completedStageIndex = -1
                 failedStage = .resolve
                 statusSummary = "请先在「读卡器」读取包含有效 USIM 的 eSIM 卡"
-                BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
+                BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
                 return
             }
 
@@ -197,6 +193,7 @@ final class VoWiFiManager: ObservableObject {
             currentPLMN = ""
             currentIMSI = ""
             statusSummary = "正在准备连接 VoWiFi…"
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
 
             handshakeTask = Task {
                 await startHandshake(identity: identity, usimAuth: usimAuth, generation: gen)
@@ -397,54 +394,12 @@ final class VoWiFiManager: ObservableObject {
                 if self.imsRegistration == nil {
                     self.isEnabled = false
                     self.activeStage = nil
+                    BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
                 }
             }
         }
 
-        // Stage 1: Resolve ePDG FQDN
-        VoWiFiDiagnosticsTracker.shared.recordHandshakeStarted(plmn: identity.plmn, isReconnect: isReconnect)
-        let activeIMEI = effectiveIMEI(for: identity)
-        activeStage = .resolve
-        let targetHost = effectiveEPDGHost(for: identity)
-        statusSummary = "正在解析 ePDG: \(targetHost)…"
-        log("IMSI: \(maskIMSI(identity.imsi))  PLMN: \(identity.plmn)")
-        if !identity.smsc.isEmpty {
-            log("卡内 SMSC (EF_SMSP): \(identity.smsc)")
-        } else {
-            log("卡内 SMSC (EF_SMSP): 未读到，将使用预设/手动配置")
-        }
-        log("NAI: \(identity.eapAKANAI)")
-        log("1/4 DNS 解析 \(targetHost)…")
-
-        let resolved: EPDGResolveResult
-        do {
-            resolved = try await EPDGResolver.resolve(host: targetHost)
-            guard !isStale() else { return }
-            resolvedResult = resolved
-            completedStageIndex = VoWiFiStage.resolve.rawValue
-            log("✅ DNS 成功 (\(resolved.latencyMs) ms): \(resolved.allAddresses.joined(separator: ", "))")
-        } catch {
-            guard !isStale() else { return }
-            failedStage = .resolve
-            activeStage = nil
-            isEnabled = false
-            statusSummary = error.localizedDescription
-            log("❌ \(error.localizedDescription)")
-            VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: error.localizedDescription)
-            return
-        }
-
-        guard var primaryIP = resolved.primaryAddress else {
-            guard !isStale() else { return }
-            failedStage = .resolve
-            activeStage = nil
-            isEnabled = false
-            statusSummary = "ePDG DNS 未返回可用 IP 地址"
-            VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: "ePDG DNS 未返回可用 IP 地址")
-            return
-        }
-
-        // Validate per-card SOCKS5 config BEFORE connecting (fail closed — never silently leak direct ePDG traffic)
+        // Validate per-card SOCKS5 config BEFORE Stage 1 DNS (fail closed — never silently leak direct ePDG traffic)
         let activeSocks5: SOCKS5ProxyConfig?
         if socks5ProxyEnabled {
             let host = socks5ProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -477,285 +432,386 @@ final class VoWiFiManager: ObservableObject {
             return inet_pton(AF_INET, trimmedOverride, &a4) == 1 || inet_pton(AF_INET6, trimmedOverride, &a6) == 1
         }()
 
-        if EPDGResolver.isFakeIP(primaryIP) && !overrideIsIPLiteral && (useDoHBypassFakeIP || activeSocks5 != nil) {
-            log("ℹ️ 检测到 Fake-IP (\(primaryIP))，自动通过 DoH 查询真实 ePDG IP…")
-            if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), let firstReal = realIPs.first {
-                guard !isStale() else { return }
-                cachedRealEPDGIP = firstReal
-                UserDefaults.standard.set(firstReal, forKey: "simdeck.real_epdg.\(identity.plmn)")
-                log("✅ DoH 真实 ePDG IP: \(realIPs.joined(separator: ", "))")
-                primaryIP = firstReal
-            } else if let cached = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)"), !cached.isEmpty {
-                guard !isStale() else { return }
-                cachedRealEPDGIP = cached
-                log("ℹ️ DoH 无响应，使用缓存的真实 ePDG IP: \(cached)")
-                primaryIP = cached
-            } else if activeSocks5 != nil {
-                // Never forward local Fake-IP (198.18.x.x) to a remote SOCKS5 proxy; let SOCKS5 resolve the FQDN (ATYP=0x03)
-                log("ℹ️ DoH 无响应，改为通过 SOCKS5 代理远程解析域名 \(targetHost)")
-                primaryIP = targetHost
+        // Stage 1: Resolve ePDG FQDN (with DoH / SOCKS5 ATYP=0x03 remote DNS fallback)
+        VoWiFiDiagnosticsTracker.shared.recordHandshakeStarted(plmn: identity.plmn, isReconnect: isReconnect)
+        let activeIMEI = effectiveIMEI(for: identity)
+        activeStage = .resolve
+        let targetHost = effectiveEPDGHost(for: identity)
+        statusSummary = "正在解析 ePDG: \(targetHost)…"
+        log("IMSI: \(maskIMSI(identity.imsi))  PLMN: \(identity.plmn)")
+        if !identity.smsc.isEmpty {
+            log("卡内 SMSC (EF_SMSP): \(identity.smsc)")
+        } else {
+            log("卡内 SMSC (EF_SMSP): 未读到，将使用预设/手动配置")
+        }
+        log("NAI: \(identity.eapAKANAI)")
+        log("1/4 DNS 解析 \(targetHost)…")
+
+        var rawCandidates: [String] = []
+        do {
+            let resolved = try await EPDGResolver.resolve(host: targetHost)
+            guard !isStale() else { return }
+            resolvedResult = resolved
+            completedStageIndex = VoWiFiStage.resolve.rawValue
+            log("✅ DNS 成功 (\(resolved.latencyMs) ms): \(resolved.allAddresses.joined(separator: ", "))")
+            rawCandidates = resolved.allAddresses
+
+            if let first = rawCandidates.first,
+               EPDGResolver.isFakeIP(first) && !overrideIsIPLiteral && (useDoHBypassFakeIP || activeSocks5 != nil) {
+                log("ℹ️ 检测到 Fake-IP (\(first))，自动通过 DoH 查询真实 ePDG IP…")
+                if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), !realIPs.isEmpty {
+                    guard !isStale() else { return }
+                    cachedRealEPDGIP = realIPs[0]
+                    UserDefaults.standard.set(realIPs[0], forKey: "simdeck.real_epdg.\(identity.plmn)")
+                    log("✅ DoH 真实 ePDG IP: \(realIPs.joined(separator: ", "))")
+                    rawCandidates = realIPs
+                } else if let cached = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)"), !cached.isEmpty {
+                    guard !isStale() else { return }
+                    cachedRealEPDGIP = cached
+                    log("ℹ️ DoH 无响应，使用缓存的真实 ePDG IP: \(cached)")
+                    rawCandidates = [cached]
+                } else if activeSocks5 != nil {
+                    // Never forward local Fake-IP (198.18.x.x) to a remote SOCKS5 proxy; let SOCKS5 resolve the FQDN (ATYP=0x03)
+                    log("ℹ️ DoH 无响应，改为通过 SOCKS5 代理远程解析域名 \(targetHost) (ATYP=0x03)")
+                    rawCandidates = [targetHost]
+                } else {
+                    guard !isStale() else { return }
+                    log("⚠️ DoH 未获取到真实 IP，继续尝试 \(first)")
+                }
+            }
+        } catch {
+            guard !isStale() else { return }
+            if activeSocks5 != nil && !overrideIsIPLiteral {
+                log("ℹ️ 本地 DNS 失败（\(error.localizedDescription)），已开启 SOCKS5 代理，尝试 DoH 或交由代理远程解析…")
+                if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), !realIPs.isEmpty {
+                    guard !isStale() else { return }
+                    cachedRealEPDGIP = realIPs[0]
+                    UserDefaults.standard.set(realIPs[0], forKey: "simdeck.real_epdg.\(identity.plmn)")
+                    let v4 = realIPs.filter { !$0.contains(":") }
+                    let v6 = realIPs.filter { $0.contains(":") }
+                    resolvedResult = EPDGResolveResult(host: targetHost, ipv4Addresses: v4, ipv6Addresses: v6, latencyMs: 0)
+                    completedStageIndex = VoWiFiStage.resolve.rawValue
+                    log("✅ DoH 获取真实 ePDG IP: \(realIPs.joined(separator: ", "))")
+                    rawCandidates = realIPs
+                } else {
+                    guard !isStale() else { return }
+                    completedStageIndex = VoWiFiStage.resolve.rawValue
+                    log("ℹ️ DoH 无响应，直接通过 SOCKS5 代理远程解析 \(targetHost) (ATYP=0x03)")
+                    rawCandidates = [targetHost]
+                }
             } else {
-                guard !isStale() else { return }
-                log("⚠️ DoH 未获取到真实 IP，继续尝试 \(primaryIP)")
+                failedStage = .resolve
+                activeStage = nil
+                isEnabled = false
+                statusSummary = error.localizedDescription
+                log("❌ \(error.localizedDescription)")
+                VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: error.localizedDescription)
+                return
             }
         }
 
-        // Stages 2-4: Real IKEv2 (ECP-256) + USIM EAP-AKA (00 88 00 81) + ESP Tunnel
+        // Deduplicate up to 3 candidate ePDG servers, preferring the last working IP if present
+        var dedupedServers: [String] = []
+        for addr in rawCandidates where !addr.isEmpty && !dedupedServers.contains(addr) {
+            dedupedServers.append(addr)
+        }
+        let workingCacheKey = "simdeck.last_working_epdg.\(identity.plmn)"
+        if let preferred = UserDefaults.standard.string(forKey: workingCacheKey),
+           let idx = dedupedServers.firstIndex(of: preferred), idx > 0 {
+            dedupedServers.remove(at: idx)
+            dedupedServers.insert(preferred, at: 0)
+        }
+        let candidateServers = Array(dedupedServers.prefix(3))
+        guard !candidateServers.isEmpty else {
+            guard !isStale() else { return }
+            failedStage = .resolve
+            activeStage = nil
+            isEnabled = false
+            statusSummary = "ePDG DNS 未返回可用 IP 地址"
+            VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: "ePDG DNS 未返回可用 IP 地址")
+            return
+        }
+
+        // Stages 2-4: Real IKEv2 (ECP-256) + USIM EAP-AKA (00 88 00 81) + ESP Tunnel (with multi-IP failover)
         activeStage = .ike
         statusSummary = "正在建立 IKEv2 + EAP-AKA 鉴权隧道…"
 
         let portsToTry: [UInt16] = [4500, 500]
         var lastError: Error?
+        var abortIPFailover = false
 
-        for port in portsToTry {
-            let session = IKEv2Session(
-                serverIP: primaryIP,
-                port: port,
-                identity: identity,
-                customIMEI: activeIMEI,
-                apn: customAPN,
-                socks5Proxy: activeSocks5,
-                usimAuth: { rand, autn in
-                    await MainActor.run {
-                        guard self.handshakeGeneration == gen else { return }
-                        self.completedStageIndex = max(self.completedStageIndex, VoWiFiStage.ike.rawValue)
-                        self.activeStage = .auth
-                        self.statusSummary = "正在通过 USB 读卡器执行 USIM EAP-AKA 鉴权…"
-                    }
-                    return try await usimAuth(rand, autn)
-                },
-                log: log
-            )
-            self.activeSession = session
-
-            do {
-                let tunnel = try await session.establishTunnel()
-                guard !isStale() else {
-                    session.close()
-                    return
-                }
-                self.espTunnel = tunnel
-                if !tunnel.ikeSuiteSummary.isEmpty {
-                    self.negotiatedIKESummary = tunnel.ikeSuiteSummary
-                }
-                if !tunnel.espSuiteSummary.isEmpty {
-                    self.negotiatedESPSummary = tunnel.espSuiteSummary
-                }
-                self.completedStageIndex = VoWiFiStage.tunnel.rawValue
-                self.activeStage = .ims
-
-                // Resolve P-CSCF: manual override -> CP-assigned -> internal IPv4/IPv6 DNS lookup over ESP
-                var effectivePCSCF = tunnel.pcscfAddresses
-                var effectivePCSCFv6 = tunnel.pcscfIPv6Addresses
-                let manualPCSCF = customPCSCFOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !manualPCSCF.isEmpty {
-                    if manualPCSCF.contains(":") {
-                        effectivePCSCF = []
-                        effectivePCSCFv6 = [manualPCSCF]
-                    } else {
-                        effectivePCSCF = [manualPCSCF]
-                    }
-                    log("   使用手动配置的 P-CSCF: \(manualPCSCF)")
-                } else if effectivePCSCF.isEmpty && effectivePCSCFv6.isEmpty {
-                    let domain = customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? identity.defaultIMSDomain
-                        : customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let candidates = ["pcscf.\(domain)", "sip.\(domain)", domain]
-
-                    if !tunnel.dnsAddresses.isEmpty && !tunnel.innerIPv4.isEmpty {
-                        log("   CP 未下发 P-CSCF，尝试通过隧道内 IPv4 DNS (\(tunnel.dnsAddresses.joined(separator: ", "))) 查询 A 记录…")
-                        for dnsIP in tunnel.dnsAddresses where effectivePCSCF.isEmpty {
-                            for host in candidates where effectivePCSCF.isEmpty {
-                                if let ips = try? await Self.queryInternalDNS(session: session, tunnel: tunnel, dnsIP: dnsIP, host: host), !ips.isEmpty {
-                                    effectivePCSCF = ips
-                                    log("   ✅ 内网 DNS 解析 \(host) → \(ips.joined(separator: ", "))")
-                                }
-                            }
-                        }
-                    }
-
-                    if effectivePCSCF.isEmpty && !tunnel.dnsIPv6Addresses.isEmpty && !tunnel.innerIPv6.isEmpty {
-                        log("   尝试通过隧道内 IPv6 DNS (\(tunnel.dnsIPv6Addresses.joined(separator: ", "))) 查询 AAAA 记录…")
-                        for dnsIP6 in tunnel.dnsIPv6Addresses where effectivePCSCFv6.isEmpty {
-                            for host in candidates where effectivePCSCFv6.isEmpty {
-                                if let ips = try? await Self.queryInternalDNSv6(session: session, tunnel: tunnel, dnsIPv6: dnsIP6, host: host), !ips.isEmpty {
-                                    effectivePCSCFv6 = ips
-                                    log("   ✅ 内网 IPv6 DNS 解析 \(host) → \(ips.joined(separator: ", "))")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let resolvedTunnel = UserspaceESPTunnel(
-                    initiatorSPI: tunnel.initiatorSPI,
-                    responderSPI: tunnel.responderSPI,
-                    encKeyOut: tunnel.encKeyOut,
-                    intKeyOut: tunnel.intKeyOut,
-                    encKeyIn: tunnel.encKeyIn,
-                    intKeyIn: tunnel.intKeyIn,
-                    integAlg: tunnel.integAlg,
-                    isAEAD: tunnel.isAEAD,
-                    saltOut: tunnel.saltOut,
-                    saltIn: tunnel.saltIn,
-                    innerIPv4: tunnel.innerIPv4,
-                    innerIPv6: tunnel.innerIPv6,
-                    pcscfAddresses: effectivePCSCF,
-                    pcscfIPv6Addresses: effectivePCSCFv6,
-                    dnsAddresses: tunnel.dnsAddresses,
-                    dnsIPv6Addresses: tunnel.dnsIPv6Addresses,
-                    ikeSuiteSummary: tunnel.ikeSuiteSummary,
-                    espSuiteSummary: tunnel.espSuiteSummary,
-                    initialOutboundSeq: tunnel.currentOutboundSeq()
-                )
-                self.espTunnel = resolvedTunnel
-                let innerDisplay = resolvedTunnel.innerIPv4.isEmpty ? resolvedTunnel.innerIPv6 : resolvedTunnel.innerIPv4
-                self.statusSummary = "ESP 隧道已通 (\(innerDisplay))，正在发起 IMS SIP REGISTER…"
-
-                // Stage 5: IMS SIP REGISTER over userspace ESP tunnel
-                let ims = IMSClient(
-                    session: session,
-                    tunnel: resolvedTunnel,
+        for (serverIdx, serverIP) in candidateServers.enumerated() {
+            if serverIdx > 0 {
+                log("↻ 切换候选 ePDG (\(serverIdx + 1)/\(candidateServers.count)): \(serverIP)…")
+                statusSummary = "正在尝试备用 ePDG (\(serverIP))…"
+            }
+            for port in portsToTry {
+                let session = IKEv2Session(
+                    serverIP: serverIP,
+                    port: port,
                     identity: identity,
-                    homeDomainOverride: customIMSDomain,
                     customIMEI: activeIMEI,
-                    customSMSC: customSMSC,
-                    usimAuth: usimAuth,
+                    apn: customAPN,
+                    socks5Proxy: activeSocks5,
+                    usimAuth: { rand, autn in
+                        await MainActor.run {
+                            guard self.handshakeGeneration == gen else { return }
+                            self.completedStageIndex = max(self.completedStageIndex, VoWiFiStage.ike.rawValue)
+                            self.activeStage = .auth
+                            self.statusSummary = "正在通过 USB 读卡器执行 USIM EAP-AKA 鉴权…"
+                        }
+                        return try await usimAuth(rand, autn)
+                    },
                     log: log
                 )
+                self.activeSession = session
+
                 do {
-                    guard !isStale() && self.isEnabled else {
+                    let tunnel = try await session.establishTunnel()
+                    guard !isStale() else {
                         session.close()
-                        if self.activeSession === session { self.activeSession = nil }
                         return
                     }
-                    let reg = try await ims.register()
-                    guard !isStale() && self.isEnabled else {
-                        ims.stopIncomingListener()
-                        session.close()
-                        if self.activeSession === session { self.activeSession = nil }
-                        return
+                    if !EPDGResolver.isFakeIP(serverIP) {
+                        UserDefaults.standard.set(serverIP, forKey: workingCacheKey)
                     }
-                    self.imsRegistration = reg
-                    self.activeIMSClient = ims
-                    self.currentPLMN = identity.plmn
-                    self.currentIMSI = identity.imsi
-                    self.currentPhoneNumber = Self.extractPhoneNumber(from: reg.associatedURI)
-                    self.completedStageIndex = VoWiFiStage.ready.rawValue
-                    self.activeStage = nil
-                    VoWiFiDiagnosticsTracker.shared.recordHandshakeSucceeded(plmn: identity.plmn, isReconnect: isReconnect)
-                    let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
-                    self.statusSummary = "✅ IMS 已注册就绪！\(innerDisplay)\(uriPart)"
-                    log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
+                    self.espTunnel = tunnel
+                    if !tunnel.ikeSuiteSummary.isEmpty {
+                        self.negotiatedIKESummary = tunnel.ikeSuiteSummary
+                    }
+                    if !tunnel.espSuiteSummary.isEmpty {
+                        self.negotiatedESPSummary = tunnel.espSuiteSummary
+                    }
+                    self.completedStageIndex = VoWiFiStage.tunnel.rawValue
+                    self.activeStage = .ims
 
-                    // Start SMS over IP + Voice Call listener & best-effort SUBSCRIBE reg
-                    ims.setCallStateHandler { [weak self, weak ims] newState, event in
-                        Task { @MainActor [weak self, weak ims] in
-                            guard let self, let ims, self.activeIMSClient === ims, ims.isCurrentCallEvent(event) else { return }
-                            self.handleCallStateUpdate(newState)
+                    // Resolve P-CSCF: manual override -> CP-assigned -> independent IPv4 & IPv6 internal DNS lookup over ESP
+                    var effectivePCSCF = tunnel.pcscfAddresses
+                    var effectivePCSCFv6 = tunnel.pcscfIPv6Addresses
+                    let manualPCSCF = customPCSCFOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !manualPCSCF.isEmpty {
+                        if manualPCSCF.contains(":") {
+                            effectivePCSCF = []
+                            effectivePCSCFv6 = [manualPCSCF]
+                        } else {
+                            effectivePCSCF = [manualPCSCF]
                         }
-                    }
-                    let receivingLine = self.currentSMSLineID
-                    let receivingNumber = self.currentPhoneNumber
-                    let receivingPLMN = self.currentPLMN
-                    if let receivingLine {
-                        let iccid = self.activePolicyKey.hasPrefix("iccid:") ? String(self.activePolicyKey.dropFirst(6)) : ""
-                        let meta = ProfileMetadataStore.shared.metadata(for: iccid)
-                        let flag = meta?.flag.isEmpty == false ? (meta?.flag ?? "") : SMSMessage.flagFor(plmn: receivingPLMN, number: receivingNumber)
-                        let number = receivingNumber.isEmpty ? (meta?.phoneNumber ?? "") : receivingNumber
-                        let label = [meta?.nickname ?? "", meta?.carrier ?? ""].first { !$0.isEmpty } ?? ""
-                        let suffix = number.isEmpty ? "线路 \(receivingLine.prefix(6))" : "尾号 \(number.suffix(4))"
-                        self.smsStore.rememberLine(receivingLine, label: [flag, label, suffix].filter { !$0.isEmpty }.joined(separator: " "))
-                    }
-                    ims.startIncomingListener { [weak self] sender, text, concat in
-                        Task { @MainActor [weak self] in
-                            self?.smsStore.receive(SMSMessage(
-                                peer: sender, body: text, direction: .incoming, status: "已收到",
-                                plmn: receivingPLMN, recipient: receivingNumber, localLineID: receivingLine
-                            ), concat: concat)
-                        }
-                    }
-                    Task {
-                        await ims.sendSubscribeReg()
-                    }
+                        log("   使用手动配置的 P-CSCF: \(manualPCSCF)")
+                    } else {
+                        let needV4PCSCF = !tunnel.innerIPv4.isEmpty && effectivePCSCF.isEmpty && !tunnel.dnsAddresses.isEmpty
+                        let needV6PCSCF = !tunnel.innerIPv6.isEmpty && effectivePCSCFv6.isEmpty && !tunnel.dnsIPv6Addresses.isEmpty
+                        if needV4PCSCF || needV6PCSCF {
+                            let domain = customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? identity.defaultIMSDomain
+                                : customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let candidates = ["pcscf.\(domain)", "sip.\(domain)", domain]
 
-                    // Start RFC 3948 NAT-T keepalive loop (default 20s) + optional background keepalive
-                    if self.enableBackgroundKeepAlive {
-                        BackgroundKeepAlive.shared.start()
-                        log("   已启用后台保活（静音音频，不打断其他 App 播放）")
-                    }
-                    session.setConnectionClosedHandler { [weak self, weak session] errMsg in
-                        Task { @MainActor [weak self, weak session] in
-                            guard let self, let session,
-                                  self.activeSession === session,
-                                  self.handshakeGeneration == gen,
-                                  self.isEnabled else { return }
-                            self.handleUnexpectedDisconnect(reason: errMsg)
-                        }
-                    }
-                    self.keepaliveTask?.cancel()
-                    let interval = max(10, self.keepaliveSeconds)
-                    log("   已启动 \(interval)s NAT-T 保活与短信监听")
-                    self.keepaliveTask = Task { [weak self, weak session] in
-                        var beatTick = 0
-                        while !Task.isCancelled {
-                            try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
-                            guard !Task.isCancelled else { break }
-                            beatTick += 1
-                            await MainActor.run {
-                                guard let self, let session, self.activeSession === session, self.handshakeGeneration == gen else { return }
-                                session.sendNATKeepalive()
-                                if beatTick % 3 == 0 {
-                                    VoWiFiDiagnosticsTracker.shared.recordHeartbeat()
+                            if needV4PCSCF {
+                                log("   CP 未下发 IPv4 P-CSCF，尝试通过隧道内 IPv4 DNS (\(tunnel.dnsAddresses.joined(separator: ", "))) 查询 A 记录…")
+                                for dnsIP in tunnel.dnsAddresses where effectivePCSCF.isEmpty {
+                                    for host in candidates where effectivePCSCF.isEmpty {
+                                        if let ips = try? await Self.queryInternalDNS(session: session, tunnel: tunnel, dnsIP: dnsIP, host: host), !ips.isEmpty {
+                                            effectivePCSCF = ips
+                                            log("   ✅ 内网 IPv4 DNS 解析 \(host) → \(ips.joined(separator: ", "))")
+                                        }
+                                    }
+                                }
+                            }
+
+                            if needV6PCSCF {
+                                log("   CP 未下发 IPv6 P-CSCF，尝试通过隧道内 IPv6 DNS (\(tunnel.dnsIPv6Addresses.joined(separator: ", "))) 查询 AAAA 记录…")
+                                for dnsIP6 in tunnel.dnsIPv6Addresses where effectivePCSCFv6.isEmpty {
+                                    for host in candidates where effectivePCSCFv6.isEmpty {
+                                        if let ips = try? await Self.queryInternalDNSv6(session: session, tunnel: tunnel, dnsIPv6: dnsIP6, host: host), !ips.isEmpty {
+                                            effectivePCSCFv6 = ips
+                                            log("   ✅ 内网 IPv6 DNS 解析 \(host) → \(ips.joined(separator: ", "))")
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Periodic SIP re-REGISTER + SUBSCRIBE reg refresh before IMS Expires lapses overnight
-                    self.reRegisterTask?.cancel()
-                    let refreshInterval = max(180, Int(Double(reg.expiresSeconds) * 0.75))
-                    log("   已启动 SIP 注册续期（每 \(refreshInterval)s，Expires=\(reg.expiresSeconds)s）")
-                    self.reRegisterTask = Task { [weak self, weak ims] in
-                        while !Task.isCancelled {
-                            try? await Task.sleep(nanoseconds: UInt64(refreshInterval) * 1_000_000_000)
-                            guard !Task.isCancelled else { break }
-                            guard let self, let ims, self.isEnabled, self.activeIMSClient === ims else { break }
-                            await ims.sendReRegister()
+                    let resolvedTunnel = UserspaceESPTunnel(
+                        initiatorSPI: tunnel.initiatorSPI,
+                        responderSPI: tunnel.responderSPI,
+                        encKeyOut: tunnel.encKeyOut,
+                        intKeyOut: tunnel.intKeyOut,
+                        encKeyIn: tunnel.encKeyIn,
+                        intKeyIn: tunnel.intKeyIn,
+                        integAlg: tunnel.integAlg,
+                        isAEAD: tunnel.isAEAD,
+                        saltOut: tunnel.saltOut,
+                        saltIn: tunnel.saltIn,
+                        innerIPv4: tunnel.innerIPv4,
+                        innerIPv6: tunnel.innerIPv6,
+                        pcscfAddresses: effectivePCSCF,
+                        pcscfIPv6Addresses: effectivePCSCFv6,
+                        dnsAddresses: tunnel.dnsAddresses,
+                        dnsIPv6Addresses: tunnel.dnsIPv6Addresses,
+                        ikeSuiteSummary: tunnel.ikeSuiteSummary,
+                        espSuiteSummary: tunnel.espSuiteSummary,
+                        initialOutboundSeq: tunnel.currentOutboundSeq()
+                    )
+                    self.espTunnel = resolvedTunnel
+                    let innerDisplay = resolvedTunnel.innerIPv4.isEmpty ? resolvedTunnel.innerIPv6 : resolvedTunnel.innerIPv4
+                    self.statusSummary = "ESP 隧道已通 (\(innerDisplay))，正在发起 IMS SIP REGISTER…"
+
+                    // Stage 5: IMS SIP REGISTER over userspace ESP tunnel
+                    let ims = IMSClient(
+                        session: session,
+                        tunnel: resolvedTunnel,
+                        identity: identity,
+                        homeDomainOverride: customIMSDomain,
+                        customIMEI: activeIMEI,
+                        customSMSC: customSMSC,
+                        usimAuth: usimAuth,
+                        log: log
+                    )
+                    do {
+                        guard !isStale() && self.isEnabled else {
+                            session.close()
+                            if self.activeSession === session { self.activeSession = nil }
+                            return
+                        }
+                        let reg = try await ims.register()
+                        guard !isStale() && self.isEnabled else {
+                            ims.stopIncomingListener()
+                            session.close()
+                            if self.activeSession === session { self.activeSession = nil }
+                            return
+                        }
+                        self.imsRegistration = reg
+                        self.activeIMSClient = ims
+                        self.currentPLMN = identity.plmn
+                        self.currentIMSI = identity.imsi
+                        self.currentPhoneNumber = Self.extractPhoneNumber(from: reg.associatedURI)
+                        self.completedStageIndex = VoWiFiStage.ready.rawValue
+                        self.activeStage = nil
+                        VoWiFiDiagnosticsTracker.shared.recordHandshakeSucceeded(plmn: identity.plmn, isReconnect: isReconnect)
+                        let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
+                        self.statusSummary = "✅ IMS 已注册就绪！\(innerDisplay)\(uriPart)"
+                        log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
+
+                        // Start SMS over IP + Voice Call listener & best-effort SUBSCRIBE reg
+                        ims.setCallStateHandler { [weak self, weak ims] newState, event in
+                            Task { @MainActor [weak self, weak ims] in
+                                guard let self, let ims, self.activeIMSClient === ims, ims.isCurrentCallEvent(event) else { return }
+                                self.handleCallStateUpdate(newState)
+                            }
+                        }
+                        let receivingLine = self.currentSMSLineID
+                        let receivingNumber = self.currentPhoneNumber
+                        let receivingPLMN = self.currentPLMN
+                        if let receivingLine {
+                            let iccid = self.activePolicyKey.hasPrefix("iccid:") ? String(self.activePolicyKey.dropFirst(6)) : ""
+                            let meta = ProfileMetadataStore.shared.metadata(for: iccid)
+                            let flag = meta?.flag.isEmpty == false ? (meta?.flag ?? "") : SMSMessage.flagFor(plmn: receivingPLMN, number: receivingNumber)
+                            let number = receivingNumber.isEmpty ? (meta?.phoneNumber ?? "") : receivingNumber
+                            let label = [meta?.nickname ?? "", meta?.carrier ?? ""].first { !$0.isEmpty } ?? ""
+                            let suffix = number.isEmpty ? "线路 \(receivingLine.prefix(6))" : "尾号 \(number.suffix(4))"
+                            self.smsStore.rememberLine(receivingLine, label: [flag, label, suffix].filter { !$0.isEmpty }.joined(separator: " "))
+                        }
+                        ims.startIncomingListener { [weak self] sender, text, concat in
+                            Task { @MainActor [weak self] in
+                                self?.smsStore.receive(SMSMessage(
+                                    peer: sender, body: text, direction: .incoming, status: "已收到",
+                                    plmn: receivingPLMN, recipient: receivingNumber, localLineID: receivingLine
+                                ), concat: concat)
+                            }
+                        }
+                        Task {
                             await ims.sendSubscribeReg()
                         }
-                    }
-                } catch {
-                    ims.stopIncomingListener()
-                    session.close()
-                    if self.activeSession === session {
-                        self.activeSession = nil
-                    }
-                    if isStale() || !self.isEnabled { return }
-                    self.espTunnel = nil
-                    self.imsRegistration = nil
-                    self.isEnabled = false
-                    self.failedStage = .ims
-                    self.activeStage = nil
-                    self.statusSummary = "ESP 隧道已通，但 IMS 注册失败：\(error.localizedDescription)"
-                    log("❌ IMS 注册失败：\(error.localizedDescription)")
-                    VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: "IMS: \(error.localizedDescription)")
-                }
-                return
-            } catch {
-                session.close()
-                if isStale() || !self.isEnabled {
-                    return
-                }
-                lastError = error
-                let desc = error.localizedDescription
-                log("⚠️ UDP/\(port) 失败：\(desc)")
 
-                // If SOCKS5 proxy failed or ePDG explicitly answered with a protocol/auth/DH error, don't waste time retrying port 500
-                if error is SOCKS5Error || desc.contains("ePDG 拒绝") || desc.contains("DH Group") || desc.contains("EAP-AKA") || desc.contains("AUTHENTICATION_FAILED") {
-                    break
+                        // Start RFC 3948 NAT-T keepalive loop (default 20s) + optional background keepalive
+                        if self.enableBackgroundKeepAlive {
+                            BackgroundKeepAlive.shared.start()
+                            log("   已启用后台保活（静音音频，不打断其他 App 播放）")
+                        }
+                        session.setConnectionClosedHandler { [weak self, weak session] errMsg in
+                            Task { @MainActor [weak self, weak session] in
+                                guard let self, let session,
+                                      self.activeSession === session,
+                                      self.handshakeGeneration == gen,
+                                      self.isEnabled else { return }
+                                self.handleUnexpectedDisconnect(reason: errMsg)
+                            }
+                        }
+                        self.keepaliveTask?.cancel()
+                        let interval = max(10, self.keepaliveSeconds)
+                        log("   已启动 \(interval)s NAT-T 保活与短信监听")
+                        self.keepaliveTask = Task { [weak self, weak session] in
+                            var beatTick = 0
+                            while !Task.isCancelled {
+                                try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+                                guard !Task.isCancelled else { break }
+                                beatTick += 1
+                                await MainActor.run {
+                                    guard let self, let session, self.activeSession === session, self.handshakeGeneration == gen else { return }
+                                    session.sendNATKeepalive()
+                                    if beatTick % 3 == 0 {
+                                        VoWiFiDiagnosticsTracker.shared.recordHeartbeat()
+                                    }
+                                }
+                            }
+                        }
+
+                        // Periodic SIP re-REGISTER + SUBSCRIBE reg refresh before IMS Expires lapses overnight
+                        self.reRegisterTask?.cancel()
+                        let refreshInterval = max(180, Int(Double(reg.expiresSeconds) * 0.75))
+                        log("   已启动 SIP 注册续期（每 \(refreshInterval)s，Expires=\(reg.expiresSeconds)s）")
+                        self.reRegisterTask = Task { [weak self, weak ims] in
+                            while !Task.isCancelled {
+                                try? await Task.sleep(nanoseconds: UInt64(refreshInterval) * 1_000_000_000)
+                                guard !Task.isCancelled else { break }
+                                guard let self, let ims, self.isEnabled, self.activeIMSClient === ims else { break }
+                                await ims.sendReRegister()
+                                await ims.sendSubscribeReg()
+                            }
+                        }
+                    } catch {
+                        ims.stopIncomingListener()
+                        session.close()
+                        if self.activeSession === session {
+                            self.activeSession = nil
+                        }
+                        if isStale() || !self.isEnabled { return }
+                        self.espTunnel = nil
+                        self.imsRegistration = nil
+                        self.isEnabled = false
+                        self.failedStage = .ims
+                        self.activeStage = nil
+                        self.statusSummary = "ESP 隧道已通，但 IMS 注册失败：\(error.localizedDescription)"
+                        log("❌ IMS 注册失败：\(error.localizedDescription)")
+                        VoWiFiDiagnosticsTracker.shared.recordHandshakeFailed(plmn: identity.plmn, reason: "IMS: \(error.localizedDescription)")
+                    }
+                    return
+                } catch {
+                    session.close()
+                    if isStale() || !self.isEnabled {
+                        return
+                    }
+                    lastError = error
+                    let desc = error.localizedDescription
+                    log("⚠️ \(serverIP) UDP/\(port) 失败：\(desc)")
+
+                    let isFatalProtocolOrAuth = error is SOCKS5Error
+                        || desc.contains("DH Group")
+                        || desc.contains("EAP-AKA")
+                        || desc.contains("AUTHENTICATION_FAILED")
+                        || (desc.contains("ePDG 拒绝") && !desc.contains("TEMPORARY_FAILURE"))
+
+                    if isFatalProtocolOrAuth {
+                        abortIPFailover = true
+                        break
+                    }
+                    if desc.contains("TEMPORARY_FAILURE") {
+                        break
+                    }
                 }
             }
+            if abortIPFailover { break }
         }
 
         guard !isStale() else { return }
@@ -972,12 +1028,11 @@ final class VoWiFiManager: ObservableObject {
             isCallSpeaker = false
             activeIMSClient?.setCallMuted(false)
             activeIMSClient?.setCallSpeaker(false)
-            if (isEnabled && enableBackgroundKeepAlive) || TelegramBotController.shared.isRemoteControlEnabled || ProfilePatrolScheduler.shared.isPatrolling || LocalGatewayServer.shared.isToggleOn {
-                BackgroundKeepAlive.shared.start()
-            }
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
             scheduleCallIdleReset()
         case .idle:
             BackgroundKeepAlive.shared.setVoiceCallActive(false)
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
         }
         callState = newState
     }
@@ -1137,9 +1192,6 @@ final class VoWiFiManager: ObservableObject {
         activeStage = nil
         failedStage = .tunnel
         let willAutoReconnect = wasActive && autoReconnectEnabled && lastIdentity != nil && lastUSIMAuth != nil
-        if !willAutoReconnect {
-            BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
-        }
         statusSummary = "连接已断开：\(reason)"
         appendLogLine("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
         VoWiFiDiagnosticsTracker.shared.recordUnexpectedDisconnect(plmn: droppedPLMN, reason: reason, willAutoReconnect: willAutoReconnect)
@@ -1159,6 +1211,7 @@ final class VoWiFiManager: ObservableObject {
                 reason: reason
             )
         }
+        BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
     }
 
     private func scheduleAutoReconnect(
@@ -1204,7 +1257,7 @@ final class VoWiFiManager: ObservableObject {
             guard !Task.isCancelled, let self, self.autoReconnectGeneration == recGen else { return }
             self.isAutoReconnecting = false
             VoWiFiDiagnosticsTracker.shared.recordAutoReconnectExhausted(plmn: droppedPLMN)
-            BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
             self.statusSummary = "连接已断开（已自动重连 \(maxAttempts) 次失败）"
             self.appendLogLine("[\(Self.timestamp())] ❌ 已自动重连 \(maxAttempts) 次均失败，发送断线通知")
             TelegramBotController.shared.notifyVoWiFiDisconnected(
@@ -1267,7 +1320,7 @@ final class VoWiFiManager: ObservableObject {
         completedStageIndex = -1
         activeStage = nil
         failedStage = nil
-        BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: self)
+        BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self)
         statusSummary = "已停止"
         VoWiFiDiagnosticsTracker.shared.recordManualStop(plmn: stoppedPLMN)
         logs.append("[\(Self.timestamp())] 已手动断开 VoWiFi 会话")

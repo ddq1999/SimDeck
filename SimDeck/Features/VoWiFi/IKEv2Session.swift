@@ -223,6 +223,26 @@ final class IKEv2Session {
         var payloads = parsePayloads(from: finalSAInitResp)
 
         // Handle REDIRECT (16406), COOKIE (16390), and INVALID_KE_PAYLOAD (17) in any order (up to 4 retries)
+        func makeSAInitFilter(sentCookie: Data?, sentDHGroup: UInt16) -> @Sendable (Data) -> Bool {
+            { ike in
+                let ps = Self.parsePayloadsStatic(from: ike)
+                if let sentCookie,
+                   let cNotify = ps.first(where: { $0.type == 41 && $0.body.count >= 4 && Self.readUInt16Static($0.body, at: 2) == 16390 }) {
+                    let gotCookie = cNotify.body.subdata(in: 4..<cNotify.body.count)
+                    if gotCookie == sentCookie {
+                        return false
+                    }
+                }
+                if let ikeNotify = ps.first(where: { $0.type == 41 && $0.body.count >= 6 && Self.readUInt16Static($0.body, at: 2) == 17 }) {
+                    let wantedDH = Self.readUInt16Static(ikeNotify.body, at: 4)
+                    if wantedDH == sentDHGroup {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+
         for _ in 0..<4 {
             var didRetry = false
 
@@ -251,7 +271,11 @@ final class IKEv2Session {
                 nonceI = randomBytes(32)
                 let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: nil)
                 initRequestBytes = retryPkt
-                finalSAInitResp = try await exchange(packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(REDIRECT)")
+                finalSAInitResp = try await exchange(
+                    packet: wrapNATT(retryPkt),
+                    label: "IKE_SA_INIT(REDIRECT)",
+                    accept: makeSAInitFilter(sentCookie: nil, sentDHGroup: activeDHGroup)
+                )
                 initResponseBytes = finalSAInitResp
                 if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                 payloads = parsePayloads(from: finalSAInitResp)
@@ -266,7 +290,11 @@ final class IKEv2Session {
                     log("ℹ️ ePDG 要求携带 COOKIE (16390, \(cookieVal.count)B)，自动重发 IKE_SA_INIT…")
                     let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: activeCookie)
                     initRequestBytes = retryPkt
-                    finalSAInitResp = try await exchange(packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(COOKIE)")
+                    finalSAInitResp = try await exchange(
+                        packet: wrapNATT(retryPkt),
+                        label: "IKE_SA_INIT(COOKIE)",
+                        accept: makeSAInitFilter(sentCookie: activeCookie, sentDHGroup: activeDHGroup)
+                    )
                     initResponseBytes = finalSAInitResp
                     if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                     payloads = parsePayloads(from: finalSAInitResp)
@@ -296,7 +324,11 @@ final class IKEv2Session {
                 let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: activeCookie)
                 initRequestBytes = retryPkt
                 log("→ 自动重试 IKE_SA_INIT (DH Group \(wantedDH))…")
-                finalSAInitResp = try await exchange(packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH\(wantedDH))")
+                finalSAInitResp = try await exchange(
+                    packet: wrapNATT(retryPkt),
+                    label: "IKE_SA_INIT(DH\(wantedDH))",
+                    accept: makeSAInitFilter(sentCookie: activeCookie, sentDHGroup: activeDHGroup)
+                )
                 initResponseBytes = finalSAInitResp
                 if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                 payloads = parsePayloads(from: finalSAInitResp)
@@ -407,6 +439,7 @@ final class IKEv2Session {
         var authLoop = 0
         var gotEAPSuccess = false
         var usedEAPIdentity = nai
+        var akaIdentityTranscript = Data()
 
         while authLoop < 8 {
             authLoop += 1
@@ -471,7 +504,9 @@ final class IKEv2Session {
                 // AKA-Identity / AKA'-Identity: respond with AT_IDENTITY (type=14)
                 log("→ 收到 \(protoLabel) Identity 请求，回复 AT_IDENTITY…")
                 usedEAPIdentity = activeEAPIdentity
+                akaIdentityTranscript.append(eap)
                 let idResp = buildAKAIdentityResponse(eapId: eapId, eapType: eapType, identity: activeEAPIdentity)
+                akaIdentityTranscript.append(idResp)
                 respPayloads = try await sendEncryptedIKEAuth(
                     keys: derived,
                     inner: [(48, idResp)],
@@ -518,16 +553,32 @@ final class IKEv2Session {
                     akaKeys = derivedAKA
                     lastMSK = derivedAKA.msk
 
+                    let computedCheckcodeValue: Data?
+                    if checkcodeAttr != nil {
+                        if akaIdentityTranscript.isEmpty {
+                            computedCheckcodeValue = Data([0x00, 0x00])
+                        } else if isAKAPrime {
+                            // RFC 5448 §3.4.3: AT_CHECKCODE uses SHA-256 (32 bytes) for EAP-AKA'
+                            computedCheckcodeValue = Data([0x00, 0x00]) + Data(SHA256.hash(data: akaIdentityTranscript))
+                        } else {
+                            // RFC 4187 §10.13: AT_CHECKCODE uses SHA-1 (20 bytes) for EAP-AKA
+                            computedCheckcodeValue = Data([0x00, 0x00]) + Data(Insecure.SHA1.hash(data: akaIdentityTranscript))
+                        }
+                    } else {
+                        computedCheckcodeValue = nil
+                    }
+
                     let eapResp = buildAKAChallengeResponse(
                         eapId: eapId,
                         eapType: eapType,
                         res: res,
                         kAut: derivedAKA.kAut,
                         isAKAPrime: isAKAPrime,
-                        checkcodeValue: checkcodeAttr?.value
+                        checkcodeValue: computedCheckcodeValue
                     )
                     if checkcodeAttr != nil {
-                        log("   回传 AT_CHECKCODE (134)")
+                        let ccDesc = akaIdentityTranscript.isEmpty ? "0B" : (isAKAPrime ? "SHA-256 32B" : "SHA-1 20B")
+                        log("   回传 AT_CHECKCODE (134, \(ccDesc))")
                     }
                     respPayloads = try await sendEncryptedIKEAuth(
                         keys: derived,
@@ -1400,7 +1451,12 @@ final class IKEv2Session {
         }
     }
 
-    private func exchange(packet: Data, label: String, timeout: Double = 7.5) async throws -> Data {
+    private func exchange(
+        packet: Data,
+        label: String,
+        timeout: Double = 7.5,
+        accept: (@Sendable (Data) -> Bool)? = nil
+    ) async throws -> Data {
         let isNATT = (currentPort() == 4500)
         // Extract expected SPIi, exchangeType, and messageID from outbound IKEv2 header to reject stale retransmits
         let rawIKE = (isNATT && packet.count >= 32 && packet.prefix(4) == Data([0, 0, 0, 0]))
@@ -1469,6 +1525,10 @@ final class IKEv2Session {
                         readNext()
                         return
                     }
+                    if let accept, !accept(ike) {
+                        readNext()
+                        return
+                    }
                     _ = self
                     finish(.success(ike))
                 }
@@ -1480,12 +1540,12 @@ final class IKEv2Session {
         }
     }
 
-    private func parsePayloads(from ike: Data) -> [(type: UInt8, body: Data)] {
+    private static func parsePayloadsStatic(from ike: Data) -> [(type: UInt8, body: Data)] {
         guard ike.count >= 28 else { return [] }
-        return parsePayloadChain(firstType: ike[16], data: ike, startOffset: 28)
+        return parsePayloadChainStatic(firstType: ike[16], data: ike, startOffset: 28)
     }
 
-    private func parsePayloadChain(firstType: UInt8, data: Data, startOffset: Int) -> [(type: UInt8, body: Data)] {
+    private static func parsePayloadChainStatic(firstType: UInt8, data: Data, startOffset: Int) -> [(type: UInt8, body: Data)] {
         var result: [(type: UInt8, body: Data)] = []
         var nextType = firstType
         var offset = startOffset
@@ -1493,7 +1553,7 @@ final class IKEv2Session {
         while nextType != 0 && offset + 4 <= data.count && guardCount < 32 {
             guardCount += 1
             let following = data[offset]
-            let len = Int(readUInt16(data, at: offset + 2))
+            let len = Int(readUInt16Static(data, at: offset + 2))
             guard len >= 4, offset + len <= data.count else { break }
             let body = data.subdata(in: (offset + 4)..<(offset + len))
             result.append((nextType, body))
@@ -1501,6 +1561,14 @@ final class IKEv2Session {
             offset += len
         }
         return result
+    }
+
+    private func parsePayloads(from ike: Data) -> [(type: UInt8, body: Data)] {
+        Self.parsePayloadsStatic(from: ike)
+    }
+
+    private func parsePayloadChain(firstType: UInt8, data: Data, startOffset: Int) -> [(type: UInt8, body: Data)] {
+        Self.parsePayloadChainStatic(firstType: firstType, data: data, startOffset: startOffset)
     }
 
     private func parseEAPAttributes(from data: Data) -> [(type: UInt8, value: Data)] {
@@ -1541,8 +1609,9 @@ final class IKEv2Session {
             } else if len == 16 {
                 let ip6 = IPv6UDPPacket.formatIPv6(val)
                 desc.append("\(type)=\(ip6)")
-                if type == 10 { dns6.append(ip6) }
-                else if type == 21 || type == 16386 { pcscf6.append(ip6) }
+                if type == 8 { inner6 = ip6 }
+                else if type == 10 { dns6.append(ip6) }
+                else if type == 21 || type == 16385 || type == 16386 { pcscf6.append(ip6) }
             } else if len == 17 && type == 8 {
                 let ip6 = IPv6UDPPacket.formatIPv6(val.prefix(16))
                 desc.append("8=\(ip6)/\(val[16])")
@@ -1587,8 +1656,12 @@ final class IKEv2Session {
         }
     }
 
-    private func readUInt16(_ data: Data, at idx: Int) -> UInt16 {
+    private static func readUInt16Static(_ data: Data, at idx: Int) -> UInt16 {
         (UInt16(data[idx]) << 8) | UInt16(data[idx + 1])
+    }
+
+    private func readUInt16(_ data: Data, at idx: Int) -> UInt16 {
+        Self.readUInt16Static(data, at: idx)
     }
 
     private func randomBytes(_ count: Int) -> Data {

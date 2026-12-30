@@ -57,6 +57,7 @@ private struct ReaderSnapshot: Equatable {
     let active: String?
     let slots: [String]
     let line: String?
+    let connected: Bool
 }
 
 private enum DeviceAction {
@@ -116,7 +117,7 @@ final class TelegramBotController: ObservableObject {
     private var sendingChats: Set<TelegramChat> = []
     private var drafts: [Composer: SMSDraft] = [:]
     private var replyTargets = TelegramReferences<ReplyTarget>(capacity: 256, lifetime: 86_400)
-    private var selections = TelegramReferences<DeviceSelection>(lifetime: 300)
+    private var selections = TelegramReferences<DeviceSelection>(lifetime: 1800)
     private typealias Menu = TelegramMenu
     private var cancellables: Set<AnyCancellable> = []
     private var hasSeenInitialReaderState = false
@@ -126,6 +127,24 @@ final class TelegramBotController: ObservableObject {
     private var activeActionID: UUID?
     private var activeActionChat: TelegramChat?
     private let maxLogs = 20
+
+    private let pollSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 35
+        config.timeoutIntervalForResource = 45
+        config.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: config)
+    }()
+
+    private let apiSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 20
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config)
+    }()
 
     private enum Keys {
         static let logs = "simdeck.tgbot.logs.v1"
@@ -190,7 +209,12 @@ final class TelegramBotController: ObservableObject {
         drafts = drafts.filter { senders.contains($0.key.chat) && $0.value.expires > Date() }
         replyTargets.retain(senders)
         selections.retain(chats)
-        if let activeActionChat, !chats.contains(activeActionChat) { activeActionTask?.cancel() }
+        if let activeActionChat, !chats.contains(activeActionChat) {
+            activeActionTask?.cancel()
+            activeActionTask = nil
+            activeActionID = nil
+            activeActionChat = nil
+        }
 
         for token in Array(activeGroups.keys) where desiredMap[token] == nil {
             pollTasks[token]?.cancel()
@@ -291,7 +315,7 @@ final class TelegramBotController: ObservableObject {
                     ? [
                         "inline_keyboard": [
                             [
-                                ["text": "重新连接", "callback_data": "cmd:connection"],
+                                ["text": "重新连接", "callback_data": "cmd:vowifi_on"],
                                 ["text": "控制台", "callback_data": "cmd:menu"]
                             ]
                         ]
@@ -515,6 +539,8 @@ final class TelegramBotController: ObservableObject {
                 isPolling = !pollTasks.isEmpty
             }
         }
+        let backoffSeconds: [UInt64] = [1, 2, 5]
+        var transientErrorCount = 0
         while !Task.isCancelled, pollTaskIDs[token] == taskID, let group = activeGroups[token] {
             let isSeeded = seededTokens.contains(token)
             let timeout = isSeeded ? 20 : 0
@@ -531,7 +557,7 @@ final class TelegramBotController: ObservableObject {
             req.timeoutInterval = TimeInterval(timeout + 15)
 
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await pollSession.data(for: req)
                 guard !Task.isCancelled, pollTaskIDs[token] == taskID, activeGroups[token] != nil else { break }
 
                 if let http = response as? HTTPURLResponse {
@@ -540,9 +566,18 @@ final class TelegramBotController: ObservableObject {
                         try? await Task.sleep(nanoseconds: 15_000_000_000)
                         continue
                     }
+                    if http.statusCode == 429 {
+                        let retryAfter = Self.extractRetryAfter(from: data) ?? 2
+                        let delay = min(max(retryAfter, 1), 15)
+                        tokenStatuses[token] = "限流 (HTTP 429)，\(Int(ceil(delay)))s 后重试"
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        continue
+                    }
                     guard (200...299).contains(http.statusCode) else {
                         tokenStatuses[token] = "接口异常 (HTTP \(http.statusCode))"
-                        try? await Task.sleep(nanoseconds: 8_000_000_000)
+                        let delay = backoffSeconds[min(transientErrorCount, backoffSeconds.count - 1)]
+                        transientErrorCount += 1
+                        try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
                         continue
                     }
                 }
@@ -550,10 +585,13 @@ final class TelegramBotController: ObservableObject {
                 guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let ok = root["ok"] as? Bool, ok,
                       let updates = root["result"] as? [[String: Any]] else {
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    let delay = backoffSeconds[min(transientErrorCount, backoffSeconds.count - 1)]
+                    transientErrorCount += 1
+                    try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
                     continue
                 }
 
+                transientErrorCount = 0
                 tokenStatuses[token] = "在线监听中（\(group.allowedChatIDs.count) 个白名单）"
 
                 if !isSeeded {
@@ -575,7 +613,9 @@ final class TelegramBotController: ObservableObject {
                 if Task.isCancelled || activeGroups[token] == nil { break }
                 guard pollTaskIDs[token] == taskID else { break }
                 tokenStatuses[token] = "网络重试中…"
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                let delay = backoffSeconds[min(transientErrorCount, backoffSeconds.count - 1)]
+                transientErrorCount += 1
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             }
         }
     }
@@ -595,7 +635,11 @@ final class TelegramBotController: ObservableObject {
                   fromID.isEmpty || group.allowedChatIDs.contains(fromID) || msgChatID.hasPrefix("-") else {
                 return
             }
-            await answerCallback(id: cbID, text: Self.callbackToast(for: data), token: group.token)
+            let toast = Self.callbackToast(for: data)
+            let token = group.token
+            Task { [weak self] in
+                await self?.answerCallback(id: cbID, text: toast, token: token)
+            }
             guard !Task.isCancelled, var latest = activeGroups[group.token],
                   latest.allowedChatIDs.contains(msgChatID) else { return }
             latest.senderID = fromID
@@ -664,7 +708,11 @@ final class TelegramBotController: ObservableObject {
             await showConnection(chat: chat, messageID: messageID)
         case "cmd:vowifi_on":
             launchBackgroundAction(group: group, chatID: chatID) { [weak self] in
-                await self?.runVoWiFiConnect(group: group, chatID: chatID)
+                await self?.runVoWiFiConnect(group: group, chatID: chatID, messageID: messageID)
+            }
+        case "cmd:vowifi_on_new":
+            launchBackgroundAction(group: group, chatID: chatID) { [weak self] in
+                await self?.runVoWiFiConnect(group: group, chatID: chatID, messageID: nil)
             }
         case "cmd:noop": break
         default:
@@ -715,7 +763,7 @@ final class TelegramBotController: ObservableObject {
             await sendProfileList(token: group.token, chatID: chatID, messageID: nil)
             appendLog(command: "kb:list", result: "已回传卡列表")
             return
-        case "开启 VoWiFi", "🚀 拉起 VoWiFi", "📶 拉起 VoWiFi":
+        case "开启 VoWiFi", "连接 VoWiFi", "🚀 拉起 VoWiFi", "📶 拉起 VoWiFi":
             drafts[owner] = nil
             launchBackgroundAction(group: group, chatID: chatID) { [weak self] in
                 await self?.runVoWiFiConnect(group: group, chatID: chatID)
@@ -922,7 +970,7 @@ final class TelegramBotController: ObservableObject {
             rows.append([Menu.button(changed ? "确认换线发送" : "确认发送", "sms:confirm:\(id)")])
         } else {
             rows.append([Menu.button("重新核对", "sms:review:\(id)")])
-            if line == nil { rows.append([Menu.button("连接 VoWiFi", "cmd:vowifi_on")]) }
+            if line == nil { rows.append([Menu.button("连接 VoWiFi", "cmd:vowifi_on_new")]) }
         }
         rows.append([Menu.button("修改正文", "sms:edit_body:\(id)"), Menu.button("取消", "sms:cancel:\(id)")])
         var text = """
@@ -1088,16 +1136,17 @@ final class TelegramBotController: ObservableObject {
         await upsertPanel(text: body, replyMarkup: nav, token: token, chatID: chatID, messageID: messageID)
     }
 
-    private static let pageSize = 5
+    private static let pageSize = 8
 
     private var readerSnapshot: ReaderSnapshot {
         ReaderSnapshot(target: usbReader?.downloadTarget, slot: usbReader?.connectedSlotName,
                        active: usbReader?.profiles.first(where: \.isEnabled)?.iccid ?? usbReader?.fallbackICCID,
-                       slots: usbReader?.slots.map(\.name).sorted() ?? [], line: onlineLine)
+                       slots: usbReader?.slots.map(\.name).sorted() ?? [], line: onlineLine,
+                       connected: connectionActive)
     }
 
-    private func selectionID(_ action: DeviceAction, chat: TelegramChat) -> String {
-        selections.insert(DeviceSelection(snapshot: readerSnapshot, action: action), for: chat)
+    private func selectionID(_ action: DeviceAction, chat: TelegramChat, confirmedOptions: Bool = false) -> String {
+        selections.insert(DeviceSelection(snapshot: readerSnapshot, action: action, confirmedOptions: confirmedOptions), for: chat)
     }
 
     private func cardLabel(_ profile: EUICCProfile) -> String {
@@ -1127,13 +1176,24 @@ final class TelegramBotController: ObservableObject {
             } else if total == 0 {
                 text += "当前读卡器没有可切换的 eSIM。"
             } else {
-                text += "<blockquote>当前使用　<b>\(Self.escapeHTML(activeCardLabel))</b></blockquote>\n<i>选择卡片查看切换选项</i>"
+                let connected = connectionActive
+                let hint = connected
+                    ? "选择卡片查看切换选项"
+                    : "点击当前卡直接连接 VoWiFi，点击其他卡直接切卡并连接"
+                text += "<blockquote>当前使用　<b>\(Self.escapeHTML(activeCardLabel))</b></blockquote>\n<i>\(hint)</i>"
                 let start = page * Self.pageSize
                 for i in start..<min(total, start + Self.pageSize) {
                     let profile = reader.profiles[i]
-                    let id = selectionID(.card(iccid: profile.iccid, page: page), chat: chat)
                     let label = "\(profile.isEnabled ? "✓ " : "")\(i + 1)　\(cardLabel(profile))"
-                    rows.append([Menu.button(label, "pick:\(id)")])
+                    if connected {
+                        let id = selectionID(.card(iccid: profile.iccid, page: page), chat: chat)
+                        rows.append([Menu.button(label, "pick:\(id)")])
+                    } else if profile.isEnabled {
+                        rows.append([Menu.button(label, "cmd:vowifi_on")])
+                    } else {
+                        let id = selectionID(.card(iccid: profile.iccid, page: page), chat: chat, confirmedOptions: true)
+                        rows.append([Menu.button(label, "connect:\(id)")])
+                    }
                 }
                 if pages > 1 {
                     var nav: [Menu.Button] = []
@@ -1186,7 +1246,7 @@ final class TelegramBotController: ObservableObject {
                 if verb == "connect", reader.profiles.first(where: \.isEnabled)?.iccid == iccid {
                     launchBackgroundAction(group: group, chatID: chatID) { [weak self] in
                         guard let self, self.readerSnapshot == selection.snapshot else { return }
-                        await self.runVoWiFiConnect(group: group, chatID: chatID)
+                        await self.runVoWiFiConnect(group: group, chatID: chatID, messageID: messageID)
                     }
                 } else { await showConnection(chat: chat, messageID: messageID) }
                 return
@@ -1290,14 +1350,13 @@ final class TelegramBotController: ObservableObject {
             await showResult(reason, chat: chat, messageID: messageID)
             return
         }
-        await upsertPanel(text: "正在切换至 <b>\(Self.escapeHTML(label))</b>…", replyMarkup: nil, token: chat.token, chatID: chatID, messageID: messageID)
-        // Sending progress suspends the main actor. Validate again before stopping the current line.
-        guard isCurrent(chat) else { return }
-        guard deviceBlockReason == nil, readerSnapshot == selection.snapshot, !reader.profilesStale else {
-            await showResult(deviceBlockReason ?? "设备状态已变化，请重新选择。", chat: chat, messageID: messageID)
+        guard readerSnapshot == selection.snapshot, !reader.profilesStale else {
+            await showResult("设备状态已变化，请重新选择。", chat: chat, messageID: messageID)
             return
         }
-        let succeeded: Bool
+
+        let targetProfile: EUICCProfile?
+        let targetSlotName: String?
         switch selection.action {
         case .card(let iccid, _):
             guard reader.downloadTarget != nil,
@@ -1305,59 +1364,135 @@ final class TelegramBotController: ObservableObject {
                 await showResult("卡片列表已变化，请刷新后重试。", chat: chat, messageID: messageID)
                 return
             }
-            if manager.isToggleOn { manager.stop() }
-            let switched = await reader.setProfileEnabled(target, enabled: true)
-            succeeded = switched && reader.profiles.first(where: \.isEnabled)?.iccid == iccid && !reader.profilesStale
+            targetProfile = target
+            targetSlotName = nil
         case .slot(let name):
             guard name != reader.connectedSlotName, reader.slots.contains(where: { $0.name == name }) else {
                 await showResult("卡槽已变化，请重新选择。", chat: chat, messageID: messageID)
                 return
             }
+            targetProfile = nil
+            targetSlotName = name
+        case .disconnect:
+            return
+        }
+
+        let progressText = connect
+            ? "正在切换至 <b>\(Self.escapeHTML(label))</b> 并连接 VoWiFi…"
+            : "正在切换至 <b>\(Self.escapeHTML(label))</b>…"
+        let progressTask = Task<Int64?, Never> { [weak self] in
+            guard let self else { return messageID }
+            return await self.upsertPanel(
+                text: progressText,
+                replyMarkup: nil,
+                token: chat.token,
+                chatID: chatID,
+                messageID: messageID
+            ) ?? messageID
+        }
+
+        let succeeded: Bool
+        if let target = targetProfile {
+            if manager.isToggleOn { manager.stop() }
+            let switched = await reader.setProfileEnabled(target, enabled: true, refreshNotifications: !connect)
+            succeeded = switched && reader.profiles.first(where: \.isEnabled)?.iccid == target.iccid && !reader.profilesStale
+        } else if let name = targetSlotName {
             if manager.isToggleOn { manager.stop() }
             await reader.switchToSlot(name)
             succeeded = reader.connectedSlotName == name && reader.lastError == nil
-        case .disconnect: return
+        } else {
+            succeeded = false
         }
+
         syncActiveCardPolicy()
-        guard isCurrent(chat) else { return }
+        guard isCurrent(chat) else {
+            progressTask.cancel()
+            _ = await progressTask.value
+            return
+        }
         appendLog(command: "/switch", result: succeeded ? "已切至 \(label)" : "切换失败")
         if !succeeded {
-            await showResult(reader.lastError ?? "切换失败，请检查读卡器连接。", chat: chat, messageID: messageID)
+            progressTask.cancel()
+            let resolvedMessageID = await progressTask.value ?? messageID
+            await showResult(reader.lastError ?? "切换失败，请检查读卡器连接。", chat: chat, messageID: resolvedMessageID)
         } else if connect {
-            await runVoWiFiConnect(group: group, chatID: chatID, messageID: messageID)
+            await runVoWiFiConnect(group: group, chatID: chatID, messageID: messageID, existingProgressTask: progressTask)
         } else {
-            await showResult("已切至 \(label)", chat: chat, messageID: messageID)
+            progressTask.cancel()
+            let resolvedMessageID = await progressTask.value ?? messageID
+            await showResult("已切至 \(label)", chat: chat, messageID: resolvedMessageID)
         }
     }
 
-    private func runVoWiFiConnect(group: MergedBotPollingGroup, chatID: String, messageID: Int64? = nil) async {
+    private func runVoWiFiConnect(
+        group: MergedBotPollingGroup,
+        chatID: String,
+        messageID: Int64? = nil,
+        existingProgressTask: Task<Int64?, Never>? = nil
+    ) async {
+        func cancelAndResolve(_ task: Task<Int64?, Never>?) async -> Int64? {
+            task?.cancel()
+            guard let task else { return messageID }
+            return await task.value ?? messageID
+        }
+
         let chat = group.chat(chatID)
-        guard let reader = usbReader, let manager = voWiFiManager, isCurrent(chat) else { return }
+        guard let reader = usbReader, let manager = voWiFiManager, isCurrent(chat) else {
+            _ = await cancelAndResolve(existingProgressTask)
+            return
+        }
         guard let identity = reader.usimIdentity, !reader.profilesStale else {
-            await showResult("请先重新读取有效的 USIM 卡片。", chat: chat, messageID: messageID)
+            let resolvedMessageID = await cancelAndResolve(existingProgressTask)
+            await showResult("请先重新读取有效的 USIM 卡片。", chat: chat, messageID: resolvedMessageID)
             return
         }
-        guard !manager.isToggleOn, manager.imsRegistration == nil, deviceBlockReason == nil else {
-            await showResult(deviceBlockReason ?? "已连接或正在连接，请查看当前状态。", chat: chat, messageID: messageID)
+        if let reason = deviceBlockReason {
+            let resolvedMessageID = await cancelAndResolve(existingProgressTask)
+            await showResult(reason, chat: chat, messageID: resolvedMessageID)
             return
         }
-        let snapshot = readerSnapshot
-        await upsertPanel(text: "正在为 <b>\(Self.escapeHTML(activeCardLabel))</b> 连接 VoWiFi…", replyMarkup: nil,
-                          token: chat.token, chatID: chatID, messageID: messageID)
-        guard isCurrent(chat) else { return }
-        guard deviceBlockReason == nil, snapshot == readerSnapshot, !reader.profilesStale,
-              reader.usimIdentity == identity, !manager.isToggleOn, manager.imsRegistration == nil else {
-            await showResult(deviceBlockReason ?? "线路状态已变化，请刷新。", chat: chat, messageID: messageID)
+        if manager.isAutoReconnecting {
+            manager.stop()
+        }
+        guard !manager.isToggleOn, manager.imsRegistration == nil else {
+            let resolvedMessageID = await cancelAndResolve(existingProgressTask)
+            await showResult("已连接或正在连接，请查看当前状态。", chat: chat, messageID: resolvedMessageID)
             return
         }
         syncActiveCardPolicy()
+
+        let currentCardLabel = activeCardLabel
+        let progressTask = Task<Int64?, Never> { [weak self] in
+            let existingID: Int64?
+            if let existingProgressTask {
+                existingID = await existingProgressTask.value
+            } else {
+                existingID = nil
+            }
+            let baseID = existingID ?? messageID
+            guard let self, !Task.isCancelled else { return baseID }
+            let text = existingProgressTask == nil
+                ? "正在为 <b>\(Self.escapeHTML(currentCardLabel))</b> 连接 VoWiFi…"
+                : "已切至 <b>\(Self.escapeHTML(currentCardLabel))</b>，正在连接 VoWiFi…"
+            return await self.upsertPanel(
+                text: text,
+                replyMarkup: nil,
+                token: chat.token,
+                chatID: chatID,
+                messageID: baseID
+            ) ?? baseID
+        }
+
         await manager.startHandshake(identity: identity) { rand, autn in
             try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
         }
+        existingProgressTask?.cancel()
+        progressTask.cancel()
+        let resolvedMessageID = await progressTask.value ?? messageID
         guard isCurrent(chat) else { return }
         let ok = manager.imsRegistration != nil
         appendLog(command: "/vowifi on", result: ok ? "成功" : "失败")
-        await showResult(ok ? "VoWiFi 已连接" : manager.statusSummary, chat: chat, messageID: messageID)
+        await showResult(ok ? "VoWiFi 已连接" : manager.statusSummary, chat: chat, messageID: resolvedMessageID)
     }
 
     private func runVoWiFiDisconnect(group: MergedBotPollingGroup, chatID: String, messageID: Int64?) async {
@@ -1368,6 +1503,9 @@ final class TelegramBotController: ObservableObject {
             return
         }
         activeActionTask?.cancel()
+        activeActionTask = nil
+        activeActionID = nil
+        activeActionChat = nil
         if manager.isToggleOn || manager.imsRegistration != nil { manager.stop() }
         appendLog(command: "/vowifi off", result: "已断开")
         await showResult("VoWiFi 已断开", chat: chat, messageID: messageID)
@@ -1532,7 +1670,10 @@ final class TelegramBotController: ObservableObject {
     }
 
     private func persistentReplyKeyboardMarkup() -> [String: Any] {
-        ["keyboard": [[["text": "控制台"], ["text": "卡片"], ["text": "收件箱"]]],
+        ["keyboard": [
+            [["text": "控制台"], ["text": "开启 VoWiFi"]],
+            [["text": "卡片"], ["text": "收件箱"]]
+        ],
          "resize_keyboard": true, "is_persistent": true]
     }
 
@@ -1545,13 +1686,19 @@ final class TelegramBotController: ObservableObject {
         case "cmd:slots": return "加载卡槽…"
         case "cmd:recent": return "读取最近短信…"
         case "cmd:log": return "读取日志…"
-        case "cmd:vowifi_on": return "正在连接 VoWiFi…"
+        case "cmd:vowifi_on", "cmd:vowifi_on_new": return "正在连接 VoWiFi…"
         case "cmd:connection", "cmd:vowifi_off": return "正在读取连接状态…"
         case "cmd:patrol": return "正在读取巡检状态…"
+        case "patrol:start": return "正在启动多卡巡检…"
+        case "patrol:stop": return "正在停止巡检…"
         case let action where action.hasPrefix("sms:confirm:"): return "正在核对发送信息…"
         case let action where action.hasPrefix("sms:cancel:"): return "正在核对会话…"
+        case let action where action.hasPrefix("pick:"): return "加载选项…"
+        case let action where action.hasPrefix("change:"): return "正在切换…"
+        case let action where action.hasPrefix("connect:"): return "正在切卡并连接…"
+        case let action where action.hasPrefix("disconnect:"): return "正在断开 VoWiFi…"
+        case let action where action.hasPrefix("listp:"): return "切换页面…"
         default:
-            if data.hasPrefix("listp:") { return "切换页面…" }
             return nil
         }
     }
@@ -1581,39 +1728,84 @@ final class TelegramBotController: ObservableObject {
     }
 
     private func post(_ method: String, token: String, payload: [String: Any]) async -> TelegramDelivery {
+        await postWithResult(method, token: token, payload: payload).delivery
+    }
+
+    private func postWithResult(_ method: String, token: String, payload: [String: Any]) async -> (delivery: TelegramDelivery, messageID: Int64?) {
         guard !Task.isCancelled, let url = URL(string: "https://api.telegram.org/bot\(token)/\(method)"),
-              let body = try? JSONSerialization.data(withJSONObject: payload) else { return .failed }
+              let body = try? JSONSerialization.data(withJSONObject: payload) else { return (.failed, nil) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 12
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            return TelegramDelivery.result(status: code, data: data, editing: method == "editMessageText", html: payload["parse_mode"] != nil)
-        } catch { return .failed }
+
+        for attempt in 0..<2 {
+            guard !Task.isCancelled else { return (.failed, nil) }
+            do {
+                let (data, response) = try await apiSession.data(for: req)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 429, attempt == 0 {
+                    let retryAfter = Self.extractRetryAfter(from: data) ?? 1
+                    let delay = min(max(retryAfter, 1), 5)
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    continue
+                }
+                let delivery = TelegramDelivery.result(
+                    status: code,
+                    data: data,
+                    editing: method == "editMessageText",
+                    html: payload["parse_mode"] != nil
+                )
+                let msgID = delivery == .delivered ? Self.extractMessageID(from: data) : nil
+                return (delivery, msgID)
+            } catch {
+                return (.failed, nil)
+            }
+        }
+        return (.failed, nil)
     }
 
-    private func upsertPanel(text: String, replyMarkup: [String: Any]?, token: String, chatID: String, messageID: Int64?) async {
+    private static func extractRetryAfter(from data: Data) -> TimeInterval? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let params = json["parameters"] as? [String: Any] else { return nil }
+        if let sec = params["retry_after"] as? Double { return sec }
+        if let sec = params["retry_after"] as? Int { return TimeInterval(sec) }
+        if let num = params["retry_after"] as? NSNumber { return num.doubleValue }
+        return nil
+    }
+
+    private static func extractMessageID(from data: Data) -> Int64? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let result = json["result"] as? [String: Any] else { return nil }
+        if let id = result["message_id"] as? Int64 { return id }
+        if let id = result["message_id"] as? Int { return Int64(id) }
+        if let num = result["message_id"] as? NSNumber { return num.int64Value }
+        return nil
+    }
+
+    @discardableResult
+    private func upsertPanel(text: String, replyMarkup: [String: Any]?, token: String, chatID: String, messageID: Int64?) async -> Int64? {
         var payload: [String: Any] = ["chat_id": chatID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true]
         if let replyMarkup { payload["reply_markup"] = replyMarkup }
         if let messageID { payload["message_id"] = messageID }
         let method = messageID == nil ? "sendMessage" : "editMessageText"
-        var result = await post(method, token: token, payload: payload)
-        if result == .retryPlain {
+        var response = await postWithResult(method, token: token, payload: payload)
+        if response.delivery == .retryPlain {
             payload["parse_mode"] = nil
             payload["text"] = truncateForTG(Self.stripHTMLTags(text))
-            result = await post(method, token: token, payload: payload)
+            response = await postWithResult(method, token: token, payload: payload)
         }
-        if result == .replaceMissing, messageID != nil {
-            await sendMessage(text: text, replyMarkup: replyMarkup, token: token, chatID: chatID)
-        } else if result != .delivered, !Task.isCancelled {
+        if response.delivery == .replaceMissing, messageID != nil {
+            return await sendMessage(text: text, replyMarkup: replyMarkup, token: token, chatID: chatID)
+        } else if response.delivery != .delivered, !Task.isCancelled {
             appendLog(command: method, result: "Telegram 未确认消息，请检查连接后刷新")
         }
+        return response.messageID ?? messageID
     }
 
-    private func sendMessage(text: String, replyMarkup: [String: Any]?, token: String, chatID: String) async {
+    @discardableResult
+    private func sendMessage(text: String, replyMarkup: [String: Any]?, token: String, chatID: String) async -> Int64? {
         await upsertPanel(text: text, replyMarkup: replyMarkup, token: token, chatID: chatID, messageID: nil)
     }
 

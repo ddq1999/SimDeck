@@ -31,10 +31,11 @@ final class LocalGatewayServer: ObservableObject {
         }
     }
 
+    @Published private(set) var desiredRunning = false
     @Published private(set) var isRunning = false
     @Published private(set) var isStarting = false
     @Published private(set) var activeTLSMode: LocalTLSMode = .off
-    var isToggleOn: Bool { isRunning || isStarting }
+    var isToggleOn: Bool { desiredRunning || isRunning || isStarting }
     var effectiveDisplayTLSMode: LocalTLSMode {
         isRunning ? activeTLSMode : LocalTLSManager.shared.mode
     }
@@ -63,12 +64,24 @@ final class LocalGatewayServer: ObservableObject {
 
     private final class ConnectionRegistry: @unchecked Sendable {
         private let lock = NSLock()
-        private var items: [ObjectIdentifier: NWConnection] = [:]
+        private let maxConnections = 64
+        private var nextSeq: UInt64 = 0
+        private var items: [ObjectIdentifier: (conn: NWConnection, seq: UInt64)] = [:]
 
         func insert(_ conn: NWConnection) {
+            var evicted: NWConnection?
             lock.lock()
-            items[ObjectIdentifier(conn)] = conn
+            let key = ObjectIdentifier(conn)
+            if items[key] == nil, items.count >= maxConnections {
+                if let oldest = items.min(by: { $0.value.seq < $1.value.seq }) {
+                    evicted = oldest.value.conn
+                    items.removeValue(forKey: oldest.key)
+                }
+            }
+            nextSeq &+= 1
+            items[key] = (conn, nextSeq)
             lock.unlock()
+            evicted?.cancel()
         }
 
         func remove(_ conn: NWConnection) {
@@ -79,16 +92,51 @@ final class LocalGatewayServer: ObservableObject {
 
         func cancelAll() {
             lock.lock()
-            let all = Array(items.values)
+            let all = items.values.map(\.conn)
             items.removeAll()
             lock.unlock()
             for c in all { c.cancel() }
         }
     }
 
+    private final class WorkItemBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var item: DispatchWorkItem?
+
+        func replace(with newItem: DispatchWorkItem?) {
+            lock.lock()
+            let old = item
+            item = newItem
+            lock.unlock()
+            old?.cancel()
+        }
+
+        func setIfNil(_ newItem: DispatchWorkItem) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard item == nil else { return false }
+            item = newItem
+            return true
+        }
+
+        func cancel() {
+            replace(with: nil)
+        }
+    }
+
+    private static let recoveryBackoffDelaysSeconds: [UInt64] = [1, 2, 5, 10, 15]
+
     private let keychain = KeychainStore(service: "com.example.simdeck.localgateway")
     private var listener: NWListener?
     private var restartTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
+    private var waitingWatchdogTask: Task<Void, Never>?
+    private var healthCheckTask: Task<Void, Never>?
+    private var pathRecycleDebounceTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathStatus: NWPath.Status?
+    private var lastAddressFingerprint: [String] = []
+    private var restartBackoffAttempt = 0
     private var serverGeneration: UInt64 = 0
     private let netQueue = DispatchQueue(label: "com.example.simdeck.localgateway.net", qos: .userInitiated)
     private let connections = ConnectionRegistry()
@@ -170,22 +218,53 @@ final class LocalGatewayServer: ObservableObject {
 
     func start() {
         guard !isRunning && !isStarting else { return }
+        guard NWEndpoint.Port(rawValue: port) != nil else {
+            desiredRunning = false
+            activeTLSMode = .off
+            statusText = "无效端口 \(port)"
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: voWiFiManager)
+            return
+        }
+        desiredRunning = true
+        restartBackoffAttempt = 0
         restartTask?.cancel()
         restartTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        waitingWatchdogTask?.cancel()
+        waitingWatchdogTask = nil
         clearAuthLockouts()
         refreshLocalAddresses()
         usbReader?.startMonitoring()
         syncActiveCardPolicy()
+        BackgroundKeepAlive.shared.start()
+        startPathMonitorIfNeeded()
+        startHealthCheckLoopIfNeeded()
+        scheduleAutoStopIfNeeded()
+        startListener(statusMessage: "正在启动服务…")
+    }
+
+    private func startListener(statusMessage: String) {
+        guard desiredRunning else { return }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            desiredRunning = false
             activeTLSMode = .off
             statusText = "无效端口 \(port)"
-            stopKeepAliveIfIdle()
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: voWiFiManager)
             return
         }
+        waitingWatchdogTask?.cancel()
+        waitingWatchdogTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
         serverGeneration &+= 1
         let gen = serverGeneration
+        if let stale = listener {
+            listener = nil
+            stale.cancel()
+        }
         isStarting = true
-        statusText = "正在启动服务…"
+        statusText = statusMessage
 
         do {
             let tls = LocalTLSManager.shared
@@ -199,33 +278,54 @@ final class LocalGatewayServer: ObservableObject {
                     guard let self, let l, self.serverGeneration == gen, self.listener === l else { return }
                     switch state {
                     case .ready:
+                        self.restartBackoffAttempt = 0
+                        self.waitingWatchdogTask?.cancel()
+                        self.waitingWatchdogTask = nil
+                        self.recoveryTask?.cancel()
+                        self.recoveryTask = nil
                         self.isStarting = false
                         self.isRunning = true
                         self.activeTLSMode = boundTLSMode
                         self.statusText = "运行中（\(protoTag) · \(self.allowWriteActions ? "读写模式" : "仅只读模式")）"
                         BackgroundKeepAlive.shared.start()
+                    case .waiting(let err):
+                        self.statusText = "等待网络就绪：\(err.localizedDescription)"
+                        self.scheduleWaitingWatchdog(generation: gen, reason: err.localizedDescription)
                     case .failed(let err):
+                        self.waitingWatchdogTask?.cancel()
+                        self.waitingWatchdogTask = nil
                         self.isStarting = false
                         self.isRunning = false
                         self.activeTLSMode = .off
-                        self.autoStopTask?.cancel()
-                        self.autoStopTask = nil
-                        self.autoStopAt = nil
-                        self.statusText = "监听失败：\(err.localizedDescription)"
                         self.listener?.cancel()
                         self.listener = nil
                         self.connections.cancelAll()
-                        self.stopKeepAliveIfIdle()
+                        if self.desiredRunning {
+                            self.scheduleAutoRecovery(reason: err.localizedDescription)
+                        } else {
+                            self.autoStopTask?.cancel()
+                            self.autoStopTask = nil
+                            self.autoStopAt = nil
+                            self.statusText = "监听失败：\(err.localizedDescription)"
+                            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self.voWiFiManager)
+                        }
                     case .cancelled:
+                        self.waitingWatchdogTask?.cancel()
+                        self.waitingWatchdogTask = nil
                         self.isStarting = false
                         self.isRunning = false
                         self.activeTLSMode = .off
-                        self.autoStopTask?.cancel()
-                        self.autoStopTask = nil
-                        self.autoStopAt = nil
-                        self.statusText = "已关闭（零开放端口）"
+                        self.listener = nil
                         self.connections.cancelAll()
-                        self.stopKeepAliveIfIdle()
+                        if self.desiredRunning {
+                            self.scheduleAutoRecovery(reason: "监听被系统取消")
+                        } else {
+                            self.autoStopTask?.cancel()
+                            self.autoStopTask = nil
+                            self.autoStopAt = nil
+                            self.statusText = "已关闭（零开放端口）"
+                            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: self.voWiFiManager)
+                        }
                     default:
                         break
                     }
@@ -236,35 +336,258 @@ final class LocalGatewayServer: ObservableObject {
             }
             self.listener = l
             l.start(queue: netQueue)
-            scheduleAutoStopIfNeeded()
         } catch {
             isStarting = false
             isRunning = false
             activeTLSMode = .off
             listener = nil
-            statusText = "启动失败：\(error.localizedDescription)"
-            stopKeepAliveIfIdle()
+            if desiredRunning {
+                scheduleAutoRecovery(reason: error.localizedDescription)
+            } else {
+                statusText = "启动失败：\(error.localizedDescription)"
+                BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: voWiFiManager)
+            }
         }
+    }
+
+    private func scheduleWaitingWatchdog(generation: UInt64, reason: String) {
+        waitingWatchdogTask?.cancel()
+        waitingWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.desiredRunning, self.serverGeneration == generation, !self.isRunning else { return }
+            self.recycleListenerPreservingSession(reason: "等待就绪超时：\(reason)")
+        }
+    }
+
+    private func scheduleAutoRecovery(reason: String) {
+        guard desiredRunning else { return }
+        if checkAutoStopExpired() { return }
+        recoveryTask?.cancel()
+        let idx = min(restartBackoffAttempt, Self.recoveryBackoffDelaysSeconds.count - 1)
+        let delaySec = Self.recoveryBackoffDelaysSeconds[idx]
+        restartBackoffAttempt += 1
+        statusText = "监听中断，\(delaySec) 秒后自动恢复（\(reason)）"
+        BackgroundKeepAlive.shared.start()
+        let gen = serverGeneration
+        recoveryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delaySec * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.desiredRunning, self.serverGeneration == gen else { return }
+            if self.checkAutoStopExpired() { return }
+            self.refreshLocalAddresses()
+            self.lastAddressFingerprint = self.localAddresses.sorted()
+            BackgroundKeepAlive.shared.start()
+            self.startListener(statusMessage: "正在自动恢复服务…")
+        }
+    }
+
+    private func recycleListenerPreservingSession(reason: String, delayNanoseconds: UInt64 = 250_000_000) {
+        guard desiredRunning else { return }
+        if checkAutoStopExpired() { return }
+        serverGeneration &+= 1
+        let gen = serverGeneration
+        waitingWatchdogTask?.cancel()
+        waitingWatchdogTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        restartTask?.cancel()
+        restartTask = nil
+        let old = listener
+        listener = nil
+        old?.cancel()
+        connections.cancelAll()
+        isRunning = false
+        isStarting = true
+        statusText = "正在平滑重建监听（\(reason)）…"
+        BackgroundKeepAlive.shared.start()
+        restartTask = Task { [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled, let self, self.desiredRunning, self.serverGeneration == gen else { return }
+            if self.checkAutoStopExpired() { return }
+            self.refreshLocalAddresses()
+            self.lastAddressFingerprint = self.localAddresses.sorted()
+            self.startListener(statusMessage: "正在重启服务（\(reason)）…")
+        }
+    }
+
+    private func startPathMonitorIfNeeded() {
+        guard pathMonitor == nil else { return }
+        lastPathStatus = nil
+        lastAddressFingerprint = localAddresses.sorted()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let status = path.status
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(status: status)
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: netQueue)
+    }
+
+    private func handleNetworkPathUpdate(status: NWPath.Status) {
+        guard desiredRunning else { return }
+        let freshAddresses = Self.discoverPrivateIPv4Addresses()
+        let sortedFresh = freshAddresses.sorted()
+        localAddresses = freshAddresses
+
+        guard let prevStatus = lastPathStatus else {
+            lastPathStatus = status
+            lastAddressFingerprint = sortedFresh
+            return
+        }
+
+        let becameSatisfied = (prevStatus != .satisfied && status == .satisfied)
+        let addressesChanged = (sortedFresh != lastAddressFingerprint)
+        lastPathStatus = status
+        lastAddressFingerprint = sortedFresh
+
+        if becameSatisfied || addressesChanged {
+            pathRecycleDebounceTask?.cancel()
+            let reason = becameSatisfied ? "网络恢复" : "网卡/IP 变更"
+            pathRecycleDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, self.desiredRunning else { return }
+                self.refreshLocalAddresses()
+                self.lastAddressFingerprint = self.localAddresses.sorted()
+                guard self.lastPathStatus == .satisfied || !self.localAddresses.isEmpty else { return }
+                self.recycleListenerPreservingSession(reason: reason)
+            }
+        }
+    }
+
+    private func startHealthCheckLoopIfNeeded() {
+        guard healthCheckTask == nil else { return }
+        healthCheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                guard !Task.isCancelled, let self, self.desiredRunning else { break }
+                if self.checkAutoStopExpired() { break }
+                BackgroundKeepAlive.shared.start()
+                if self.listener == nil && !self.isStarting && self.recoveryTask == nil && self.restartTask == nil {
+                    self.startListener(statusMessage: "定期健康检查恢复服务…")
+                }
+            }
+        }
+    }
+
+    func ensureHealthyOnForeground() {
+        let prevAddrs = localAddresses.sorted()
+        refreshLocalAddresses()
+        let currentAddrs = localAddresses.sorted()
+        guard desiredRunning else { return }
+        if checkAutoStopExpired() { return }
+        BackgroundKeepAlive.shared.start()
+        startPathMonitorIfNeeded()
+        startHealthCheckLoopIfNeeded()
+
+        if listener == nil || (!isRunning && !isStarting) {
+            restartBackoffAttempt = 0
+            startListener(statusMessage: "回到前台，正在恢复网关服务…")
+            return
+        }
+        if isStarting {
+            return
+        }
+        if !prevAddrs.isEmpty && prevAddrs != currentAddrs {
+            lastAddressFingerprint = currentAddrs
+            recycleListenerPreservingSession(reason: "前台检测到 IP 变更")
+            return
+        }
+
+        let expectedGen = serverGeneration
+        let targetPort = port
+        probeLoopbackHealth(port: targetPort, timeoutSeconds: 2.0) { [weak self] healthy in
+            Task { @MainActor [weak self] in
+                guard let self, self.desiredRunning, self.serverGeneration == expectedGen else { return }
+                if !healthy {
+                    self.recycleListenerPreservingSession(reason: "前台探活超时")
+                }
+            }
+        }
+    }
+
+    nonisolated private func probeLoopbackHealth(
+        port: UInt16,
+        timeoutSeconds: TimeInterval,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            completion(false)
+            return
+        }
+        let probe = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        final class ProbeState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func finishOnce() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return false }
+                done = true
+                return true
+            }
+        }
+        let state = ProbeState()
+        let timeoutWork = DispatchWorkItem { [weak probe] in
+            guard state.finishOnce() else { return }
+            probe?.cancel()
+            completion(false)
+        }
+        netQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+        probe.stateUpdateHandler = { [weak probe] connState in
+            switch connState {
+            case .ready:
+                guard state.finishOnce() else { return }
+                timeoutWork.cancel()
+                probe?.cancel()
+                completion(true)
+            case .failed, .cancelled:
+                guard state.finishOnce() else { return }
+                timeoutWork.cancel()
+                probe?.cancel()
+                completion(false)
+            default:
+                break
+            }
+        }
+        probe.start(queue: netQueue)
+    }
+
+    @discardableResult
+    private func checkAutoStopExpired() -> Bool {
+        if let stopAt = autoStopAt, stopAt <= Date() {
+            stop()
+            return true
+        }
+        return false
     }
 
     func restartIfRunning() {
-        guard isRunning || isStarting else { return }
-        stop(preserveKeepAlive: true)
-        let gen = serverGeneration
-        isStarting = true
-        statusText = "正在平滑重启以应用新证书…"
-        restartTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled, let self, self.serverGeneration == gen else { return }
-            self.isStarting = false
-            self.start()
-        }
+        guard desiredRunning || isRunning || isStarting else { return }
+        recycleListenerPreservingSession(reason: "应用新证书", delayNanoseconds: 250_000_000)
     }
 
     func stop(preserveKeepAlive: Bool = false) {
+        desiredRunning = false
         serverGeneration &+= 1
+        restartBackoffAttempt = 0
         restartTask?.cancel()
         restartTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        waitingWatchdogTask?.cancel()
+        waitingWatchdogTask = nil
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+        pathRecycleDebounceTask?.cancel()
+        pathRecycleDebounceTask = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastPathStatus = nil
+        lastAddressFingerprint = []
         autoStopTask?.cancel()
         autoStopTask = nil
         autoStopAt = nil
@@ -279,7 +602,7 @@ final class LocalGatewayServer: ObservableObject {
         activeTLSMode = .off
         statusText = "已关闭（零开放端口）"
         if !preserveKeepAlive {
-            stopKeepAliveIfIdle()
+            BackgroundKeepAlive.syncWithSubsystems(voWiFiManager: voWiFiManager)
         }
     }
 
@@ -290,10 +613,6 @@ final class LocalGatewayServer: ObservableObject {
         if let id = usbReader?.usimIdentity {
             mgr.loadCachedRealEPDGIP(for: id)
         }
-    }
-
-    private func stopKeepAliveIfIdle() {
-        BackgroundKeepAlive.stopIfAllSubsystemsIdle(voWiFiManager: voWiFiManager)
     }
 
     private func cardOperationBlockedReason(for reader: USBSmartCardReaderManager) -> String? {
@@ -327,12 +646,34 @@ final class LocalGatewayServer: ObservableObject {
             return
         }
         connections.insert(connection)
+        let waitingGrace = WorkItemBox()
+        let q = netQueue
         connection.stateUpdateHandler = { [weak self, weak connection] state in
-            if case .cancelled = state, let conn = connection {
-                self?.connections.remove(conn)
-            } else if case .failed = state, let conn = connection {
-                self?.connections.remove(conn)
-                conn.cancel()
+            switch state {
+            case .ready:
+                waitingGrace.cancel()
+            case .waiting:
+                let timeout = DispatchWorkItem { [weak self, weak connection] in
+                    guard let conn = connection else { return }
+                    self?.connections.remove(conn)
+                    conn.cancel()
+                }
+                if waitingGrace.setIfNil(timeout) {
+                    q.asyncAfter(deadline: .now() + 3.0, execute: timeout)
+                }
+            case .cancelled:
+                waitingGrace.cancel()
+                if let conn = connection {
+                    self?.connections.remove(conn)
+                }
+            case .failed:
+                waitingGrace.cancel()
+                if let conn = connection {
+                    self?.connections.remove(conn)
+                    conn.cancel()
+                }
+            default:
+                break
             }
         }
         connection.start(queue: netQueue)
@@ -1456,7 +1797,14 @@ final class LocalGatewayServer: ObservableObject {
         var resp = Data(headers.joined(separator: "\r\n").utf8)
         resp.append(body)
         let totalBytes = resp.count
+        let writeTimeout = DispatchWorkItem { [weak self, weak conn] in
+            guard let conn else { return }
+            self?.connections.remove(conn)
+            conn.cancel()
+        }
+        netQueue.asyncAfter(deadline: .now() + 25.0, execute: writeTimeout)
         conn.send(content: resp, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] sendErr in
+            writeTimeout.cancel()
             guard let self else { conn.cancel(); return }
             if sendErr != nil {
                 self.connections.remove(conn)
@@ -1496,8 +1844,19 @@ final class LocalGatewayServer: ObservableObject {
                 return
             }
             final class FileHandleBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var closed = false
                 let handle: FileHandle
                 init(_ handle: FileHandle) { self.handle = handle }
+                func closeOnce() {
+                    lock.lock()
+                    let shouldClose = !closed
+                    closed = true
+                    lock.unlock()
+                    if shouldClose {
+                        try? handle.close()
+                    }
+                }
             }
             let box = FileHandleBox(fh)
 
@@ -1506,20 +1865,28 @@ final class LocalGatewayServer: ObservableObject {
                 do {
                     chunk = try box.handle.read(upToCount: 65_536) ?? Data()
                 } catch {
-                    try? box.handle.close()
+                    box.closeOnce()
                     self.connections.remove(conn)
                     conn.cancel()
                     return
                 }
                 if chunk.isEmpty {
-                    try? box.handle.close()
+                    box.closeOnce()
                     self.finishGracefulClose(on: conn, totalBytes: fileSize)
                     return
                 }
+                let chunkTimeout = DispatchWorkItem { [weak self, weak conn] in
+                    box.closeOnce()
+                    guard let conn else { return }
+                    self?.connections.remove(conn)
+                    conn.cancel()
+                }
+                self.netQueue.asyncAfter(deadline: .now() + 20.0, execute: chunkTimeout)
                 conn.send(content: chunk, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] err in
-                    guard let self else { try? box.handle.close(); conn.cancel(); return }
+                    chunkTimeout.cancel()
+                    guard let self else { box.closeOnce(); conn.cancel(); return }
                     if err != nil {
-                        try? box.handle.close()
+                        box.closeOnce()
                         self.connections.remove(conn)
                         conn.cancel()
                         return
@@ -1528,10 +1895,18 @@ final class LocalGatewayServer: ObservableObject {
                 })
             }
 
+            let headerTimeout = DispatchWorkItem { [weak self, weak conn] in
+                box.closeOnce()
+                guard let conn else { return }
+                self?.connections.remove(conn)
+                conn.cancel()
+            }
+            self.netQueue.asyncAfter(deadline: .now() + 20.0, execute: headerTimeout)
             conn.send(content: headerData, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] err in
-                guard let self else { try? box.handle.close(); conn.cancel(); return }
+                headerTimeout.cancel()
+                guard let self else { box.closeOnce(); conn.cancel(); return }
                 if err != nil {
-                    try? box.handle.close()
+                    box.closeOnce()
                     self.connections.remove(conn)
                     conn.cancel()
                     return
@@ -1543,14 +1918,23 @@ final class LocalGatewayServer: ObservableObject {
 
     nonisolated private func finishGracefulClose(on conn: NWConnection, totalBytes: Int) {
         let q = netQueue
-        let deadlineSec = min(60.0, max(4.0, Double(totalBytes) / 65_536.0))
+        let hardDeadlineSec = min(15.0, max(5.0, Double(totalBytes) / 262_144.0))
+        let hardCancelWork = DispatchWorkItem { [weak self, weak conn] in
+            guard let conn else { return }
+            self?.connections.remove(conn)
+            conn.cancel()
+        }
+        q.asyncAfter(deadline: .now() + hardDeadlineSec, execute: hardCancelWork)
+
         conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            hardCancelWork.cancel()
             guard let self else { conn.cancel(); return }
-            let cancelWork = DispatchWorkItem { [weak self] in
+            let cancelWork = DispatchWorkItem { [weak self, weak conn] in
+                guard let conn else { return }
                 self?.connections.remove(conn)
                 conn.cancel()
             }
-            q.asyncAfter(deadline: .now() + deadlineSec, execute: cancelWork)
+            q.asyncAfter(deadline: .now() + 0.25, execute: cancelWork)
 
             @Sendable func drainUntilEOF() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] _, _, isComplete, err in

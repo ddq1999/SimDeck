@@ -25,15 +25,43 @@ enum IMSClientError: LocalizedError {
 }
 
 private struct GmIPsecParams {
+    enum AuthAlg: String {
+        case hmacSHA1_96 = "hmac-sha-1-96"
+        case hmacSHA256_128 = "hmac-sha-256-128"
+        case hmacMD5_96 = "hmac-md5-96"
+
+        var icvLength: Int {
+            switch self {
+            case .hmacSHA1_96, .hmacMD5_96: return 12
+            case .hmacSHA256_128: return 16
+            }
+        }
+    }
+
     let serverSPI: UInt32
     let clientSPI: UInt32
     let serverPortS: UInt16
     let serverPortC: UInt16
     let ealgNull: Bool
-    let algSHA1: Bool
+    let authAlg: AuthAlg
+    let qValue: Double
     let ikKey: Data
     let ckKey: Data
     var seq: UInt32 = 0
+
+    private func computeICV(for data: Data) -> Data {
+        switch authAlg {
+        case .hmacSHA1_96:
+            // RFC 3329 / 3GPP TS 33.203 Annex I: pad 16B IK with 4 zero bytes to 20B for HMAC-SHA1-96
+            let macKey = ikKey + Data(repeating: 0, count: max(0, 20 - ikKey.count))
+            return IKEv2Keys.computeICV(alg: 2, key: macKey, data: data)
+        case .hmacSHA256_128:
+            return IKEv2Keys.computeICV(alg: 12, key: ikKey, data: data)
+        case .hmacMD5_96:
+            let mac = HMAC<Insecure.MD5>.authenticationCode(for: data, using: SymmetricKey(data: ikKey))
+            return Data(mac).prefix(12)
+        }
+    }
 
     mutating func wrapESP(udpDatagram: Data) throws -> Data {
         seq &+= 1
@@ -75,22 +103,18 @@ private struct GmIPsecParams {
             esp.append(cipher)
         }
 
-        // RFC 3329 3GPP Gm IPsec uses expanded IK key (20B for SHA1-96)
-        let macKey = algSHA1 ? (ikKey + Data(repeating: 0, count: max(0, 20 - ikKey.count))) : ikKey
-        let icv = IKEv2Keys.computeICV(alg: algSHA1 ? 2 : 12, key: macKey, data: esp)
-        esp.append(icv)
+        esp.append(computeICV(for: esp))
         return esp
     }
 
     func unwrapESP(espPacket: Data) throws -> Data {
-        let icvLen = algSHA1 ? 12 : 16
+        let icvLen = authAlg.icvLength
         guard espPacket.count >= 8 + 2 + icvLen else {
             throw IKEv2CryptoError.invalidPadding
         }
         let authPart = espPacket.prefix(espPacket.count - icvLen)
         let receivedICV = espPacket.suffix(icvLen)
-        let macKey = algSHA1 ? (ikKey + Data(repeating: 0, count: max(0, 20 - ikKey.count))) : ikKey
-        let expectedICV = IKEv2Keys.computeICV(alg: algSHA1 ? 2 : 12, key: macKey, data: authPart)
+        let expectedICV = computeICV(for: authPart)
         guard UserspaceESPTunnel.constantTimeEqual(receivedICV, expectedICV) else {
             throw IKEv2CryptoError.icvMismatch
         }
@@ -286,17 +310,29 @@ final class IMSClient: @unchecked Sendable {
         let impi = "\(identity.imsi)@\(homeDomain)"
         let impu = "sip:\(identity.imsi)@\(homeDomain)"
 
-        let useIPv6 = !hasIPv4 && hasIPv6
-        let localIP = useIPv6 ? tunnel.innerIPv6 : tunnel.innerIPv4
-        let candidates = useIPv6 ? tunnel.pcscfIPv6Addresses : tunnel.pcscfAddresses
-
-        let cacheKey = "simdeck.last_pcscf.\(identity.plmn).\(useIPv6 ? "v6" : "v4")"
-        var orderedPCSCF = candidates
-        if let preferred = UserDefaults.standard.string(forKey: cacheKey),
-           let idx = orderedPCSCF.firstIndex(of: preferred), idx > 0 {
-            orderedPCSCF.remove(at: idx)
-            orderedPCSCF.insert(preferred, at: 0)
+        func orderedList(_ addrs: [String], cacheKey: String) -> [String] {
+            var list = addrs
+            if let preferred = UserDefaults.standard.string(forKey: cacheKey),
+               let idx = list.firstIndex(of: preferred), idx > 0 {
+                list.remove(at: idx)
+                list.insert(preferred, at: 0)
+            }
+            return list
         }
+
+        let familyCacheKey = "simdeck.last_pcscf_family.\(identity.plmn)"
+        let v4CacheKey = "simdeck.last_pcscf.\(identity.plmn).v4"
+        let v6CacheKey = "simdeck.last_pcscf.\(identity.plmn).v6"
+
+        let v4Attempts: [(localIP: String, pcscfIP: String, useIPv6: Bool)] = hasIPv4
+            ? orderedList(tunnel.pcscfAddresses, cacheKey: v4CacheKey).map { (tunnel.innerIPv4, $0, false) }
+            : []
+        let v6Attempts: [(localIP: String, pcscfIP: String, useIPv6: Bool)] = hasIPv6
+            ? orderedList(tunnel.pcscfIPv6Addresses, cacheKey: v6CacheKey).map { (tunnel.innerIPv6, $0, true) }
+            : []
+
+        let preferV6First = UserDefaults.standard.string(forKey: familyCacheKey) == "v6"
+        let attempts = preferV6First ? (v6Attempts + v4Attempts) : (v4Attempts + v6Attempts)
 
         if let inst = sipInstanceParam() {
             let suffix = customIMEI.map { String($0.filter(\.isNumber).suffix(4)) } ?? ""
@@ -305,7 +341,7 @@ final class IMSClient: @unchecked Sendable {
         }
 
         var lastError: Error?
-        for pcscfIP in orderedPCSCF {
+        for attempt in attempts {
             callID = UUID().uuidString.lowercased()
             fromTag = String(UUID().uuidString.prefix(8)).lowercased()
             cseqLock.lock()
@@ -315,21 +351,31 @@ final class IMSClient: @unchecked Sendable {
             cseqLock.unlock()
             do {
                 let res = try await registerWithPCSCF(
-                    localIP: localIP,
-                    pcscfIP: pcscfIP,
-                    useIPv6: useIPv6,
+                    localIP: attempt.localIP,
+                    pcscfIP: attempt.pcscfIP,
+                    useIPv6: attempt.useIPv6,
                     homeDomain: homeDomain,
                     impi: impi,
                     impu: impu
                 )
-                UserDefaults.standard.set(pcscfIP, forKey: cacheKey)
+                UserDefaults.standard.set(attempt.pcscfIP, forKey: attempt.useIPv6 ? v6CacheKey : v4CacheKey)
+                UserDefaults.standard.set(attempt.useIPv6 ? "v6" : "v4", forKey: familyCacheKey)
                 return res
             } catch {
                 lastError = error
-                log("⚠️ P-CSCF \(pcscfIP) 失败：\(error.localizedDescription)")
+                log("⚠️ P-CSCF \(attempt.pcscfIP) [\(attempt.useIPv6 ? "IPv6" : "IPv4")] 失败：\(error.localizedDescription)")
             }
         }
         throw lastError ?? IMSClientError.missingConfig("所有 P-CSCF 均无法响应")
+    }
+
+    private func makeRejectedError(statusCode: Int, reason: String) -> IMSClientError {
+        if statusCode == 403 && sipInstanceParam() == nil {
+            let hint = "提示：当前未配置设备 IMEI（+sip.instance），部分运营商（如 Lebara UK）会拒签 403，请在 VoWiFi 配置中选择预设机型或填写 IMEI"
+            log("⚠️ \(hint)")
+            return .rejected(statusCode, "\(reason)（\(hint)）")
+        }
+        return .rejected(statusCode, reason)
     }
 
     private func securityClientHeader() -> String {
@@ -339,6 +385,7 @@ final class IMSClient: @unchecked Sendable {
 
     private func registerWithPCSCF(localIP: String, pcscfIP: String, useIPv6: Bool, homeDomain: String, impi: String, impu: String) async throws -> IMSRegistrationResult {
         // 1. Initial SIP REGISTER (unprotected, advertising Security-Client: ipsec-3gpp)
+        let initSeq = currentCSeq()
         let req1 = buildRegister(
             localIP: localIP,
             useIPv6: useIPv6,
@@ -348,10 +395,19 @@ final class IMSClient: @unchecked Sendable {
             contactPort: localPort,
             authHeader: "Digest username=\"\(impi)\", realm=\"\(homeDomain)\", nonce=\"\", uri=\"sip:\(homeDomain)\", response=\"\"",
             securityClient: securityClientHeader(),
-            securityVerify: nil
+            securityVerify: nil,
+            cseqValue: initSeq
         )
         log("→ ESP 发送 SIP REGISTER #1 (\(req1.utf8.count)B) 至 \(pcscfIP):\(remotePort) [\(useIPv6 ? "IPv6" : "IPv4")]")
-        let resp1 = try await sendAndReceiveSIPPlain(req1, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, label: "SIP REGISTER #1")
+        let resp1 = try await sendAndReceiveSIPPlain(
+            req1,
+            localIP: localIP,
+            to: pcscfIP,
+            useIPv6: useIPv6,
+            expectedCallID: callID,
+            expectedCSeq: initSeq,
+            label: "SIP REGISTER #1"
+        )
         let parsed1 = parseSIPResponse(resp1)
         log("← SIP 响应 #1: \(parsed1.statusCode) \(parsed1.reason)")
 
@@ -370,158 +426,240 @@ final class IMSClient: @unchecked Sendable {
         }
 
         guard parsed1.statusCode == 401,
-              let wwwAuth = parsed1.headers["www-authenticate"] else {
-            throw IMSClientError.rejected(parsed1.statusCode, parsed1.reason)
+              parsed1.headers["www-authenticate"] != nil else {
+            throw makeRejectedError(statusCode: parsed1.statusCode, reason: parsed1.reason)
         }
 
-        // 2. Parse WWW-Authenticate digest challenge (AKAv1-MD5)
-        let params = parseDigestParams(wwwAuth)
-        var rawNonce = params["nonce"] ?? ""
-        rawNonce = rawNonce.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
-        while rawNonce.count % 4 != 0 { rawNonce.append("=") }
-        guard !rawNonce.isEmpty,
-              let nonceBytes = Data(base64Encoded: rawNonce, options: .ignoreUnknownCharacters),
-              nonceBytes.count >= 32 else {
-            log("   WWW-Authenticate raw: \(wwwAuth)")
-            throw IMSClientError.invalidChallenge("nonce 缺失或不足 32 字节 (raw len=\(rawNonce.count))")
-        }
-        let nonceB64 = params["nonce"] ?? rawNonce
-        let realm = params["realm"] ?? homeDomain
-        let qop = params["qop"]
-        let opaque = params["opaque"]
-        let rand = nonceBytes.subdata(in: 0..<16)
-        let autn = nonceBytes.subdata(in: 16..<32)
-
-        log("→ 收到 401 AKAv1-MD5 质询，正在调用 USB 卡槽 USIM AUTHENTICATE…")
-        let authResult = try await usimAuth(rand, autn)
-
-        switch authResult {
-        case .syncFailure(let auts):
-            let autsB64 = auts.base64EncodedString()
-            log("ℹ️ IMS USIM SQN 不同步，发送带 auts 的 resync REGISTER…")
-            cseq += 1
-            let resyncAuth = "Digest username=\"\(impi)\", realm=\"\(realm)\", nonce=\"\(nonceB64)\", uri=\"sip:\(homeDomain)\", response=\"\", auts=\"\(autsB64)\""
-            let reqSync = buildRegister(
-                localIP: localIP,
-                useIPv6: useIPv6,
-                homeDomain: homeDomain,
-                impu: impu,
-                viaPort: localPort,
-                contactPort: localPort,
-                authHeader: resyncAuth,
-                securityClient: securityClientHeader(),
-                securityVerify: nil
-            )
-            let respSync = try await sendAndReceiveSIPPlain(reqSync, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, label: "SIP REGISTER (resync)")
-            let parsedSync = parseSIPResponse(respSync)
-            log("← SIP resync 响应: \(parsedSync.statusCode) \(parsedSync.reason)")
-            throw IMSClientError.rejected(parsedSync.statusCode, "\(parsedSync.reason) (已完成 AUTS 同步，请重试)")
-
-        case .success(let res, let ck, let ik):
-            log("✅ IMS USIM 鉴权成功！RES=\(res.count)B CK=\(ck.count)B IK=\(ik.count)B")
-            let digestURI = "sip:\(homeDomain)"
-            let nc = "00000001"
-            let cnonce = String(UUID().uuidString.prefix(8)).lowercased()
-            let responseHex = computeAKAv1MD5Response(
-                username: impi,
-                realm: realm,
-                resBytes: res,
-                method: "REGISTER",
-                uri: digestURI,
-                nonce: nonceB64,
-                qop: qop,
-                nc: nc,
-                cnonce: cnonce
-            )
-
-            var authParts = [
-                "username=\"\(impi)\"",
-                "realm=\"\(realm)\"",
-                "nonce=\"\(nonceB64)\"",
-                "uri=\"\(digestURI)\"",
-                "response=\"\(responseHex)\"",
-                "algorithm=AKAv1-MD5"
-            ]
-            if let qop, qop.contains("auth") {
-                authParts.append("qop=auth")
-                authParts.append("nc=\(nc)")
-                authParts.append("cnonce=\"\(cnonce)\"")
+        // 2. Parse WWW-Authenticate digest challenge (AKAv1-MD5) with automatic AUTS resync retry
+        var challengeResp = parsed1
+        for akaAttempt in 0..<2 {
+            guard let wwwAuth = challengeResp.headers["www-authenticate"] else {
+                throw makeRejectedError(statusCode: challengeResp.statusCode, reason: challengeResp.reason)
             }
-            if let opaque {
-                authParts.append("opaque=\"\(opaque)\"")
+            let params = parseDigestParams(wwwAuth)
+            var rawNonce = params["nonce"] ?? ""
+            rawNonce = rawNonce.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
+            while rawNonce.count % 4 != 0 { rawNonce.append("=") }
+            guard !rawNonce.isEmpty,
+                  let nonceBytes = Data(base64Encoded: rawNonce, options: .ignoreUnknownCharacters),
+                  nonceBytes.count >= 32 else {
+                log("   WWW-Authenticate raw: \(wwwAuth)")
+                throw IMSClientError.invalidChallenge("nonce 缺失或不足 32 字节 (raw len=\(rawNonce.count))")
             }
+            let nonceB64 = params["nonce"] ?? rawNonce
+            let realm = params["realm"] ?? homeDomain
+            let qop = params["qop"]
+            let opaque = params["opaque"]
+            let rand = nonceBytes.subdata(in: 0..<16)
+            let autn = nonceBytes.subdata(in: 16..<32)
 
-            let authHeader = "Digest " + authParts.joined(separator: ", ")
-            let secServerHeader = parsed1.headers["security-server"]
-            log("   401 qop=\(qop ?? "none") alg=\(params["algorithm"] ?? "none") opaque=\(opaque != nil ? "yes" : "no") realm=\(realm) secServer=\(secServerHeader ?? "<none>")")
-            cseq += 1
+            log("→ 收到 401 AKAv1-MD5 质询\(akaAttempt > 0 ? "（AUTS 同步后）" : "")，正在调用 USB 卡槽 USIM AUTHENTICATE…")
+            let authResult = try await usimAuth(rand, autn)
 
-            if let secServerHeader, var gm = parseSecurityServer(secServerHeader, ik: ik, ck: ck) {
-                log("   Gm IPsec 就绪: ealg=\(gm.ealgNull ? "null" : "aes-cbc") port-s=\(gm.serverPortS) spi-s=\(gm.serverSPI)")
-                let req2 = buildRegister(
-                    localIP: localIP,
-                    useIPv6: useIPv6,
-                    homeDomain: homeDomain,
-                    impu: impu,
-                    viaPort: clientPortS,
-                    contactPort: clientPortS,
-                    authHeader: authHeader,
-                    securityClient: securityClientHeader(),
-                    securityVerify: secServerHeader
-                )
-                let resp2 = try await sendAndReceiveSIPGmIPsec(req2, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, gm: &gm, label: "SIP REGISTER #2 [IPsec]")
-                let parsed2 = parseSIPResponse(resp2)
-                log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
-                if parsed2.statusCode == 200 {
-                    let assoc = parsed2.headers["p-associated-uri"]
-                    let sroute = parsed2.headers["service-route"]
-                    let exp = Self.parseRegistrationExpires(headers: parsed2.headers)
-                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: secServerHeader, gm: gm)
-                    return IMSRegistrationResult(
-                        statusCode: 200,
-                        reason: parsed2.reason,
-                        associatedURI: assoc,
-                        pcscfIP: pcscfIP,
-                        expiresSeconds: exp
-                    )
-                }
-                log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
-                log("   REQ #2 auth: \(authHeader)")
-                throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
-            } else {
-                let req2 = buildRegister(
+            switch authResult {
+            case .syncFailure(let auts):
+                let autsB64 = auts.base64EncodedString()
+                let syncSeq = nextCSeq()
+                log("ℹ️ IMS USIM SQN 不同步，发送带 auts 的 resync REGISTER (CSeq=\(syncSeq))…")
+                let resyncAuth = "Digest username=\"\(impi)\", realm=\"\(realm)\", nonce=\"\(nonceB64)\", uri=\"sip:\(homeDomain)\", response=\"\", auts=\"\(autsB64)\""
+                let reqSync = buildRegister(
                     localIP: localIP,
                     useIPv6: useIPv6,
                     homeDomain: homeDomain,
                     impu: impu,
                     viaPort: localPort,
                     contactPort: localPort,
-                    authHeader: authHeader,
-                    securityClient: nil,
-                    securityVerify: nil
+                    authHeader: resyncAuth,
+                    securityClient: securityClientHeader(),
+                    securityVerify: nil,
+                    cseqValue: syncSeq
                 )
-                log("→ ESP 发送 SIP REGISTER #2 (AKAv1-MD5)…")
-                let resp2 = try await sendAndReceiveSIPPlain(req2, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, label: "SIP REGISTER #2")
-                let parsed2 = parseSIPResponse(resp2)
-                log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
-                if parsed2.statusCode == 200 {
-                    let assoc = parsed2.headers["p-associated-uri"]
-                    let sroute = parsed2.headers["service-route"]
-                    let exp = Self.parseRegistrationExpires(headers: parsed2.headers)
+                let respSync = try await sendAndReceiveSIPPlain(
+                    reqSync,
+                    localIP: localIP,
+                    to: pcscfIP,
+                    useIPv6: useIPv6,
+                    expectedCallID: callID,
+                    expectedCSeq: syncSeq,
+                    label: "SIP REGISTER (resync)"
+                )
+                let parsedSync = parseSIPResponse(respSync)
+                log("← SIP resync 响应: \(parsedSync.statusCode) \(parsedSync.reason)")
+
+                if parsedSync.statusCode == 200 {
+                    let assoc = parsedSync.headers["p-associated-uri"]
+                    let sroute = parsedSync.headers["service-route"]
+                    let exp = Self.parseRegistrationExpires(headers: parsedSync.headers)
                     saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: nil, gm: nil)
                     return IMSRegistrationResult(
                         statusCode: 200,
-                        reason: parsed2.reason,
+                        reason: parsedSync.reason,
                         associatedURI: assoc,
                         pcscfIP: pcscfIP,
                         expiresSeconds: exp
                     )
                 }
-                log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
-                log("   REQ #2 auth: \(authHeader)")
-                throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
+                if parsedSync.statusCode == 401, parsedSync.headers["www-authenticate"] != nil, akaAttempt == 0 {
+                    log("ℹ️ AUTS 同步后收到新 401 质询，立即在同一隧道内完成二次鉴权…")
+                    challengeResp = parsedSync
+                    continue
+                }
+                throw makeRejectedError(statusCode: parsedSync.statusCode, reason: "\(parsedSync.reason) (已完成 AUTS 同步，请重试)")
+
+            case .success(let res, let ck, let ik):
+                log("✅ IMS USIM 鉴权成功！RES=\(res.count)B CK=\(ck.count)B IK=\(ik.count)B")
+                let digestURI = "sip:\(homeDomain)"
+                let nc = "00000001"
+                let cnonce = String(UUID().uuidString.prefix(8)).lowercased()
+                let responseHex = computeAKAv1MD5Response(
+                    username: impi,
+                    realm: realm,
+                    resBytes: res,
+                    method: "REGISTER",
+                    uri: digestURI,
+                    nonce: nonceB64,
+                    qop: qop,
+                    nc: nc,
+                    cnonce: cnonce
+                )
+
+                var authParts = [
+                    "username=\"\(impi)\"",
+                    "realm=\"\(realm)\"",
+                    "nonce=\"\(nonceB64)\"",
+                    "uri=\"\(digestURI)\"",
+                    "response=\"\(responseHex)\"",
+                    "algorithm=AKAv1-MD5"
+                ]
+                if let qop, qop.contains("auth") {
+                    authParts.append("qop=auth")
+                    authParts.append("nc=\(nc)")
+                    authParts.append("cnonce=\"\(cnonce)\"")
+                }
+                if let opaque {
+                    authParts.append("opaque=\"\(opaque)\"")
+                }
+
+                let authHeader = "Digest " + authParts.joined(separator: ", ")
+                let secServerHeader = challengeResp.headers["security-server"]
+                log("   401 qop=\(qop ?? "none") alg=\(params["algorithm"] ?? "none") opaque=\(opaque != nil ? "yes" : "no") realm=\(realm) secServer=\(secServerHeader ?? "<none>")")
+                let authSeq = nextCSeq()
+
+                if let secServerHeader, var gm = parseSecurityServer(secServerHeader, ik: ik, ck: ck) {
+                    log("   Gm IPsec 就绪: alg=\(gm.authAlg.rawValue) ealg=\(gm.ealgNull ? "null" : "aes-cbc") q=\(gm.qValue) spi-s=\(gm.serverSPI) port-s=\(gm.serverPortS)")
+                    let req2 = buildRegister(
+                        localIP: localIP,
+                        useIPv6: useIPv6,
+                        homeDomain: homeDomain,
+                        impu: impu,
+                        viaPort: clientPortS,
+                        contactPort: clientPortS,
+                        authHeader: authHeader,
+                        securityClient: securityClientHeader(),
+                        securityVerify: secServerHeader,
+                        cseqValue: authSeq
+                    )
+                    let resp2 = try await sendAndReceiveSIPGmIPsec(
+                        req2,
+                        localIP: localIP,
+                        to: pcscfIP,
+                        useIPv6: useIPv6,
+                        gm: &gm,
+                        expectedCallID: callID,
+                        expectedCSeq: authSeq,
+                        label: "SIP REGISTER #2 [IPsec]"
+                    )
+                    let parsed2 = parseSIPResponse(resp2)
+                    log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
+                    if parsed2.statusCode == 200 {
+                        let assoc = parsed2.headers["p-associated-uri"]
+                        let sroute = parsed2.headers["service-route"]
+                        let exp = Self.parseRegistrationExpires(headers: parsed2.headers)
+                        saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: secServerHeader, gm: gm)
+                        return IMSRegistrationResult(
+                            statusCode: 200,
+                            reason: parsed2.reason,
+                            associatedURI: assoc,
+                            pcscfIP: pcscfIP,
+                            expiresSeconds: exp
+                        )
+                    }
+                    log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
+                    log("   REQ #2 auth: \(authHeader)")
+                    throw makeRejectedError(statusCode: parsed2.statusCode, reason: parsed2.reason)
+                } else {
+                    let req2 = buildRegister(
+                        localIP: localIP,
+                        useIPv6: useIPv6,
+                        homeDomain: homeDomain,
+                        impu: impu,
+                        viaPort: localPort,
+                        contactPort: localPort,
+                        authHeader: authHeader,
+                        securityClient: nil,
+                        securityVerify: nil,
+                        cseqValue: authSeq
+                    )
+                    log("→ ESP 发送 SIP REGISTER #2 (AKAv1-MD5)…")
+                    let resp2 = try await sendAndReceiveSIPPlain(
+                        req2,
+                        localIP: localIP,
+                        to: pcscfIP,
+                        useIPv6: useIPv6,
+                        expectedCallID: callID,
+                        expectedCSeq: authSeq,
+                        label: "SIP REGISTER #2"
+                    )
+                    let parsed2 = parseSIPResponse(resp2)
+                    log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
+                    if parsed2.statusCode == 200 {
+                        let assoc = parsed2.headers["p-associated-uri"]
+                        let sroute = parsed2.headers["service-route"]
+                        let exp = Self.parseRegistrationExpires(headers: parsed2.headers)
+                        saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: nil, gm: nil)
+                        return IMSRegistrationResult(
+                            statusCode: 200,
+                            reason: parsed2.reason,
+                            associatedURI: assoc,
+                            pcscfIP: pcscfIP,
+                            expiresSeconds: exp
+                        )
+                    }
+                    log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
+                    log("   REQ #2 auth: \(authHeader)")
+                    throw makeRejectedError(statusCode: parsed2.statusCode, reason: parsed2.reason)
+                }
             }
         }
+        throw makeRejectedError(statusCode: challengeResp.statusCode, reason: challengeResp.reason)
+    }
+
+    private func shouldAcceptSIPResponse(_ text: String, expectedCallID: String?, expectedCSeq: Int?, label: String) -> Bool {
+        let parsed = parseSIPResponse(text)
+        guard parsed.statusCode > 0 else {
+            return false
+        }
+        if (100..<200).contains(parsed.statusCode) {
+            log("   [SIP RX] 跳过临时响应 \(parsed.statusCode) \(parsed.reason) (\(label))，继续等待最终响应…")
+            return false
+        }
+        if let expectedCallID,
+           let gotCallID = parsed.headers["call-id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !gotCallID.isEmpty,
+           gotCallID != expectedCallID {
+            log("   [SIP RX] 忽略不匹配 Call-ID 的残留响应 (\(parsed.statusCode))")
+            return false
+        }
+        if let expectedCSeq,
+           let gotCSeq = parsed.headers["cseq"]?
+            .split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            .first
+            .flatMap({ Int($0) }),
+           gotCSeq != expectedCSeq {
+            log("   [SIP RX] 忽略旧 CSeq=\(gotCSeq) 的重传响应 \(parsed.statusCode)（期望 CSeq=\(expectedCSeq)）")
+            return false
+        }
+        return true
     }
 
     /// Receives ESP packets until a complete (reassembled if fragmented) IPv4 or IPv6 datagram arrives.
@@ -548,6 +686,7 @@ final class IMSClient: @unchecked Sendable {
                 }
                 return raw
             } else {
+                guard raw.count >= 20, (raw[0] >> 4) == 4 else { continue }
                 if let assembled = reassembleIPv4IfNeeded(raw) {
                     return assembled
                 }
@@ -555,7 +694,15 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func sendAndReceiveSIPPlain(_ sipText: String, localIP: String, to pcscfIP: String, useIPv6: Bool, label: String) async throws -> String {
+    private func sendAndReceiveSIPPlain(
+        _ sipText: String,
+        localIP: String,
+        to pcscfIP: String,
+        useIPv6: Bool,
+        expectedCallID: String? = nil,
+        expectedCSeq: Int? = nil,
+        label: String
+    ) async throws -> String {
         let sipData = Data(sipText.utf8)
         let frags: [Data]
         let outerNH: UInt8 = useIPv6 ? 41 : 4
@@ -563,7 +710,7 @@ final class IMSClient: @unchecked Sendable {
             guard let udp = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData) else {
                 throw IMSClientError.missingConfig("构造 IPv6/UDP 包失败")
             }
-            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1280)
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1380)
         } else {
             frags = IPv4UDPPacket.buildFragments(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData)
         }
@@ -571,22 +718,55 @@ final class IMSClient: @unchecked Sendable {
             throw IMSClientError.missingConfig("构造 IP/UDP 包失败")
         }
         try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
-        let inboundIP = try await receiveReassembledIP(useIPv6: useIPv6, label: label, timeout: 6.0)
-        if useIPv6 {
-            guard let p6 = IPv6UDPPacket.parsePacket(inboundIP), p6.nextHeader == 17, p6.payload.count > 8,
-                  let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) else {
-                throw IMSClientError.invalidChallenge("收到非 IPv6/UDP 响应 (\(inboundIP.count)B)")
+
+        let deadline = Date().addingTimeInterval(6.0)
+        var loggedSkippedNonUDP = false
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.05 else {
+                throw IKEv2SessionError.timeout("\(label) (未收到有效 SIP 响应)")
             }
-            return text
+            let inboundIP = try await receiveReassembledIP(useIPv6: useIPv6, label: label, timeout: remaining)
+            if useIPv6 {
+                if let p6 = IPv6UDPPacket.parsePacket(inboundIP), p6.nextHeader == 17, p6.payload.count > 8,
+                   let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) {
+                    if shouldAcceptSIPResponse(text, expectedCallID: expectedCallID, expectedCSeq: expectedCSeq, label: label) {
+                        return text
+                    }
+                    continue
+                }
+                if !loggedSkippedNonUDP {
+                    let nh = IPv6UDPPacket.parsePacket(inboundIP).map { "nh=\($0.nextHeader)" } ?? "non-IPv6"
+                    log("   [SIP RX] 跳过非 UDP IPv6 报文 (\(nh), \(inboundIP.count)B)")
+                    loggedSkippedNonUDP = true
+                }
+                continue
+            }
+            if let udp = IPv4UDPPacket.parse(inboundIP),
+               let text = String(data: udp.payload, encoding: .utf8) {
+                if shouldAcceptSIPResponse(text, expectedCallID: expectedCallID, expectedCSeq: expectedCSeq, label: label) {
+                    return text
+                }
+                continue
+            }
+            if !loggedSkippedNonUDP {
+                let protoDesc = IPv4UDPPacket.parseRawIPv4(inboundIP).map { "proto=\($0.proto)" } ?? "non-IPv4"
+                log("   [SIP RX] 跳过非 UDP IPv4 报文 (\(protoDesc), \(inboundIP.count)B)")
+                loggedSkippedNonUDP = true
+            }
         }
-        guard let udp = IPv4UDPPacket.parse(inboundIP),
-              let text = String(data: udp.payload, encoding: .utf8) else {
-            throw IMSClientError.invalidChallenge("收到非 UDP/UTF-8 响应 (\(inboundIP.count)B)")
-        }
-        return text
     }
 
-    private func sendAndReceiveSIPGmIPsec(_ sipText: String, localIP: String, to pcscfIP: String, useIPv6: Bool, gm: inout GmIPsecParams, label: String) async throws -> String {
+    private func sendAndReceiveSIPGmIPsec(
+        _ sipText: String,
+        localIP: String,
+        to pcscfIP: String,
+        useIPv6: Bool,
+        gm: inout GmIPsecParams,
+        expectedCallID: String? = nil,
+        expectedCSeq: Int? = nil,
+        label: String
+    ) async throws -> String {
         let sipData = Data(sipText.utf8)
         let udp: Data
         if useIPv6 {
@@ -607,7 +787,7 @@ final class IMSClient: @unchecked Sendable {
         let outerNH: UInt8 = useIPv6 ? 41 : 4
         let frags: [Data]
         if useIPv6 {
-            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1380)
         } else {
             guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: localIP, dstIP: pcscfIP, proto: 50, payload: gmESP) else {
                 throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
@@ -616,50 +796,81 @@ final class IMSClient: @unchecked Sendable {
         }
         log("→ \(label) \(sipData.count)B :\(clientPortC) → \(pcscfIP):\(gm.serverPortS) (\(frags.count) 片, \(useIPv6 ? "IPv6" : "IPv4"))")
         var lastErr: Error?
-        var inboundIP: Data?
+        var loggedSkippedNonSIP = false
         for attempt in 1...2 {
             if attempt > 1 {
                 log("→ 重传 \(label) (第 \(attempt) 次)…")
             }
             try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
-            do {
-                inboundIP = try await receiveReassembledIP(useIPv6: useIPv6, label: label, timeout: 3.0)
-                break
-            } catch {
-                lastErr = error
-            }
-        }
-        guard let inboundIP else {
-            throw lastErr ?? IMSClientError.invalidChallenge("\(label) 无回包")
-        }
-        if useIPv6, let p6 = IPv6UDPPacket.parsePacket(inboundIP) {
-            if p6.nextHeader == 50 {
-                let innerUDP = try gm.unwrapESP(espPacket: p6.payload)
-                guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
-                    throw IMSClientError.invalidChallenge("Gm IPv6 解包后 UDP 无效")
+            let attemptDeadline = Date().addingTimeInterval(3.0)
+            while true {
+                let remaining = attemptDeadline.timeIntervalSinceNow
+                guard remaining > 0.05 else {
+                    lastErr = IKEv2SessionError.timeout("\(label) (无回包)")
+                    break
                 }
-                let srcP = (UInt16(innerUDP[0]) << 8) | UInt16(innerUDP[1])
-                let dstP = (UInt16(innerUDP[2]) << 8) | UInt16(innerUDP[3])
-                log("   [Gm RX] IPv6 ESP(50) :\(srcP) → :\(dstP) (\(innerUDP.count - 8)B)")
-                return text
-            } else if p6.nextHeader == 17, p6.payload.count > 8,
-                      let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) {
-                let srcP = (UInt16(p6.payload[0]) << 8) | UInt16(p6.payload[1])
-                let dstP = (UInt16(p6.payload[2]) << 8) | UInt16(p6.payload[3])
-                log("   [Gm RX] IPv6 UDP(17,明文) :\(srcP) → :\(dstP) (\(p6.payload.count - 8)B)")
-                return text
+                let inboundIP: Data
+                do {
+                    inboundIP = try await receiveReassembledIP(useIPv6: useIPv6, label: label, timeout: remaining)
+                } catch {
+                    lastErr = error
+                    break
+                }
+                if useIPv6 {
+                    guard let p6 = IPv6UDPPacket.parsePacket(inboundIP) else { continue }
+                    if p6.nextHeader == 50 {
+                        let innerUDP = try gm.unwrapESP(espPacket: p6.payload)
+                        guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
+                            continue
+                        }
+                        let srcP = (UInt16(innerUDP[0]) << 8) | UInt16(innerUDP[1])
+                        let dstP = (UInt16(innerUDP[2]) << 8) | UInt16(innerUDP[3])
+                        log("   [Gm RX] IPv6 ESP(50) :\(srcP) → :\(dstP) (\(innerUDP.count - 8)B)")
+                        if shouldAcceptSIPResponse(text, expectedCallID: expectedCallID, expectedCSeq: expectedCSeq, label: label) {
+                            return text
+                        }
+                        continue
+                    } else if p6.nextHeader == 17, p6.payload.count > 8,
+                              let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) {
+                        let srcP = (UInt16(p6.payload[0]) << 8) | UInt16(p6.payload[1])
+                        let dstP = (UInt16(p6.payload[2]) << 8) | UInt16(p6.payload[3])
+                        log("   [Gm RX] IPv6 UDP(17,明文) :\(srcP) → :\(dstP) (\(p6.payload.count - 8)B)")
+                        if shouldAcceptSIPResponse(text, expectedCallID: expectedCallID, expectedCSeq: expectedCSeq, label: label) {
+                            return text
+                        }
+                        continue
+                    }
+                    if !loggedSkippedNonSIP {
+                        log("   [Gm RX] 跳过非 ESP/UDP IPv6 报文 (nh=\(p6.nextHeader), \(inboundIP.count)B)")
+                        loggedSkippedNonSIP = true
+                    }
+                    continue
+                }
+                if let raw = IPv4UDPPacket.parseRawIPv4(inboundIP) {
+                    if raw.proto == 50 {
+                        let innerUDP = try gm.unwrapESP(espPacket: raw.payload)
+                        guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
+                            continue
+                        }
+                        if shouldAcceptSIPResponse(text, expectedCallID: expectedCallID, expectedCSeq: expectedCSeq, label: label) {
+                            return text
+                        }
+                        continue
+                    } else if raw.proto == 17, let udp = IPv4UDPPacket.parse(inboundIP),
+                              let text = String(data: udp.payload, encoding: .utf8) {
+                        if shouldAcceptSIPResponse(text, expectedCallID: expectedCallID, expectedCSeq: expectedCSeq, label: label) {
+                            return text
+                        }
+                        continue
+                    }
+                    if !loggedSkippedNonSIP {
+                        log("   [Gm RX] 跳过非 ESP/UDP IPv4 报文 (proto=\(raw.proto), \(inboundIP.count)B)")
+                        loggedSkippedNonSIP = true
+                    }
+                }
             }
         }
-        if let raw = IPv4UDPPacket.parseRawIPv4(inboundIP), raw.proto == 50 {
-            let innerUDP = try gm.unwrapESP(espPacket: raw.payload)
-            guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
-                throw IMSClientError.invalidChallenge("Gm IPsec 解包后 UDP 无效")
-            }
-            return text
-        } else if let udp = IPv4UDPPacket.parse(inboundIP), let text = String(data: udp.payload, encoding: .utf8) {
-            return text
-        }
-        throw IMSClientError.invalidChallenge("收到无法识别的响应 (\(inboundIP.count)B)")
+        throw lastErr ?? IMSClientError.invalidChallenge("\(label) 无回包")
     }
 
     private func buildRegister(
@@ -712,15 +923,23 @@ final class IMSClient: @unchecked Sendable {
     }
 
     private func parseSecurityServer(_ header: String, ik: Data, ck: Data) -> GmIPsecParams? {
-        // Choose the first ipsec-3gpp clause with ealg=null or aes-cbc
+        // RFC 3329 §2.3.1: parse ALL comma-separated ipsec-3gpp clauses, filter strictly by supported
+        // alg/ealg/prot/mod, and select the highest q-value (preserving server order on ties).
         let clauses = header.split(separator: ",")
-        for clause in clauses {
+        var candidates: [(index: Int, params: GmIPsecParams)] = []
+
+        for (index, clause) in clauses.enumerated() {
             let parts = clause.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
             guard parts.first == "ipsec-3gpp" else { continue }
             var map: [String: String] = [:]
             for p in parts.dropFirst() {
                 if let eq = p.firstIndex(of: "=") {
-                    map[String(p[..<eq]).trimmingCharacters(in: .whitespaces)] = String(p[p.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    let k = String(p[..<eq]).trimmingCharacters(in: .whitespaces)
+                    var v = String(p[p.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    if v.hasPrefix("\"") && v.hasSuffix("\"") && v.count >= 2 {
+                        v = String(v.dropFirst().dropLast())
+                    }
+                    map[k] = v
                 }
             }
             guard let spiSStr = map["spi-s"], let spiS = UInt32(spiSStr),
@@ -729,20 +948,37 @@ final class IMSClient: @unchecked Sendable {
                   let portCStr = map["port-c"], let portC = UInt16(portCStr) else {
                 continue
             }
+            if let prot = map["prot"], prot != "esp" { continue }
+            if let mod = map["mod"], mod != "trans" { continue }
+
             let ealg = map["ealg"] ?? "null"
-            let alg = map["alg"] ?? "hmac-sha-1-96"
-            return GmIPsecParams(
+            guard ealg == "null" || ealg == "aes-cbc" else { continue }
+
+            let algStr = map["alg"] ?? "hmac-sha-1-96"
+            guard let authAlg = GmIPsecParams.AuthAlg(rawValue: algStr) else { continue }
+
+            let qVal = map["q"].flatMap(Double.init) ?? 0.0
+            let params = GmIPsecParams(
                 serverSPI: spiS,
                 clientSPI: spiC,
                 serverPortS: portS,
                 serverPortC: portC,
                 ealgNull: ealg == "null",
-                algSHA1: alg.contains("sha-1"),
+                authAlg: authAlg,
+                qValue: qVal,
                 ikKey: ik,
                 ckKey: ck
             )
+            candidates.append((index: index, params: params))
         }
-        return nil
+
+        candidates.sort { lhs, rhs in
+            if lhs.params.qValue != rhs.params.qValue {
+                return lhs.params.qValue > rhs.params.qValue
+            }
+            return lhs.index < rhs.index
+        }
+        return candidates.first?.params
     }
 
     private func parseSIPResponse(_ text: String) -> (statusCode: Int, reason: String, headers: [String: String]) {
@@ -1849,7 +2085,7 @@ final class IMSClient: @unchecked Sendable {
             let gmESP = gmSnapshot.esp
             let frags: [Data]
             if activeUseIPv6 {
-                frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
+                frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1380)
             } else {
                 guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: activeLocalIP, dstIP: activePCSCFIP, proto: 50, payload: gmESP) else {
                     throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
@@ -1863,7 +2099,7 @@ final class IMSClient: @unchecked Sendable {
                 guard let udp = IPv6UDPPacket.buildUDP(srcIP: activeLocalIP, srcPort: localPort, dstIP: activePCSCFIP, dstPort: remotePort, payload: sipData) else {
                     throw IMSClientError.missingConfig("构造 IPv6/UDP 失败")
                 }
-                frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 17, payload: udp, maxPacketBytes: 1280)
+                frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 17, payload: udp, maxPacketBytes: 1380)
             } else {
                 frags = IPv4UDPPacket.buildFragments(srcIP: activeLocalIP, srcPort: localPort, dstIP: activePCSCFIP, dstPort: remotePort, payload: sipData)
             }
