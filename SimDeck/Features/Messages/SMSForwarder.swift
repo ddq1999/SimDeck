@@ -296,19 +296,6 @@ final class SMSForwarder: ObservableObject {
 
         if isEnabled || forceSend {
             let text = "\(title)\n\n\(message.body)"
-            let replyMarkupForSMS: [String: Any]?
-            if !forceSend, !message.peer.isEmpty, message.peer != "SimDeck" {
-                let shortID = TelegramBotController.shared.registerReplyTarget(peer: message.peer)
-                let shortPeer = message.peer.count > 16 ? String(message.peer.prefix(15)) + "…" : message.peer
-                replyMarkupForSMS = [
-                    "inline_keyboard": [
-                        [["text": "↩️ 回复 \(shortPeer)", "callback_data": "rpl:\(shortID)"]]
-                    ]
-                ]
-            } else {
-                replyMarkupForSMS = nil
-            }
-
             var matchedBotCount = 0
             for bot in telegramBots where bot.isValid {
                 if let restrictedBotIDs {
@@ -317,9 +304,9 @@ final class SMSForwarder: ObservableObject {
                     guard bot.forwardEnabled else { continue }
                 }
                 matchedBotCount += 1
-                let markup = (bot.remoteControlEnabled && bot.remoteSMSEnabled) ? replyMarkupForSMS : nil
                 for chatID in bot.parsedChatIDs {
                     guard forceSend || (isEnabled && telegramBots.contains(bot)) else { continue }
+                    let markup = forceSend ? nil : replyMarkup(for: message, bot: bot, chatID: chatID)
                     let target = SMSForwardRetryItem.fingerprint([bot.trimmedToken, chatID])
                     let res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
                     let label = "TG(\(bot.displayName)→\(chatID.suffix(4)))"
@@ -417,6 +404,12 @@ final class SMSForwarder: ObservableObject {
         }
     }
 
+    private func replyMarkup(for message: SMSMessage, bot: TelegramBotConfig, chatID: String) -> [String: Any]? {
+        guard bot.remoteControlEnabled, bot.remoteSMSEnabled,
+              let button = TelegramBotController.shared.quickReplyButton(for: message, token: bot.trimmedToken, chatID: chatID) else { return nil }
+        return TelegramMenu.keyboard([[button]])
+    }
+
     private func processDueRetries() async {
         let now = Date()
         let due = pendingRetries.filter { $0.nextRetryAt <= now }
@@ -445,14 +438,7 @@ final class SMSForwarder: ObservableObject {
                 }
                 channelLabel = "TG(\(bot.displayName) 重试#\(nextAttempt))"
                 let text = "\(item.title)\n\n\(item.message.body)"
-                let markup: [String: Any]?
-                if bot.remoteControlEnabled && bot.remoteSMSEnabled && !item.message.peer.isEmpty {
-                    let shortID = TelegramBotController.shared.registerReplyTarget(peer: item.message.peer)
-                    let shortPeer = item.message.peer.count > 16 ? String(item.message.peer.prefix(15)) + "…" : item.message.peer
-                    markup = ["inline_keyboard": [[["text": "↩️ 回复 \(shortPeer)", "callback_data": "rpl:\(shortID)"]]]]
-                } else {
-                    markup = nil
-                }
+                let markup = replyMarkup(for: item.message, bot: bot, chatID: chatID)
                 res = await sendTelegram(token: bot.trimmedToken, chatID: chatID, text: text, replyMarkup: markup)
             case .webhook:
                 channelLabel = "Webhook(重试#\(nextAttempt))"
@@ -557,7 +543,7 @@ final class SMSForwarder: ObservableObject {
                 payload["reply_markup"] = replyMarkup
             }
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-            let res = await execute(req)
+            let res = await execute(req, telegram: true)
             if !res.ok {
                 return chunks.count > 1
                     ? (false, res.retryable, "第 \(idx + 1)/\(chunks.count) 段失败: \(res.detail)")
@@ -598,19 +584,22 @@ final class SMSForwarder: ObservableObject {
         return await execute(req)
     }
 
-    private func execute(_ request: URLRequest) async -> (ok: Bool, retryable: Bool, detail: String) {
+    private func execute(_ request: URLRequest, telegram: Bool = false) async -> (ok: Bool, retryable: Bool, detail: String) {
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return (false, true, "无 HTTP 响应")
             }
             if (200...299).contains(http.statusCode) {
+                if telegram, TelegramDelivery.result(status: http.statusCode, data: data, editing: false, html: false) != .delivered {
+                    return (false, false, "Telegram 未确认转发，请检查聊天记录")
+                }
                 return (true, false, "HTTP \(http.statusCode)")
             }
             let retryable = http.statusCode == 429 || (500...599).contains(http.statusCode)
             return (false, retryable, "HTTP \(http.statusCode)")
         } catch {
-            return (false, true, error.localizedDescription)
+            return (false, true, telegram ? "Telegram 网络请求失败" : error.localizedDescription)
         }
     }
 
@@ -788,7 +777,7 @@ struct SMSForwardSettingsSheet: View {
                 } header: {
                     Text("Telegram Bot（支持多组与多 Chat ID）")
                 } footer: {
-                    Text("开启「发信」后，转发到 TG 的短信会自动附带「↩️ 回复」按钮，点击即可直接输入正文回复。同一 Token 多组配置会自动合并白名单防 409 冲突。")
+                    Text("开启远程发信后，可快捷回复来自有效号码的短信。发送前请核对收件人和线路。输入 /menu 打开首页，/hide 收起旧键盘。同一 Token 的多组配置会合并白名单。")
                 }
 
                 Section("挂机监控通知（Telegram）") {
@@ -951,7 +940,7 @@ private struct TelegramBotConfigEditorSheet: View {
                 } header: {
                     Text("权限开关")
                 } footer: {
-                    Text("此 Bot 的远程指令仅接受上方填写的 Chat ID 白名单；其他人发送任何内容都会被静默忽略。")
+                    Text("只有白名单中的聊天可以远控。填入群组 Chat ID 后，群成员也可以使用该群的远控功能。")
                 }
 
                 if let onDelete {
