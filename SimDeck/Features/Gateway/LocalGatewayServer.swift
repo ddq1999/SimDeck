@@ -1895,9 +1895,8 @@ final class LocalGatewayServer: ObservableObject {
                 })
             }
 
-            let headerTimeout = DispatchWorkItem { [weak self, weak conn] in
+            let headerTimeout = DispatchWorkItem { [weak self] in
                 box.closeOnce()
-                guard let conn else { return }
                 self?.connections.remove(conn)
                 conn.cancel()
             }

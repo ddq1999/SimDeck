@@ -209,7 +209,7 @@ final class TelegramBotController: ObservableObject {
         drafts = drafts.filter { senders.contains($0.key.chat) && $0.value.expires > Date() }
         replyTargets.retain(senders)
         selections.retain(chats)
-        if let activeActionChat, !chats.contains(activeActionChat) {
+        if let activeChat = activeActionChat, !chats.contains(activeChat) {
             activeActionTask?.cancel()
             activeActionTask = nil
             activeActionID = nil
