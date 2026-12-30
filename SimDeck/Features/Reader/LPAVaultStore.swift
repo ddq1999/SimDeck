@@ -69,49 +69,42 @@ final class LPAVaultStore: ObservableObject {
         items.filter { !$0.isUsed }.count
     }
 
-    private init() {
-        load()
+    private let persist: (String) -> Bool
+
+    init(persist: ((String) -> Bool)? = nil) {
+        let keychain = self.keychain
+        let account = self.account
+        self.persist = persist ?? { keychain.set($0, for: account) }
+        if persist == nil { load() }
     }
 
-    func add(_ item: LPAVaultItem) {
-        items.insert(item, at: 0)
-        save()
-    }
+    @discardableResult
+    func add(_ item: LPAVaultItem) -> Bool { save([item] + items) }
 
     func update(_ item: LPAVaultItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[idx] = item
-        save()
+        var candidate = items
+        candidate[idx] = item
+        save(candidate)
     }
 
     func toggleUsed(id: UUID) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].isUsed.toggle()
-        items[idx].usedAt = items[idx].isUsed ? Date() : nil
-        save()
+        guard var item = items.first(where: { $0.id == id }) else { return }
+        item.isUsed.toggle()
+        item.usedAt = item.isUsed ? Date() : nil
+        update(item)
     }
 
-    func delete(id: UUID) {
-        items.removeAll { $0.id == id }
-        save()
-    }
+    func delete(id: UUID) { save(items.filter { $0.id != id }) }
 
-    func exportAll() -> [LPAVaultItem] {
-        items
-    }
+    func exportAll() -> [LPAVaultItem] { items }
 
-    func mergeAll(_ incoming: [LPAVaultItem]) {
+    @discardableResult
+    func mergeAll(_ incoming: [LPAVaultItem]) -> Bool {
         var existingIDs = Set(items.map(\.id))
-        var changed = false
-        for item in incoming where !existingIDs.contains(item.id) {
-            existingIDs.insert(item.id)
-            items.append(item)
-            changed = true
-        }
-        if changed {
-            items.sort { $0.createdAt > $1.createdAt }
-            save()
-        }
+        let additions = incoming.filter { existingIDs.insert($0.id).inserted }
+        guard !additions.isEmpty else { return true }
+        return save((items + additions).sorted { $0.createdAt > $1.createdAt })
     }
 
     private func load() {
@@ -124,20 +117,20 @@ final class LPAVaultStore: ObservableObject {
         items = decoded
     }
 
-    private func save() {
+    @discardableResult
+    private func save(_ candidate: [LPAVaultItem]) -> Bool {
         do {
-            let data = try JSONEncoder().encode(items)
-            guard let str = String(data: data, encoding: .utf8) else {
-                lastError = "保存激活码库失败：数据编码异常"
-                return
-            }
-            if keychain.set(str, for: account) {
-                lastError = nil
-            } else {
+            let data = try JSONEncoder().encode(candidate)
+            guard persist(String(decoding: data, as: UTF8.self)) else {
                 lastError = "保存到本机 Keychain 失败，请检查设备解锁状态或存储空间"
+                return false
             }
+            items = candidate
+            lastError = nil
+            return true
         } catch {
             lastError = "保存激活码库失败：\(error.localizedDescription)"
+            return false
         }
     }
 }
@@ -492,14 +485,14 @@ struct AddLPAVaultItemSheet: View {
                     Button("保存") {
                         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                         let fallbackTitle = parsed?.smdpAddress ?? "未命名 eSIM"
-                        vault.add(LPAVaultItem(
+                        guard vault.add(LPAVaultItem(
                             title: cleanTitle.isEmpty ? fallbackTitle : cleanTitle,
                             countryCode: countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
                             carrier: carrier.trimmingCharacters(in: .whitespacesAndNewlines),
                             lpaString: lpaString.trimmingCharacters(in: .whitespacesAndNewlines),
                             confirmationCode: confirmationCode.trimmingCharacters(in: .whitespacesAndNewlines),
                             notes: notes.trimmingCharacters(in: .whitespacesAndNewlines)
-                        ))
+                        )) else { scanError = vault.lastError; return }
                         dismiss()
                     }
                     .disabled(parsed == nil)

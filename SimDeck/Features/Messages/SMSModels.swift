@@ -14,6 +14,7 @@ struct SMSMessage: Identifiable, Codable, Equatable {
     var status: String
     var plmn: String
     var recipient: String
+    let localLineID: String?
 
     init(
         id: UUID = UUID(),
@@ -23,7 +24,8 @@ struct SMSMessage: Identifiable, Codable, Equatable {
         timestamp: Date = Date(),
         status: String,
         plmn: String = "",
-        recipient: String = ""
+        recipient: String = "",
+        localLineID: String? = nil
     ) {
         self.id = id
         self.peer = peer
@@ -33,6 +35,7 @@ struct SMSMessage: Identifiable, Codable, Equatable {
         self.status = status
         self.plmn = plmn
         self.recipient = recipient
+        self.localLineID = localLineID
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +48,13 @@ struct SMSMessage: Identifiable, Codable, Equatable {
         status = try c.decode(String.self, forKey: .status)
         plmn = try c.decodeIfPresent(String.self, forKey: .plmn) ?? ""
         recipient = try c.decodeIfPresent(String.self, forKey: .recipient) ?? ""
+        localLineID = try c.decodeIfPresent(String.self, forKey: .localLineID)
+    }
+
+    var conversationID: String {
+        let address = SMSPDU.normalizedDestination(peer) ?? peer
+        let line = localLineID.map { "line:\($0)" } ?? (recipient.isEmpty ? "legacy-plmn:\(plmn)" : "legacy-number:\(recipient)")
+        return "\(address.utf8.count):\(address)\(line)"
     }
 
     var recipientDisplay: String {
@@ -105,10 +115,7 @@ final class SMSStore: ObservableObject {
     }
 
     var conversations: [SMSConversation] {
-        let grouped = Dictionary(grouping: messages) { msg in
-            let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
-            return "\(msg.peer)|\(lineKey)"
-        }
+        let grouped = Dictionary(grouping: messages, by: \.conversationID)
         return grouped.compactMap { key, items in
             let sorted = items.sorted { $0.timestamp < $1.timestamp }
             guard let latest = sorted.last else { return nil }
@@ -160,16 +167,15 @@ final class SMSStore: ObservableObject {
         saveUnread()
     }
 
+    func markConversationRead(id: String) {
+        let before = unreadIDs.count
+        unreadIDs.subtract(messages.lazy.filter { $0.conversationID == id }.map(\.id))
+        if unreadIDs.count != before { saveUnread() }
+    }
+
     func deleteConversation(id: String) {
-        let removed = messages.filter { msg in
-            let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
-            return "\(msg.peer)|\(lineKey)" == id
-        }
-        for m in removed { unreadIDs.remove(m.id) }
-        messages.removeAll { msg in
-            let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
-            return "\(msg.peer)|\(lineKey)" == id
-        }
+        unreadIDs.subtract(messages.lazy.filter { $0.conversationID == id }.map(\.id))
+        messages.removeAll { $0.conversationID == id }
         save()
         saveUnread()
     }

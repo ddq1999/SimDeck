@@ -47,6 +47,8 @@ struct PatrolRunReport: Identifiable, Codable, Equatable {
     let trigger: String
     let results: [PatrolCardResult]
     let wasCancelled: Bool
+    var restoration: String? = nil
+    var restorationPending: Bool? = nil
 
     var totalNewSMS: Int {
         results.reduce(0) { $0 + $1.newSMSCount }
@@ -59,10 +61,11 @@ struct PatrolRunReport: Identifiable, Codable, Equatable {
     func formattedTelegramSummary() -> String {
         let dur = max(1, Int(finishedAt.timeIntervalSince(startedAt)))
         var lines = [
-            wasCancelled ? "⏹ 多卡巡检已中止（\(trigger)）" : "🛰 多卡巡检完成（\(trigger)）",
+            restorationPending == true ? "⚠️ 多卡巡检结束，主卡待恢复（\(trigger)）" : (wasCancelled ? "⏹ 多卡巡检已中止（\(trigger)）" : "🛰 多卡巡检完成（\(trigger)）"),
             "巡检：\(results.count) 张 · 成功注册 \(registeredCount) 张 · 收到积压短信 \(totalNewSMS) 条 · 用时 \(dur)s",
             ""
         ]
+        if let restoration { lines.append(restoration) }
         for r in results {
             let icon = r.registered ? "✅" : "⚠️"
             let num = r.phoneNumber.isEmpty ? "" : " (\(r.phoneNumber))"
@@ -120,6 +123,26 @@ final class ProfilePatrolScheduler: ObservableObject {
     @Published private(set) var currentIndex = 0
     @Published private(set) var totalCount = 0
     @Published private(set) var reports: [PatrolRunReport] = []
+    @Published private(set) var scheduleStatus = UserDefaults.standard.string(forKey: Keys.scheduleStatus) ?? "尚无执行记录" {
+        didSet { UserDefaults.standard.set(scheduleStatus, forKey: Keys.scheduleStatus) }
+    }
+    private struct Restoration: Codable {
+        let reportID: UUID
+        let iccid: String
+        let eid: String
+        let reconnect: Bool
+    }
+    @Published private var pendingRestore: Restoration? {
+        didSet {
+            if let pendingRestore, let data = try? JSONEncoder().encode(pendingRestore) {
+                UserDefaults.standard.set(data, forKey: Keys.pendingRestore)
+            } else { UserDefaults.standard.removeObject(forKey: Keys.pendingRestore) }
+        }
+    }
+    var needsRestore: Bool { pendingRestore != nil }
+    var nextRun: Date? {
+        Calendar.current.nextDate(after: Date(), matching: DateComponents(hour: scheduleHour, minute: scheduleMinute), matchingPolicy: .nextTime)
+    }
 
     private weak var usbReader: USBSmartCardReaderManager?
     private weak var voWiFiManager: VoWiFiManager?
@@ -135,6 +158,8 @@ final class ProfilePatrolScheduler: ObservableObject {
         static let restorePrimary = "simdeck.patrol.restore_primary.v1"
         static let keepAliveRules = "simdeck.patrol.keepalive_rules.v1"
         static let reports = "simdeck.patrol.reports.v1"
+        static let pendingRestore = "simdeck.patrol.pending_restore.v1"
+        static let scheduleStatus = "simdeck.patrol.schedule_status.v1"
         static let lastRunDate = "simdeck.patrol.last_run_date.v1"
     }
 
@@ -159,6 +184,9 @@ final class ProfilePatrolScheduler: ObservableObject {
             keepAliveRules = decoded
         } else {
             keepAliveRules = [:]
+        }
+        if let data = UserDefaults.standard.data(forKey: Keys.pendingRestore) {
+            pendingRestore = try? JSONDecoder().decode(Restoration.self, from: data)
         }
         if let data = UserDefaults.standard.data(forKey: Keys.reports),
            let decoded = try? JSONDecoder().decode([PatrolRunReport].self, from: data) {
@@ -211,6 +239,7 @@ final class ProfilePatrolScheduler: ObservableObject {
     @discardableResult
     func startPatrol(trigger: String = "手动") -> String {
         guard !isPatrolling else { return "巡检正在进行中" }
+        guard !needsRestore else { return "上次巡检的主卡尚未恢复，请先重试或明确保留当前卡。" }
         guard let reader = usbReader, let manager = voWiFiManager else {
             return "读卡器或 VoWiFi 服务未就绪"
         }
@@ -261,6 +290,8 @@ final class ProfilePatrolScheduler: ObservableObject {
     ) async {
         let startedAt = Date()
         let originalPrimary = reader.profiles.first(where: \.isEnabled)
+        let originalEID = reader.euiccInfo.eid
+        let shouldRestore = restorePrimaryCard
         let wasVoWiFiOnline = manager.isToggleOn
         var results: [PatrolCardResult] = []
         var cancelled = false
@@ -360,13 +391,13 @@ final class ProfilePatrolScheduler: ObservableObject {
                     let due = rule.lastSentAt.map { Date().timeIntervalSince($0) >= minInterval } ?? true
                     if due {
                         currentStepText = "[\(idx + 1)/\(targets.count)] \(title) 发送自动保号短信…"
-                        let submitted = await manager.sendSMS(to: cleanDest, text: cleanBody)
-                        if submitted {
+                        let result = await manager.sendSMS(to: cleanDest, text: rule.body)
+                        if result.accepted {
                             rule.lastSentAt = Date()
                             setKeepAliveRule(rule, for: profile.iccid)
                             kaSent = true
                         } else {
-                            note = "自动保号短信发送失败"
+                            note = "自动保号短信：\(result.status)"
                         }
                     }
                 }
@@ -417,45 +448,28 @@ final class ProfilePatrolScheduler: ObservableObject {
             }
         }
 
-        // Restore original primary profile and VoWiFi state in an uncancelled task so user cancellation still restores cleanly
-        // (Skip restoration if a live voice call is active so we never drop the call.)
-        if restorePrimaryCard, !pausedForCall, manager.callState == .idle, let primary = originalPrimary {
-            currentStepText = "正在恢复主力卡 \(ProfileMetadataStore.shared.displayTitle(for: primary))…"
-            await Task { @MainActor in
-                guard manager.callState == .idle else { return }
-                if manager.isToggleOn {
-                    manager.stop()
-                    try? await Task.sleep(nanoseconds: 600_000_000)
-                }
-                guard manager.callState == .idle else { return }
-                if reader.profiles.first(where: \.isEnabled)?.iccid != primary.iccid {
-                    _ = await reader.setProfileEnabled(primary, enabled: true, allowDuringPatrol: true)
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                }
-                if reader.profiles.first(where: \.isEnabled)?.iccid == primary.iccid,
-                   let primaryID = reader.usimIdentity {
-                    manager.loadPolicy(iccid: primary.iccid, identity: primaryID)
-                    manager.loadCachedRealEPDGIP(for: primaryID)
-                    if wasVoWiFiOnline {
-                        await manager.startHandshake(
-                            identity: primaryID,
-                            usimAuth: { rand, autn in
-                                try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
-                            }
-                        )
-                    }
-                }
+        let reportID = UUID()
+        var restoration: String?
+        if shouldRestore, let primary = originalPrimary {
+            currentStepText = "正在恢复主力卡…"
+            let request = Restoration(reportID: reportID, iccid: primary.iccid, eid: originalEID, reconnect: wasVoWiFiOnline)
+            pendingRestore = request
+            // Cancellation of the patrol must not cancel the restoration itself.
+            restoration = await Task { @MainActor in
+                await self.restore(request, reader: reader, manager: manager)
             }.value
+        } else {
+            restoration = shouldRestore ? "巡检前无已启用主卡" : "按设置保留当前线路"
         }
 
         let report = PatrolRunReport(
-            id: UUID(),
-            startedAt: startedAt,
-            finishedAt: Date(),
-            trigger: trigger,
-            results: results,
-            wasCancelled: cancelled
+            id: reportID, startedAt: startedAt, finishedAt: Date(), trigger: trigger,
+            results: results, wasCancelled: cancelled || Task.isCancelled,
+            restoration: restoration, restorationPending: needsRestore
         )
+        if trigger == "每日定时" || trigger == "手动补跑" {
+            scheduleStatus = "\(startedAt.formatted(date: .abbreviated, time: .shortened)) · \(report.wasCancelled ? "已中止" : "已执行") · \(restoration ?? "")"
+        }
         reports.insert(report, at: 0)
         if reports.count > 10 {
             reports = Array(reports.prefix(10))
@@ -463,6 +477,72 @@ final class ProfilePatrolScheduler: ObservableObject {
         saveReports()
 
         TelegramBotController.shared.broadcastPatrolReport(report.formattedTelegramSummary())
+    }
+
+    private func restore(_ request: Restoration, reader: USBSmartCardReaderManager, manager: VoWiFiManager) async -> String {
+        let label = "原主卡 …" + request.iccid.suffix(4)
+        let deferred = "\(label) · 通话中，已延期恢复，请在结束通话后重试"
+        let disconnected = "\(label) · 原卡不可用，请连接原读卡器并重新读卡"
+        func matches() -> Bool {
+            reader.connectedSlotName != nil && reader.euiccInfo.eid == request.eid &&
+                reader.profiles.contains(where: { $0.iccid == request.iccid })
+        }
+        guard manager.callState == .idle else { return deferred }
+        guard matches(), !reader.hasActiveCardOperation else { return disconnected }
+        if manager.isToggleOn {
+            manager.stop()
+            try? await Task.sleep(for: .milliseconds(600))
+        }
+        guard manager.callState == .idle else { return deferred }
+        guard matches(), let profile = reader.profiles.first(where: { $0.iccid == request.iccid }) else { return disconnected }
+        if !profile.isEnabled {
+            guard await reader.setProfileEnabled(profile, enabled: true, allowDuringPatrol: true) else {
+                return "\(label) · 切回失败：\(reader.lastError ?? "请重新读卡并重试")"
+            }
+            try? await Task.sleep(for: .milliseconds(1500))
+        }
+        guard matches(), reader.profiles.first(where: \.isEnabled)?.iccid == request.iccid else { return disconnected }
+        guard manager.callState == .idle else { return deferred }
+        if let identity = reader.usimIdentity {
+            manager.loadPolicy(iccid: request.iccid, identity: identity)
+            manager.loadCachedRealEPDGIP(for: identity)
+            if request.reconnect {
+                await manager.startHandshake(identity: identity, usimAuth: { rand, autn in
+                    try await reader.performUSIMAuthenticate(rand: rand, autn: autn)
+                })
+                guard matches(), reader.profiles.first(where: \.isEnabled)?.iccid == request.iccid,
+                      manager.imsRegistration != nil else {
+                    return "\(label) 已切回，VoWiFi 重连失败：\(manager.statusSummary)"
+                }
+            }
+        } else if request.reconnect {
+            return "\(label) 已切回，缺少 USIM 身份，VoWiFi 未重连"
+        }
+        pendingRestore = nil
+        return "\(label) 已切回 · " + (request.reconnect ? "VoWiFi 已恢复" : "按原设置保持离线")
+    }
+
+    func retryRestore() async {
+        guard !isPatrolling, let request = pendingRestore, let reader = usbReader, let manager = voWiFiManager else { return }
+        isPatrolling = true
+        currentStepText = "正在重试恢复主卡…"
+        defer { isPatrolling = false; currentStepText = "" }
+        let message = await restore(request, reader: reader, manager: manager)
+        updateRestoreReport(id: request.reportID, message: message)
+    }
+
+    func keepCurrentCard() {
+        guard !isPatrolling, let request = pendingRestore else { return }
+        pendingRestore = nil
+        updateRestoreReport(id: request.reportID, message: "用户选择保留当前卡，已取消恢复")
+    }
+
+    private func updateRestoreReport(id: UUID, message: String) {
+        guard let idx = reports.firstIndex(where: { $0.id == id }) else { return }
+        reports[idx].restoration = message
+        reports[idx].restorationPending = needsRestore
+        saveReports()
+        TelegramBotController.shared.broadcastPatrolReport(reports[idx].formattedTelegramSummary())
     }
 
     private func ensureScheduleTimerRunning() {
@@ -481,31 +561,46 @@ final class ProfilePatrolScheduler: ObservableObject {
         }
     }
 
-    private func checkDailySchedule() {
+    func checkDailySchedule() {
+        guard dailyScheduleEnabled, !isPatrolling else { return }
         let now = Date()
         let cal = Calendar.current
-        let h = cal.component(.hour, from: now)
-        let m = cal.component(.minute, from: now)
-        let nowMinutes = h * 60 + m
-        let targetMinutes = scheduleHour * 60 + scheduleMinute
-        // Allow a 15-minute grace window so iOS timer coalescing does not skip the scheduled minute
-        guard nowMinutes >= targetMinutes && nowMinutes <= targetMinutes + 15 else { return }
-
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let today = fmt.string(from: now)
-        if UserDefaults.standard.string(forKey: Keys.lastRunDate) == today { return }
-
-        // Never interrupt an active voice call; defer until call ends within the grace window
-        if let mgr = voWiFiManager, mgr.callState != .idle {
-            currentStepText = "正在通话中，已暂停自动巡检"
+        guard let target = cal.date(bySettingHour: scheduleHour, minute: scheduleMinute, second: 0, of: now),
+              now >= target else { return }
+        let today = Self.dayKey(now)
+        guard UserDefaults.standard.string(forKey: Keys.lastRunDate) != today else { return }
+        if now.timeIntervalSince(target) > 900 {
+            if !scheduleStatus.hasPrefix(today + " · 已错过") {
+                let detail = scheduleStatus.hasPrefix(today + " · 等待") ? scheduleStatus : "应用可能被系统挂起或未运行"
+                scheduleStatus = "\(today) · 已错过今日时段，可手动补跑。\(detail)"
+            }
             return
         }
-
-        _ = startPatrol(trigger: "每日定时")
+        let result = startPatrol(trigger: "每日定时")
         if isPatrolling {
             UserDefaults.standard.set(today, forKey: Keys.lastRunDate)
+            scheduleStatus = "\(today) · 正在执行"
+        } else {
+            let status = "\(today) · 等待：\(result)"
+            if scheduleStatus != status { scheduleStatus = status }
         }
+    }
+
+    private static func dayKey(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar.current
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+
+    func catchUp() -> String {
+        guard !isPatrolling else { return "巡检正在进行中" }
+        let result = startPatrol(trigger: "手动补跑")
+        if isPatrolling && patrolTask != nil && scheduleStatus.contains("已错过") {
+            UserDefaults.standard.set(Self.dayKey(Date()), forKey: Keys.lastRunDate)
+            scheduleStatus = "正在补跑"
+        }
+        return result
     }
 
     private func saveSelection() {
@@ -576,6 +671,10 @@ struct ProfilePatrolSheet: View {
                                 .foregroundStyle(.orange)
                         }
                     }
+                    if scheduler.needsRestore && !scheduler.isPatrolling {
+                        Button("重试恢复原主卡与 VoWiFi") { Task { await scheduler.retryRestore() } }
+                        Button("保留当前卡并取消恢复", role: .destructive) { scheduler.keepCurrentCard() }
+                    }
                     if let toast {
                         Text(toast).font(.caption).foregroundStyle(.secondary)
                     }
@@ -588,8 +687,17 @@ struct ProfilePatrolSheet: View {
                 Section("巡检策略") {
                     Stepper("每张卡驻留：\(scheduler.dwellSeconds) 秒", value: $scheduler.dwellSeconds, in: 20...120, step: 5)
                     Toggle("巡检完自动恢复原主力卡与 VoWiFi", isOn: $scheduler.restorePrimaryCard)
-                    Toggle("每日定时自动巡检", isOn: $scheduler.dailyScheduleEnabled)
+                    Toggle("每日定时尝试巡检", isOn: $scheduler.dailyScheduleEnabled)
                     if scheduler.dailyScheduleEnabled {
+                        Text("仅在应用运行、读卡器就绪且没有通话时尝试。iOS 挂起或关闭应用时无法保证准点执行，超过 15 分钟需手动补跑。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let next = scheduler.nextRun {
+                            LabeledContent("预计下次", value: next.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        Text(scheduler.scheduleStatus).font(.caption)
+                        if scheduler.scheduleStatus.contains("已错过") && !scheduler.isPatrolling {
+                            Button("手动补跑") { toast = scheduler.catchUp() }
+                        }
                         HStack {
                             Text("定时时间")
                             Spacer()
@@ -668,6 +776,10 @@ struct ProfilePatrolSheet: View {
                                     Text("成功 \(report.registeredCount)/\(report.results.count) · 📩+\(report.totalNewSMS)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                }
+                                if let restoration = report.restoration {
+                                    Text(restoration).font(.caption)
+                                        .foregroundStyle(report.restorationPending == true ? Color.orange : Color.secondary)
                                 }
                                 ForEach(report.results) { r in
                                     Text("\(r.registered ? "✅" : "⚠️") \(r.title) \(r.newSMSCount > 0 ? "📩+\(r.newSMSCount)" : "") \(r.keepAliveSMSSent ? "🛡️" : "") \(r.note)")

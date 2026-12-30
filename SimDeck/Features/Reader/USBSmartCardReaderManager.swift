@@ -72,6 +72,20 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var downloadLogs: [String] = []
     @Published private(set) var downloadError: String?
     @Published private(set) var downloadSuccess = false
+    @Published private(set) var downloadRefreshError: String?
+    private var installedOn: DownloadTarget?
+
+    struct DownloadTarget: Equatable {
+        let slot: String
+        let eid: String
+        fileprivate let generation: UInt64
+    }
+
+    var downloadTarget: DownloadTarget? {
+        guard let slot = connectedSlotName, !euiccInfo.eid.isEmpty,
+              slots.contains(where: { $0.name == slot }) else { return nil }
+        return DownloadTarget(slot: slot, eid: euiccInfo.eid, generation: connectionGeneration)
+    }
     @Published private(set) var notifications: [EUICCNotificationRecord] = []
     @Published private(set) var isRefreshingNotifications = false
     @Published private(set) var isBatchRemovingNotifications = false
@@ -688,9 +702,43 @@ final class USBSmartCardReaderManager: ObservableObject {
         downloadLogs = []
         downloadError = nil
         downloadSuccess = false
+        downloadRefreshError = nil
+        installedOn = nil
     }
 
-    func downloadProfile(lpa: LPAActivationCode, confirmationCode: String? = nil) async {
+    func retryDownloadRefresh() async {
+        guard let target = installedOn, !hasActiveCardOperation,
+              !ProfilePatrolScheduler.shared.isPatrolling else { return }
+        guard downloadTarget?.eid == target.eid, connectedSlotName == target.slot else {
+            downloadRefreshError = "请先重新连接原 eUICC 并读取卡片。"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        await refreshAfterInstall(target)
+    }
+
+    private func refreshAfterInstall(_ target: DownloadTarget) async {
+        let read = await performReadCard(slotName: target.slot, appendLogs: true)
+        guard read.succeeded, downloadTarget?.eid == target.eid, connectedSlotName == target.slot else {
+            downloadRefreshError = read.error ?? "无法确认原 eUICC 的 Profile 列表"
+            return
+        }
+        downloadRefreshError = nil
+        await performRefreshNotifications(slotName: target.slot, eid: target.eid, updateLastError: false)
+    }
+
+    private func checkDownloadTarget(_ target: DownloadTarget, card: TKSmartCard, logs: inout [String]) async throws {
+        guard downloadTarget == target else { throw EUICCError.downloadFailed("写入目标已变化，请重新确认") }
+        let cmd = BERTLV.encode(tag: 0xBF3E, value: BERTLV.encode(tag: 0x5C, value: Data([0x5A])))
+        let response = try await Self.sendES10(card: card, payload: cmd, label: "Verify EID", logs: &logs)
+        let eid = BERTLV.parse(response).first(where: { $0.tag == 0xBF3E })?.deepFirst(tag: 0x5A)?.value
+        guard downloadTarget == target, eid.map(EUICCHelper.decodeHex) == target.eid else {
+            throw EUICCError.downloadFailed("实体卡与确认的 EID 不一致，请重新读卡")
+        }
+    }
+
+    func downloadProfile(lpa: LPAActivationCode, confirmationCode: String? = nil, target: DownloadTarget) async {
         guard !hasActiveCardOperation, !ProfilePatrolScheduler.shared.isPatrolling else {
             if !isDownloading {
                 downloadError = ProfilePatrolScheduler.shared.isPatrolling
@@ -699,10 +747,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
             return
         }
-        guard let slotName = connectedSlotName ?? slots.first?.name else {
-            downloadError = "未检测到 USB 读卡器，请先插入读卡器并读取卡片。"
+        guard downloadTarget == target else {
+            downloadError = "目标 eUICC 不再可用，请重新连接并确认卡槽和 EID。"
             return
         }
+        let slotName = target.slot
         let trimmedConfirmationCode = (confirmationCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if lpa.confirmationCodeRequired && trimmedConfirmationCode.isEmpty {
             downloadError = EUICCError.confirmationCodeRequired.localizedDescription
@@ -713,6 +762,8 @@ final class USBSmartCardReaderManager: ObservableObject {
         isDownloading = true
         downloadError = nil
         downloadSuccess = false
+        downloadRefreshError = nil
+        installedOn = nil
         downloadLogs = []
 
         func appendLog(_ line: String) {
@@ -781,6 +832,7 @@ final class USBSmartCardReaderManager: ObservableObject {
 
             // 1. Select ISD-R (P2=00 with P2=04 fallback for FCP-only chips)
             try await Self.selectISDR(card: card)
+            try await checkDownloadTarget(target, card: card, logs: &stepLogs)
 
             // 2. GetEUICCChallenge (BF2E 00)
             appendLog("1/7 获取 eUICC Challenge…")
@@ -916,6 +968,7 @@ final class USBSmartCardReaderManager: ObservableObject {
             appendLog("   BPP 大小: \(bppResp.boundProfilePackage.count) bytes")
 
             // 9. ES10b LoadBoundProfilePackage (BF36) streamed in SGP.22 §5.7.16 segments
+            try await checkDownloadTarget(target, card: card, logs: &stepLogs)
             cancelReason = 5 // loadBppExecutionError if BPP streaming fails
             appendLog("7/7 写入 Profile 到 eSIM 芯片（请勿拔出读卡器）…")
             let loadResp = try await Self.streamBoundProfilePackage(
@@ -951,13 +1004,15 @@ final class USBSmartCardReaderManager: ObservableObject {
                 lockAcquired = false
             }
             // Keep isDownloading & isBusy true (cleaned up by defer) until post-install read & notification sync complete
-            let readRes = await performReadCard(slotName: slotName, appendLogs: true)
-            if readRes.succeeded, let currentSlot = connectedSlotName, !euiccInfo.eid.isEmpty {
-                await performRefreshNotifications(slotName: currentSlot, eid: euiccInfo.eid, updateLastError: false)
-            }
             self.downloadSuccess = true
+            self.installedOn = target
+            if downloadTarget == target {
+                await refreshAfterInstall(target)
+            } else {
+                downloadRefreshError = "读卡器连接已变化，请重新连接原 eUICC 后读取。"
+            }
             let pending = pendingNotificationCount
-            if pending > 0 {
+            if pending > 0, downloadRefreshError == nil {
                 pendingNotificationPrompt = "下载写入成功，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
             }
         } catch {

@@ -149,6 +149,7 @@ enum SimDeckBackupManager {
         let addedBills: Int
         let addedSMS: Int
         let addedCalls: Int
+        let warnings: [String]
     }
 
     enum BackupError: LocalizedError {
@@ -429,8 +430,9 @@ enum SimDeckBackupManager {
         if let templates = snapshot.smsTemplates {
             SMSTemplateStore.shared.mergeAll(templates)
         }
-        if let vaultItems = snapshot.lpaVaultItems {
-            LPAVaultStore.shared.mergeAll(vaultItems)
+        var warnings: [String] = []
+        if let vaultItems = snapshot.lpaVaultItems, !LPAVaultStore.shared.mergeAll(vaultItems) {
+            warnings.append("激活码库未恢复：" + (LPAVaultStore.shared.lastError ?? "请重试"))
         }
 
         var addedSMS = 0
@@ -442,8 +444,14 @@ enum SimDeckBackupManager {
             addedCalls = voWiFiManager.mergeCallHistory(incomingCalls).addedKept
         }
 
+        var reminderFailures: [String: Int] = [:]
         for card in cardsToRemind {
-            await reminderScheduler.scheduleReminder(for: card)
+            if let error = await reminderScheduler.scheduleReminder(for: card) {
+                reminderFailures[error, default: 0] += 1
+            }
+        }
+        for (error, count) in reminderFailures {
+            warnings.append("\(count) 张卡的提醒未设置：\(error)")
         }
 
         return ImportResult(
@@ -451,7 +459,8 @@ enum SimDeckBackupManager {
             updatedCards: updatedCards,
             addedBills: addedBills,
             addedSMS: addedSMS,
-            addedCalls: addedCalls
+            addedCalls: addedCalls,
+            warnings: warnings
         )
     }
 }
@@ -759,8 +768,11 @@ struct SimDeckBackupSheet: View {
             smsStore: container.voWiFiManager.smsStore,
             voWiFiManager: container.voWiFiManager
         )
-        isError = false
-        statusMessage = "✅ 恢复完成：新增 \(res.addedCards) 张卡、更新 \(res.updatedCards) 张卡、新增 \(res.addedBills) 条账单、\(res.addedSMS) 条短信、\(res.addedCalls) 条通话"
+        isError = !res.warnings.isEmpty
+        let summary = "新增 \(res.addedCards) 张卡、更新 \(res.updatedCards) 张卡、新增 \(res.addedBills) 条账单、\(res.addedSMS) 条短信、\(res.addedCalls) 条通话"
+        statusMessage = isError
+            ? "⚠️ 部分恢复：" + summary + "\n" + res.warnings.joined(separator: "\n") + "\n请解决以上问题后重新导入。"
+            : "✅ 恢复完成：" + summary
     }
 
     private static func dateStamp() -> String {

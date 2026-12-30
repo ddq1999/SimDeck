@@ -32,30 +32,46 @@ final class G711RTPEngine: @unchecked Sendable {
     private var amrWBDec: UnsafeMutableRawPointer?
 
     // Lightweight RTP jitter buffer (reorder out-of-order packets, 60ms prebuffer, 80ms gap-skip deadline, 240ms cap)
-    private var jitterPackets: [(seq: UInt16, pt: UInt8, payload: [UInt8], arrivedAt: CFAbsoluteTime)] = []
-    private var lastPlayedSeq: UInt16?
-    private var jitterPrimed = false
-    private let jitterTargetFrames = 3
-    private let jitterMaxFrames = 12
-    private let jitterMaxWaitSeconds: CFAbsoluteTime = 0.08
+    private var jitter = RTPPlayoutBuffer()
+    private var jitterDeadline: DispatchWorkItem?
+    private var jitterGeneration: UInt64 = 0
+    private let playoutQueue = DispatchQueue(label: "com.example.simdeck.playout", qos: .userInteractive)
+
+    private func resetJitterLocked() {
+        jitterDeadline?.cancel()
+        jitterDeadline = nil
+        jitterGeneration &+= 1
+        jitter = RTPPlayoutBuffer()
+    }
+
+    private func scheduleDeadlineLocked() {
+        jitterDeadline?.cancel()
+        jitterDeadline = nil
+        jitterGeneration &+= 1
+        guard let due = jitter.deadline else { return }
+        let generation = jitterGeneration
+        let item = DispatchWorkItem { [weak self] in
+            self?.drainRTP(deadlineGeneration: generation)
+        }
+        jitterDeadline = item
+        playoutQueue.asyncAfter(deadline: .now() + max(0, due - ProcessInfo.processInfo.systemUptime), execute: item)
+    }
 
     // Speech bit counts per Frame Type (RFC 4867 / 3GPP TS 26.101 & TS 26.201)
     private static let amrNBBits: [Int] = [95, 103, 118, 134, 148, 159, 204, 244, 39]
     private static let amrWBBits: [Int] = [132, 177, 253, 285, 317, 365, 397, 461, 477, 40]
 
-    func start(codec: VoWiFiAudioCodec, onOutboundRTP: @escaping @Sendable (Data) -> Void) {
+    func start(codec: VoWiFiAudioCodec, onOutboundRTP: @escaping @Sendable (Data) -> Void) -> Bool {
         lock.lock()
         guard !isRunning else {
             lock.unlock()
-            return
+            return false
         }
         self.codec = codec
         self.onOutboundRTP = onOutboundRTP
         self.outboundAccumulator.removeAll(keepingCapacity: true)
-        self.jitterPackets.removeAll(keepingCapacity: true)
-        self.lastPlayedSeq = nil
+        resetJitterLocked()
         self.lastInboundSSRC = nil
-        self.jitterPrimed = false
         switch codec.kind {
         case .amrNB:
             amrNBEnc = Encoder_Interface_init(0)
@@ -66,11 +82,14 @@ final class G711RTPEngine: @unchecked Sendable {
         case .pcma, .pcmu:
             break
         }
+        let codecsReady = (codec.kind != .amrNB || (amrNBEnc != nil && amrNBDec != nil)) &&
+                          (codec.kind != .amrWB || (amrWBEnc != nil && amrWBDec != nil))
         self.isRunning = true
         self.sessionGeneration &+= 1
         let myGen = self.sessionGeneration
         lock.unlock()
 
+        guard codecsReady else { stop(); return false }
         VoWiFiPacketTracer.shared.resetQuality(codecName: codec.displayName, sampleRate: Int(codec.kind.sampleRate))
 
         BackgroundKeepAlive.shared.stop()
@@ -94,7 +113,7 @@ final class G711RTPEngine: @unchecked Sendable {
             }
         } catch {
             stop()
-            return
+            return false
         }
 
         let engine = AVAudioEngine()
@@ -104,7 +123,7 @@ final class G711RTPEngine: @unchecked Sendable {
         guard let rtpPCMFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
               let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: false) else {
             stop()
-            return
+            return false
         }
 
         engine.connect(player, to: engine.mainMixerNode, format: rtpPCMFormat)
@@ -114,14 +133,14 @@ final class G711RTPEngine: @unchecked Sendable {
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
               let conv = AVAudioConverter(from: hwFormat, to: int16Format) else {
             stop()
-            return
+            return false
         }
 
         lock.lock()
         guard isRunning && sessionGeneration == myGen else {
             lock.unlock()
             engine.stop()
-            return
+            return false
         }
         self.engine = engine
         self.player = player
@@ -146,7 +165,7 @@ final class G711RTPEngine: @unchecked Sendable {
             player.play()
         } catch {
             stop()
-            return
+            return false
         }
 
         // Guard against concurrent stop() arriving while engine.start() was executing
@@ -158,6 +177,7 @@ final class G711RTPEngine: @unchecked Sendable {
             player.stop()
             engine.stop()
         }
+        return stillActive
     }
 
     private func handleEngineConfigurationChange(expectedGeneration: UInt64) {
@@ -300,7 +320,12 @@ final class G711RTPEngine: @unchecked Sendable {
         guard rtpPacket.count > headerLen else { return }
         let payload = Array(b[headerLen...])
 
-        var toPlay: [(pt: UInt8, payload: [UInt8])] = []
+        let frame = RTPPlayoutBuffer.Frame(seq: pktSeq, pt: pt, payload: payload, arrival: ProcessInfo.processInfo.systemUptime)
+        drainRTP(frame: frame, incomingSSRC: ssrc, packet: rtpPacket)
+    }
+
+    private func drainRTP(frame: RTPPlayoutBuffer.Frame? = nil, incomingSSRC: UInt32? = nil,
+                          packet: Data? = nil, deadlineGeneration: UInt64? = nil) {
         var gapSkipsThisPacket = 0
         var staleDropThisPacket = 0
         var currentJitterDepth = 0
@@ -309,6 +334,10 @@ final class G711RTPEngine: @unchecked Sendable {
         var pcmBuffersToSchedule: [AVAudioPCMBuffer] = []
 
         lock.lock()
+        guard deadlineGeneration == nil || deadlineGeneration == jitterGeneration else {
+            lock.unlock()
+            return
+        }
         let running = isRunning
         let fmt = playbackFormat
         let activeCodec = codec
@@ -316,54 +345,16 @@ final class G711RTPEngine: @unchecked Sendable {
         let wbDec = amrWBDec
 
         if running {
-            if let prevSSRC = lastInboundSSRC, prevSSRC != ssrc {
-                lastPlayedSeq = nil
-                jitterPrimed = false
-                jitterPackets.removeAll(keepingCapacity: true)
+            if let frame, let incomingSSRC {
+                if let previous = lastInboundSSRC, previous != incomingSSRC { resetJitterLocked() }
+                lastInboundSSRC = incomingSSRC
+                if !jitter.insert(frame) { staleDropThisPacket = 1 }
             }
-            lastInboundSSRC = ssrc
-
-            // Drop duplicate or severely stale packets using wrap-safe 16-bit sequence delta
-            let isStale: Bool = {
-                guard let last = lastPlayedSeq else { return false }
-                let delta = Int16(bitPattern: pktSeq &- last)
-                return delta <= 0 && delta > -2000
-            }()
-            if isStale {
-                staleDropThisPacket = 1
-            } else if !jitterPackets.contains(where: { $0.seq == pktSeq }) {
-                let now = CFAbsoluteTimeGetCurrent()
-                jitterPackets.append((seq: pktSeq, pt: pt, payload: payload, arrivedAt: now))
-                jitterPackets.sort { Int16(bitPattern: $0.seq &- $1.seq) < 0 }
-                if !jitterPrimed && jitterPackets.count >= jitterTargetFrames {
-                    jitterPrimed = true
-                }
-                if jitterPrimed {
-                    // Drain in-order head frames, skip permanently missing gaps after 80ms wait or cap overflow
-                    while !jitterPackets.isEmpty {
-                        let head = jitterPackets[0]
-                        if let last = lastPlayedSeq {
-                            let step = Int16(bitPattern: head.seq &- last)
-                            let waitedTooLong = (now - head.arrivedAt) >= jitterMaxWaitSeconds
-                            if step == 1 || jitterPackets.count > jitterMaxFrames || waitedTooLong {
-                                if step > 1 {
-                                    gapSkipsThisPacket += 1
-                                }
-                                jitterPackets.removeFirst()
-                                lastPlayedSeq = head.seq
-                                toPlay.append((head.pt, head.payload))
-                            } else {
-                                break
-                            }
-                        } else {
-                            jitterPackets.removeFirst()
-                            lastPlayedSeq = head.seq
-                            toPlay.append((head.pt, head.payload))
-                        }
-                    }
-                }
-            }
-            currentJitterDepth = jitterPackets.count
+            let drained = jitter.drain(now: ProcessInfo.processInfo.systemUptime)
+            let toPlay = drained.frames
+            gapSkipsThisPacket = drained.gaps
+            currentJitterDepth = jitter.frames.count
+            scheduleDeadlineLocked()
 
             // Decode C AMR-NB/WB frames and schedule PCM strictly under `lock` so `stop()` cannot free
             // native decoders (D_IF_exit / Decoder_Interface_exit) or tear down `player` concurrently.
@@ -421,8 +412,8 @@ final class G711RTPEngine: @unchecked Sendable {
                 gapSkipDelta: gapSkipsThisPacket,
                 staleDropDelta: staleDropThisPacket
             )
-            if (pktSeq & 0x0F) == 0 {
-                VoWiFiPacketTracer.shared.recordRTPHeader(isOutbound: false, rtpPacket: rtpPacket)
+            if let frame, let packet, (frame.seq & 0x0F) == 0 {
+                VoWiFiPacketTracer.shared.recordRTPHeader(isOutbound: false, rtpPacket: packet)
             }
         }
         guard running, playbackSampleRate > 0 else { return }
@@ -463,9 +454,7 @@ final class G711RTPEngine: @unchecked Sendable {
         amrWBEnc = nil
         amrWBDec = nil
         outboundAccumulator.removeAll()
-        jitterPackets.removeAll()
-        lastPlayedSeq = nil
-        jitterPrimed = false
+        resetJitterLocked()
         lock.unlock()
 
         if let observer {

@@ -120,11 +120,13 @@ struct DownloadESIMSheet: View {
 
                 Section {
                     Button {
-                        guard let lpa = parsedLPA, !isMissingRequiredConfirmationCode, !usbReader.downloadSuccess else { return }
+                        guard let lpa = parsedLPA, let target = usbReader.downloadTarget,
+                              !isMissingRequiredConfirmationCode, !usbReader.downloadSuccess else { return }
                         Task {
                             await usbReader.downloadProfile(
                                 lpa: lpa,
-                                confirmationCode: trimmedConfirmationCode.isEmpty ? nil : trimmedConfirmationCode
+                                confirmationCode: trimmedConfirmationCode.isEmpty ? nil : trimmedConfirmationCode,
+                                target: target
                             )
                         }
                     } label: {
@@ -154,12 +156,14 @@ struct DownloadESIMSheet: View {
                         isMissingRequiredConfirmationCode ||
                         usbReader.hasActiveCardOperation ||
                         patrolScheduler.isPatrolling ||
-                        usbReader.slots.isEmpty ||
+                        usbReader.downloadTarget == nil ||
                         usbReader.downloadSuccess
                     )
 
-                    if usbReader.slots.isEmpty {
-                        Text("请先插入 USB 读卡器并确认检测到卡槽。")
+                    if let target = usbReader.downloadTarget {
+                        LabeledContent("写入目标", value: "\(target.slot) · EID …\(target.eid.suffix(8))")
+                    } else {
+                        Text("请先选择卡槽并读取 eUICC 的 EID。")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -167,8 +171,15 @@ struct DownloadESIMSheet: View {
 
                 if usbReader.downloadSuccess {
                     Section {
-                        Label("已成功写入卡内并自动刷新列表！", systemImage: "checkmark.circle.fill")
+                        Label("已成功写入 eSIM", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                        if let error = usbReader.downloadRefreshError {
+                            Text("列表未刷新：\(error)").foregroundStyle(.orange)
+                            Button("重新读取卡片") { Task { await usbReader.retryDownloadRefresh() } }
+                                .disabled(usbReader.hasActiveCardOperation)
+                        } else if !usbReader.isDownloading {
+                            Text("已刷新 Profile 列表").foregroundStyle(.secondary)
+                        }
                         Button {
                             dismiss()
                         } label: {

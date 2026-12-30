@@ -71,9 +71,99 @@ final class SimDeckCoreLogicTests: XCTestCase {
         store.append(SMSMessage(peer: "Bank", body: "uk", direction: .incoming, status: "已收到", plmn: "23415", recipient: ""))
         store.append(SMSMessage(peer: "Bank", body: "de", direction: .incoming, status: "已收到", plmn: "26202", recipient: ""))
         XCTAssertEqual(store.conversations.count, 2)
-        store.deleteConversation(id: "Bank|23415")
+        store.deleteConversation(id: store.messages[0].conversationID)
         XCTAssertEqual(store.messages.count, 1)
         XCTAssertEqual(store.messages.first?.plmn, "26202")
+    }
+
+    func testSubmitRejectsWholeOversizeMessage() {
+        for (character, count, expected) in [("a", 1224, 8), ("a", 1225, 0), ("中", 536, 8), ("中", 537, 0), ("€", 608, 8), ("€", 609, 0), ("😀", 264, 8), ("😀", 265, 0)] {
+            let body = String(repeating: character, count: count)
+            let encoded = SMSPDU.encodeSubmitParts(destination: "10086", text: body, msgRefStart: 253)
+            XCTAssertEqual(encoded.count, expected)
+            XCTAssertEqual(SMSPDU.segmentMetrics(for: body).segments, expected == 0 ? 9 : expected)
+        }
+        XCTAssertEqual(SMSPDU.normalizedDestination(" +44 (7700) 900-123 "), "+447700900123")
+        for raw in ["", "+", "++123", "123abc", "123\n456", "1+23", "９９９", String(repeating: "1", count: 21)] {
+            XCTAssertNil(SMSPDU.normalizedDestination(raw))
+            XCTAssertTrue(SMSPDU.encodeSubmitParts(destination: raw, text: "hi", msgRefStart: 0).isEmpty)
+        }
+    }
+
+    func testReadAndDeleteIsolateSameOperatorAndPreserveLegacy() throws {
+        let store = SMSStore(defaults: testDefaults)
+        let a = SMSMessage(peer: "10086", body: " A ", direction: .incoming, status: "已收到", plmn: "46000", localLineID: "a")
+        let b = SMSMessage(peer: "10086", body: "B", direction: .incoming, status: "已收到", plmn: "46000", localLineID: "b")
+        let legacy = SMSMessage(peer: "10086", body: "old", direction: .incoming, status: "已收到", plmn: "46000")
+        [a, b, legacy].forEach { store.append($0) }
+        XCTAssertEqual(store.conversations.count, 3)
+        store.markConversationRead(id: a.conversationID)
+        XCTAssertEqual(store.unreadIDs, Set([b.id, legacy.id]))
+        store.deleteConversation(id: a.conversationID)
+        let reloaded = SMSStore(defaults: testDefaults)
+        XCTAssertEqual(reloaded.messages.map(\.id), [b.id, legacy.id])
+        XCTAssertEqual(reloaded.unreadIDs, Set([b.id, legacy.id]))
+        XCTAssertNil(try JSONDecoder().decode(SMSMessage.self, from: JSONEncoder().encode(legacy)).localLineID)
+    }
+
+    func testRelayMatchesOnlySubmittedSegments() throws {
+        let tracker = SMSRelayTracker()
+        let refs = try XCTUnwrap(tracker.reserve(callIDs: ["first", "second"]))
+        tracker.receive(ref: refs[1], reply: .accepted)
+        XCTAssertNil(tracker.snapshot(refs).replies[1])
+        for ref in refs { XCTAssertTrue(tracker.beginSending(ref)) }
+        tracker.receive(ref: refs[1], reply: .accepted)
+        tracker.receive(ref: refs[1], reply: .rejected("duplicate"))
+        tracker.reject(callID: "first", reason: "403")
+        let replies = tracker.snapshot(refs).replies
+        XCTAssertEqual(replies, [.rejected("403"), .accepted])
+        XCTAssertFalse(SMSRelayTracker.outcome(replies, submitted: 2).accepted)
+        XCTAssertFalse(SMSRelayTracker.outcome([nil], submitted: 1).accepted)
+        XCTAssertTrue(SMSRelayTracker.outcome([.accepted, .accepted], submitted: 2).accepted)
+        tracker.retire(refs)
+        tracker.stop()
+        XCTAssertNil(tracker.reserve(callIDs: ["stopped"]))
+    }
+
+    func testPlayoutTailGapAndSequenceWrap() {
+        var buffer = RTPPlayoutBuffer()
+        for seq: UInt16 in [65534, 0, 65535] {
+            XCTAssertTrue(buffer.insert(.init(seq: seq, pt: 0, payload: [], arrival: 0)))
+        }
+        XCTAssertEqual(buffer.drain(now: 0).frames.map(\.seq), [65534, 65535, 0])
+        XCTAssertTrue(buffer.insert(.init(seq: 2, pt: 0, payload: [], arrival: 0)))
+        XCTAssertTrue(buffer.drain(now: 0.079).frames.isEmpty)
+        let due = buffer.drain(now: 0.080)
+        XCTAssertEqual(due.frames.map(\.seq), [2])
+        XCTAssertEqual(due.gaps, 1)
+        XCTAssertNil(buffer.deadline)
+        XCTAssertFalse(buffer.insert(.init(seq: 1, pt: 0, payload: [], arrival: 0.1)))
+    }
+
+    func testVaultRetryDoesNotPublishFailedWrites() throws {
+        var stored: String?
+        var attempts = 0
+        let vault = LPAVaultStore { value in
+            attempts += 1
+            guard attempts > 1 else { return false }
+            stored = value
+            return true
+        }
+        let item = LPAVaultItem(title: "test", lpaString: "sample")
+        XCTAssertFalse(vault.mergeAll([item]))
+        XCTAssertTrue(vault.items.isEmpty)
+        XCTAssertTrue(vault.mergeAll([item, item]))
+        XCTAssertEqual(vault.items, [item])
+        let bytes = Data(try XCTUnwrap(stored).utf8)
+        XCTAssertEqual(try JSONDecoder().decode([LPAVaultItem].self, from: bytes).map(\.id), [item.id])
+    }
+
+    func testGatewayURLValidation() {
+        for bad in ["ftp://host", "example.com", "https://", "http://user:pass@server", "http://bad host", "https://host:70000"] {
+            XCTAssertNil(GatewayClient.validatedURL(bad))
+        }
+        XCTAssertNotNil(GatewayClient.validatedURL("https://example.org/api/status"))
+        XCTAssertNotNil(GatewayClient.validatedURL("http://[::1]:8080"))
     }
 
     func testDedupOrderedIDsPreservesFirstOccurrence() {

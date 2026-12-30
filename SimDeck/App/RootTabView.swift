@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RootTabView: View {
     @EnvironmentObject private var container: AppContainer
@@ -12,6 +13,7 @@ struct RootTabView: View {
 }
 
 private struct RootTabContent: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var container: AppContainer
     @ObservedObject var smsStore: SMSStore
@@ -67,6 +69,17 @@ private struct RootTabContent: View {
                     .padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { ProfilePatrolScheduler.shared.checkDailySchedule() }
+        }
+        .alert("需要麦克风权限", isPresented: $voWiFiManager.showMicrophoneSettings) {
+            Button("打开设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请在系统设置中允许 SimDeck 使用麦克风，再拨打或接听电话。")
         }
         .animation(reduceMotion ? nil : SimDeckMotion.springSoft, value: voWiFiManager.callState)
         .animation(reduceMotion ? nil : SimDeckMotion.springSoft, value: container.selectedTab)

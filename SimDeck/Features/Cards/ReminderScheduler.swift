@@ -22,12 +22,20 @@ final class ReminderScheduler: ObservableObject {
         }
     }
 
-    func scheduleReminder(for card: SimCardRecord) async {
+    @discardableResult
+    func scheduleReminder(for card: SimCardRecord) async -> String? {
         let center = UNUserNotificationCenter.current()
         let identifier = notificationID(for: card.id)
         center.removePendingNotificationRequests(withIdentifiers: [identifier])
 
-        guard card.autoRenewReminderEnabled, let expiry = card.expiryDate else { return }
+        guard card.autoRenewReminderEnabled, let expiry = card.expiryDate else { return nil }
+
+        let now = Date()
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: now)
+        let expiryStart = cal.startOfDay(for: expiry)
+        // Skip only cards that have already expired before today
+        guard expiryStart >= todayStart else { return nil }
 
         let settings = await center.notificationSettings()
         let granted: Bool
@@ -41,21 +49,14 @@ final class ReminderScheduler: ObservableObject {
             isPermissionDenied = true
             granted = false
         }
-        guard granted else { return }
-
-        let now = Date()
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: now)
-        let expiryStart = cal.startOfDay(for: expiry)
-        // Skip only cards that have already expired before today
-        guard expiryStart >= todayStart else { return }
+        guard granted else { return "未获通知权限" }
 
         guard let rawFireDay = cal.date(
             byAdding: .day,
             value: -max(0, card.reminderLeadDays),
             to: expiryStart
         ) else {
-            return
+            return "无法计算提醒日期"
         }
 
         var components = cal.dateComponents([.year, .month, .day], from: rawFireDay)
@@ -97,8 +98,9 @@ final class ReminderScheduler: ObservableObject {
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
         do {
             try await center.add(request)
+            return nil
         } catch {
-            print("[ReminderScheduler] Failed to schedule reminder for \(card.id): \(error.localizedDescription)")
+            return error.localizedDescription
         }
     }
 

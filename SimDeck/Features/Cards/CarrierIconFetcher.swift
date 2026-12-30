@@ -23,6 +23,12 @@ final class CarrierIconStore: ObservableObject {
     private let urlsStorageKey = "simdeck.carrier_icon_urls.v1"
     private let clearedKeysStorageKey = "simdeck.carrier_icon_cleared.v1"
     private var clearedKeys: Set<String> = []
+    private var searches: [String: (id: UUID, query: String, task: Task<String?, Never>)] = [:]
+    private var imageLoads: [String: Task<UIImage?, Never>] = [:]
+
+    private func cancelSearch(_ key: String) {
+        searches.removeValue(forKey: key)?.task.cancel()
+    }
 
     private let cacheDir: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -46,6 +52,7 @@ final class CarrierIconStore: ObservableObject {
     }
 
     func setIconURL(_ urlString: String, forKey key: String) {
+        cancelSearch(key)
         clearedKeys.remove(key)
         UserDefaults.standard.set(Array(clearedKeys), forKey: clearedKeysStorageKey)
         iconURLs[key] = urlString
@@ -53,6 +60,7 @@ final class CarrierIconStore: ObservableObject {
     }
 
     func clearIcon(forKey key: String, suppressAutoFetch: Bool = true) {
+        cancelSearch(key)
         if suppressAutoFetch {
             clearedKeys.insert(key)
         } else {
@@ -70,6 +78,7 @@ final class CarrierIconStore: ObservableObject {
     func mergeURLs(_ incoming: [String: String]) {
         var clearedChanged = false
         for (k, v) in incoming where !v.isEmpty {
+            cancelSearch(k)
             iconURLs[k] = v
             if clearedKeys.remove(k) != nil {
                 clearedChanged = true
@@ -94,6 +103,14 @@ final class CarrierIconStore: ObservableObject {
 
     func loadImage(forURL urlString: String) async -> UIImage? {
         if let cached = image(forURL: urlString) { return cached }
+        if let existing = imageLoads[urlString] { return await existing.value }
+        let task = Task { await self.downloadImage(forURL: urlString) }
+        imageLoads[urlString] = task
+        defer { imageLoads.removeValue(forKey: urlString) }
+        return await task.value
+    }
+
+    private func downloadImage(forURL urlString: String) async -> UIImage? {
         guard let url = URL(string: urlString) else { return nil }
         do {
             var request = URLRequest(url: url)
@@ -182,11 +199,23 @@ final class CarrierIconStore: ObservableObject {
             _ = await loadImage(forURL: existing)
             return existing
         }
-        let results = await searchIcons(query: carrier, countryCode: countryCode, limit: 1)
-        guard let first = results.first else { return nil }
-        setIconURL(first.artworkURL, forKey: key)
-        _ = await loadImage(forURL: first.artworkURL)
-        return first.artworkURL
+        let query = carrier + "|" + countryCode
+        if let search = searches[key], search.query == query { return await search.task.value }
+        cancelSearch(key)
+        let id = UUID()
+        let task = Task<String?, Never> { [weak self] in
+            guard let self else { return nil }
+            let result = await self.searchIcons(query: carrier, countryCode: countryCode, limit: 1).first
+            guard !Task.isCancelled, self.searches[key]?.id == id, !self.clearedKeys.contains(key),
+                  self.iconURLs[key]?.isEmpty != false, let result else { return nil }
+            self.searches.removeValue(forKey: key)
+            self.setIconURL(result.artworkURL, forKey: key)
+            _ = await self.loadImage(forURL: result.artworkURL)
+            return self.iconURLs[key]
+        }
+        searches[key] = (id, query, task)
+        defer { if searches[key]?.id == id { searches.removeValue(forKey: key) } }
+        return await task.value
     }
 
     private static func normalizedSearchTerm(for raw: String) -> String {

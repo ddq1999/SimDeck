@@ -611,7 +611,7 @@ final class LocalGatewayServer: ObservableObject {
             }
             guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let to = (json["to"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  let text = (json["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let text = json["text"] as? String,
                   !to.isEmpty, !text.isEmpty else {
                 sendJSON(on: connection, status: "400 Bad Request", object: ["error": "missing_to_or_text"])
                 return
@@ -620,12 +620,11 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": "vowifi_not_connected"])
                 return
             }
-            let ok = await mgr.sendSMS(to: to, text: text)
-            if ok {
+            let result = await mgr.sendSMS(to: to, text: text)
+            if result.accepted {
                 sendJSON(on: connection, status: "200 OK", object: ["ok": true, "to": to])
             } else {
-                let reason = mgr.smsStore.messages.last(where: { $0.direction == .outgoing && $0.peer == to })?.status ?? "短信发送失败"
-                sendJSON(on: connection, status: "502 Bad Gateway", object: ["ok": false, "to": to, "error": reason])
+                sendJSON(on: connection, status: "502 Bad Gateway", object: ["ok": false, "to": to, "error": result.status])
             }
 
         case ("POST", "/api/profiles/switch"):
@@ -760,9 +759,15 @@ final class LocalGatewayServer: ObservableObject {
                 sendJSON(on: connection, status: "409 Conflict", object: ["error": busyErr])
                 return
             }
+            guard let target = reader.downloadTarget,
+                  json["slot_name"] as? String == target.slot,
+                  json["eid"] as? String == target.eid else {
+                sendJSON(on: connection, status: "409 Conflict", object: ["error": "请刷新并确认目标卡槽和 EID"])
+                return
+            }
             let cc = (json["confirmation_code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             Task { @MainActor in
-                await reader.downloadProfile(lpa: parsed, confirmationCode: (cc?.isEmpty == false) ? cc : nil)
+                await reader.downloadProfile(lpa: parsed, confirmationCode: (cc?.isEmpty == false) ? cc : nil, target: target)
             }
             sendJSON(on: connection, status: "200 OK", object: ["ok": true, "started": true, "smdp": parsed.smdpAddress])
 
@@ -1214,6 +1219,7 @@ final class LocalGatewayServer: ObservableObject {
             "is_downloading": usbReader?.isDownloading ?? false,
             "success": usbReader?.downloadSuccess ?? false,
             "error": usbReader?.downloadError ?? "",
+            "refresh_error": usbReader?.downloadRefreshError ?? "",
             "logs": Array((usbReader?.downloadLogs ?? []).suffix(40))
         ]
     }

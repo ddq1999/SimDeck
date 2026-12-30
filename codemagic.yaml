@@ -22,6 +22,10 @@ workflows:
       - name: Generate Xcode project
         script: |
           xcodegen generate
+      - name: Run simulator regression tests
+        script: |
+          set -o pipefail
+          bash scripts/test-ios.sh 2>&1 | tee build-tests.log
       - name: Build unsigned Release app
         script: |
           set -o pipefail
@@ -39,7 +43,7 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee build-release.log
       - name: Package unsigned IPA
         script: |
           set -euo pipefail
@@ -53,3 +57,5 @@ workflows:
           shasum -a 256 build/SimDeck-unsigned.ipa
     artifacts:
       - build/SimDeck-unsigned.ipa
+      - build-tests.log
+      - build-release.log

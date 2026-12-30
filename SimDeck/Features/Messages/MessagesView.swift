@@ -2,7 +2,6 @@ import SwiftUI
 
 struct MessagesView: View {
     @EnvironmentObject private var container: AppContainer
-    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
@@ -21,15 +20,11 @@ struct MessagesView: View {
     @State private var quickReplyConv: SMSConversation?
     @State private var quickReplyText = ""
     @State private var showingClearAllConfirm = false
-    @State private var isMessagesVisible = false
+    @State private var sending = false
+    @State private var sendError: String?
+    @State private var confirmedLine: String?
 
-    private var isVoWiFiReady: Bool {
-        voWiFiManager.imsRegistration != nil
-    }
-
-    private var canMarkMessagesRead: Bool {
-        scenePhase == .active && (!privacyManager.isAppLockEnabled || privacyManager.isUnlocked)
-    }
+    private var isVoWiFiReady: Bool { voWiFiManager.currentSMSLineID != nil }
 
     private var filteredConversations: [SMSConversation] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,39 +104,17 @@ struct MessagesView: View {
             }
             .navigationTitle("信息")
             .searchable(text: $searchText, prompt: "搜索号码、内容或运营商标记")
-            .onAppear {
-                isMessagesVisible = true
-                if canMarkMessagesRead {
-                    smsStore.markAllRead()
-                }
-                consumePendingRecipient()
-            }
-            .onDisappear {
-                isMessagesVisible = false
-            }
-            .onChange(of: scenePhase) { _, _ in
-                if isMessagesVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
-                    smsStore.markAllRead()
-                }
-            }
-            .onChange(of: privacyManager.isUnlocked) { _, _ in
-                if isMessagesVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
-                    smsStore.markAllRead()
-                }
-            }
-            .onChange(of: smsStore.unreadCount) { _, newCount in
-                if isMessagesVisible && canMarkMessagesRead && newCount > 0 {
-                    smsStore.markAllRead()
-                }
-            }
+            .onAppear { consumePendingRecipient() }
             .onChange(of: container.pendingSMSRecipient) { _, _ in
                 consumePendingRecipient()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !smsStore.messages.isEmpty {
-                        Button("清空", role: .destructive) {
-                            showingClearAllConfirm = true
+                        Menu("管理") {
+                            Button("全部已读") { smsStore.markAllRead() }
+                                .disabled(smsStore.unreadIDs.isEmpty)
+                            Button("清空", role: .destructive) { showingClearAllConfirm = true }
                         }
                     }
                 }
@@ -234,27 +207,33 @@ struct MessagesView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(sending)
+                    .interactiveDismissDisabled(sending)
+                    .alert("短信未确认", isPresented: errorPresented) {
+                        Button("好") { sendError = nil }
+                    } message: { Text(sendError ?? "") }
                     .navigationTitle("新短信")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { showingCompose = false }
+                            Button("取消") { showingCompose = false }.disabled(sending)
                         }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("发送") {
-                                let to = recipient
-                                let text = draftText
-                                showingCompose = false
-                                Task {
-                                    await voWiFiManager.sendSMS(to: to, text: text)
-                                }
+                            Button(sending ? "发送中…" : "发送") {
+                                sendDraft(to: recipient, text: draftText, line: voWiFiManager.currentSMSLineID, quickReply: false)
                             }
-                            .disabled(recipient.trimmingCharacters(in: .whitespaces).isEmpty || draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isVoWiFiReady)
+                            .disabled(sending || !isVoWiFiReady || draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func lineLabel(for conversation: SMSConversation, display: String) -> String {
+        guard let line = conversation.latest.localLineID else { return "历史线路 · " + display }
+        if conversation.recipient.isEmpty { return "线路 \(line.prefix(6)) · \(display)" }
+        return display
     }
 
     @ViewBuilder
@@ -293,6 +272,8 @@ struct MessagesView: View {
 
         NavigationLink {
             SMSThreadView(
+                conversationID: conv.id,
+                localLineID: conv.latest.localLineID,
                 peer: conv.peer,
                 recipient: conv.recipient,
                 plmn: conv.plmn,
@@ -311,6 +292,10 @@ struct MessagesView: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
+                        if conv.messages.contains(where: { smsStore.unreadIDs.contains($0.id) }) {
+                            Circle().fill(.blue).frame(width: 7, height: 7)
+                                .accessibilityLabel("有未读短信")
+                        }
                         Text(displayPeer)
                             .font(.headline)
                             .lineLimit(1)
@@ -319,8 +304,8 @@ struct MessagesView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if !displayLineBadge.isEmpty {
-                        Text(displayLineBadge)
+                    if conv.latest.localLineID == nil || !displayLineBadge.isEmpty || conv.recipient.isEmpty {
+                        Text(lineLabel(for: conv, display: displayLineBadge))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.blue)
                             .lineLimit(1)
@@ -428,12 +413,7 @@ struct MessagesView: View {
         let quickReplyPeerDisplay = privacyManager.isPrivacyMaskEnabled
             ? CountryCardTheme.maskPhoneNumber(conv.peer)
             : conv.peer
-        let lineMismatched = Self.isLineMismatched(
-            convRecipient: conv.recipient,
-            convPLMN: conv.plmn,
-            activePhone: voWiFiManager.currentPhoneNumber,
-            activePLMN: voWiFiManager.currentPLMN
-        )
+        let lineMismatched = conv.latest.localLineID == nil || conv.latest.localLineID != voWiFiManager.currentSMSLineID
         NavigationStack {
             Form {
                 Section("快捷回复") {
@@ -444,7 +424,7 @@ struct MessagesView: View {
                         LabeledContent("会话原线路", value: origLineBadge)
                     }
                     if lineMismatched {
-                        Label("当前在线 VoWiFi 卡与该会话原卡不同，发送将使用当前在线卡。", systemImage: "exclamationmark.triangle.fill")
+                        Label("原线路不同或无法确认，发送将使用当前在线卡。", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -469,25 +449,34 @@ struct MessagesView: View {
                     }
                 }
             }
+            .disabled(sending)
             .navigationTitle("快捷回复")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { quickReplyConv = nil }
+                    Button("取消") { quickReplyConv = nil }.disabled(sending)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("发送") {
-                        let to = conv.peer
-                        let text = quickReplyText
-                        quickReplyConv = nil
-                        Task {
-                            await voWiFiManager.sendSMS(to: to, text: text)
-                        }
+                    Button(sending ? "发送中…" : "发送") {
+                        guard let line = voWiFiManager.currentSMSLineID else { return }
+                        if lineMismatched { confirmedLine = line }
+                        else { sendDraft(to: conv.peer, text: quickReplyText, line: line, quickReply: true) }
                     }
-                    .disabled(quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isVoWiFiReady)
+                    .disabled(sending || !isVoWiFiReady || quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
+        .interactiveDismissDisabled(sending)
+        .confirmationDialog("使用当前在线卡发送？", isPresented: lineConfirmationPresented, titleVisibility: .visible) {
+            Button("确认发送") {
+                let line = confirmedLine
+                confirmedLine = nil
+                sendDraft(to: conv.peer, text: quickReplyText, line: line, quickReply: true)
+            }
+        } message: { Text("会话原线路与当前线路不同，或原线路来自历史记录。") }
+        .alert("短信未确认", isPresented: errorPresented) {
+            Button("好") { sendError = nil }
+        } message: { Text(sendError ?? "") }
         .presentationDetents([.medium])
     }
 
@@ -499,27 +488,33 @@ struct MessagesView: View {
         showingCompose = true
     }
 
-    fileprivate static func isLineMismatched(
-        convRecipient: String,
-        convPLMN: String,
-        activePhone: String,
-        activePLMN: String
-    ) -> Bool {
-        let convDigits = convRecipient.filter(\.isNumber)
-        let activeDigits = activePhone.filter(\.isNumber)
-        if convDigits.count >= 6 && activeDigits.count >= 6 {
-            let tailLen = min(8, min(convDigits.count, activeDigits.count))
-            return convDigits.suffix(tailLen) != activeDigits.suffix(tailLen)
-        }
-        if !convPLMN.isEmpty && !activePLMN.isEmpty {
-            return convPLMN != activePLMN
-        }
-        return false
+    private var lineConfirmationPresented: Binding<Bool> {
+        Binding(get: { confirmedLine != nil }, set: { if !$0 { confirmedLine = nil } })
     }
 
-    private static func smsSegmentSummary(for text: String) -> String {
+    private var errorPresented: Binding<Bool> {
+        Binding(get: { sendError != nil }, set: { if !$0 { sendError = nil } })
+    }
+
+    private func sendDraft(to: String, text: String, line: String?, quickReply: Bool) {
+        guard !sending, let line else { return }
+        sending = true
+        Task {
+            let result = await voWiFiManager.sendSMS(to: to, text: text, expectedLineID: line)
+            sending = false
+            if result.accepted {
+                if quickReply { quickReplyText = ""; quickReplyConv = nil }
+                else { draftText = ""; showingCompose = false }
+            } else {
+                sendError = result.status
+            }
+        }
+    }
+
+    fileprivate static func smsSegmentSummary(for text: String) -> String {
         let m = SMSPDU.segmentMetrics(for: text)
         guard m.units > 0 else { return "0 字" }
+        if m.segments > SMSPDU.maxSubmitParts { return "\(m.segments) 段，超过 \(SMSPDU.maxSubmitParts) 段上限" }
         if m.isGSM7 {
             return "\(m.units) 字符 · GSM-7 · \(m.segments) 段"
         } else {
@@ -539,7 +534,11 @@ private struct SMSThreadView: View {
     @ObservedObject private var contacts = ContactLookupStore.shared
     @State private var currentRecipient: String
     @State private var currentPLMN: String
-    @State private var switchedLineTarget: (recipient: String, plmn: String)?
+    @State private var conversationID: String
+    @State private var localLineID: String?
+    @State private var confirmedLine: String?
+    @State private var sending = false
+    @State private var sendError: String?
     @State private var replyText = ""
     @State private var isThreadVisible = false
     private let initialRecipientDisplay: String
@@ -549,6 +548,8 @@ private struct SMSThreadView: View {
     }
 
     init(
+        conversationID: String,
+        localLineID: String?,
         peer: String,
         recipient: String,
         plmn: String,
@@ -557,6 +558,8 @@ private struct SMSThreadView: View {
         smsStore: SMSStore
     ) {
         self.peer = peer
+        self._conversationID = State(initialValue: conversationID)
+        self._localLineID = State(initialValue: localLineID)
         self._currentRecipient = State(initialValue: recipient)
         self._currentPLMN = State(initialValue: plmn)
         self.initialRecipientDisplay = recipientDisplay
@@ -587,30 +590,40 @@ private struct SMSThreadView: View {
             : initialRecipientDisplay
     }
 
-    private var switchedLineNotice: String? {
-        guard let target = switchedLineTarget else { return nil }
-        let displayRecipient = (privacyManager.isPrivacyMaskEnabled && !target.recipient.isEmpty)
-            ? CountryCardTheme.maskPhoneNumber(target.recipient)
-            : target.recipient
-        let fallback = displayRecipient.isEmpty
-            ? (target.plmn.isEmpty ? "当前在线卡" : "PLMN \(target.plmn)")
-            : displayRecipient
-        let lineLabel = metadataStore.lineBadge(
-            forPhoneNumber: target.recipient,
-            plmn: target.plmn,
-            fallbackDisplay: fallback
-        )
-        return "已切换至当前发信线路：\(lineLabel.isEmpty ? "当前在线卡" : lineLabel)"
+    private var lineMismatched: Bool {
+        localLineID == nil || localLineID != voWiFiManager.currentSMSLineID
     }
 
     private var threadMessages: [SMSMessage] {
-        let targetKey = currentRecipient.isEmpty ? currentPLMN : currentRecipient
-        return smsStore.messages
-            .filter { msg in
-                let msgKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
-                return msg.peer == peer && msgKey == targetKey
-            }
+        smsStore.messages.filter { $0.conversationID == conversationID }
             .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private func markVisibleRead() {
+        if isThreadVisible && canMarkMessagesRead { smsStore.markConversationRead(id: conversationID) }
+    }
+
+    private func sendReply(line: String?) {
+        guard !sending, let line else { return }
+        let text = replyText
+        let recipient = voWiFiManager.currentPhoneNumber
+        let plmn = voWiFiManager.currentPLMN
+        sending = true
+        Task {
+            let result = await voWiFiManager.sendSMS(to: peer, text: text, expectedLineID: line)
+            sending = false
+            if result.accepted {
+                replyText = ""
+                localLineID = line
+                currentRecipient = recipient
+                currentPLMN = plmn
+                conversationID = SMSMessage(peer: peer, body: text, direction: .outgoing, status: result.status,
+                                            plmn: plmn, recipient: recipient, localLineID: line).conversationID
+                markVisibleRead()
+            } else {
+                sendError = result.status
+            }
+        }
     }
 
     var body: some View {
@@ -627,19 +640,6 @@ private struct SMSThreadView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 6)
                 .background(Color.blue.opacity(0.08))
-            }
-            if let notice = switchedLineNotice {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.caption2)
-                    Text(notice)
-                        .font(.caption2)
-                    Spacer()
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal)
-                .padding(.vertical, 5)
-                .background(Color(.secondarySystemBackground))
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -716,12 +716,7 @@ private struct SMSThreadView: View {
                     .background(Color.orange.opacity(0.10))
                 }
                 .buttonStyle(.plain)
-            } else if MessagesView.isLineMismatched(
-                convRecipient: currentRecipient,
-                convPLMN: currentPLMN,
-                activePhone: voWiFiManager.currentPhoneNumber,
-                activePLMN: voWiFiManager.currentPLMN
-            ) {
+            } else if lineMismatched {
                 let activePhoneDisplay = privacyManager.isPrivacyMaskEnabled
                     ? CountryCardTheme.maskPhoneNumber(voWiFiManager.currentPhoneNumber)
                     : voWiFiManager.currentPhoneNumber
@@ -746,23 +741,13 @@ private struct SMSThreadView: View {
                 TextField("输入短信内容…", text: $replyText, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
-                let canSend = !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && voWiFiManager.imsRegistration != nil
+                    .disabled(sending)
+                let canSend = !sending && !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && voWiFiManager.currentSMSLineID != nil
                 Button {
+                    guard let line = voWiFiManager.currentSMSLineID else { return }
                     SimDeckHaptics.light()
-                    let text = replyText
-                    replyText = ""
-                    let sendRecipient = voWiFiManager.currentPhoneNumber
-                    let sendPLMN = voWiFiManager.currentPLMN
-                    let currentKey = currentRecipient.isEmpty ? currentPLMN : currentRecipient
-                    let sendKey = sendRecipient.isEmpty ? sendPLMN : sendRecipient
-                    if sendKey != currentKey {
-                        currentRecipient = sendRecipient
-                        currentPLMN = sendPLMN
-                        switchedLineTarget = (recipient: sendRecipient, plmn: sendPLMN)
-                    }
-                    Task {
-                        await voWiFiManager.sendSMS(to: peer, text: text)
-                    }
+                    if lineMismatched { confirmedLine = line }
+                    else { sendReply(line: line) }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title2)
@@ -774,6 +759,11 @@ private struct SMSThreadView: View {
             .padding(.horizontal)
             .padding(.vertical, 10)
             .background(.ultraThinMaterial)
+            if sending || !replyText.isEmpty {
+                Text(sending ? "等待 SMSC 确认…" : MessagesView.smsSegmentSummary(for: replyText))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .navigationTitle(
             privacyManager.isPrivacyMaskEnabled
@@ -794,29 +784,24 @@ private struct SMSThreadView: View {
                 }
             }
         }
-        .onAppear {
-            isThreadVisible = true
-            if canMarkMessagesRead {
-                smsStore.markAllRead()
+        .confirmationDialog("使用当前在线卡发送？", isPresented: Binding(
+            get: { confirmedLine != nil }, set: { if !$0 { confirmedLine = nil } }
+        ), titleVisibility: .visible) {
+            Button("确认发送") {
+                let line = confirmedLine
+                confirmedLine = nil
+                sendReply(line: line)
             }
-        }
-        .onDisappear {
-            isThreadVisible = false
-        }
-        .onChange(of: scenePhase) { _, _ in
-            if isThreadVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
-                smsStore.markAllRead()
-            }
-        }
-        .onChange(of: privacyManager.isUnlocked) { _, _ in
-            if isThreadVisible && canMarkMessagesRead && smsStore.unreadCount > 0 {
-                smsStore.markAllRead()
-            }
-        }
-        .onChange(of: smsStore.unreadCount) { _, newCount in
-            if isThreadVisible && canMarkMessagesRead && newCount > 0 {
-                smsStore.markAllRead()
-            }
-        }
+        } message: { Text("会话原线路与当前线路不同，或原线路来自历史记录。") }
+        .alert("短信未确认", isPresented: Binding(
+            get: { sendError != nil }, set: { if !$0 { sendError = nil } }
+        )) {
+            Button("好") { sendError = nil }
+        } message: { Text(sendError ?? "") }
+        .onAppear { isThreadVisible = true; markVisibleRead() }
+        .onDisappear { isThreadVisible = false }
+        .onChange(of: scenePhase) { _, _ in markVisibleRead() }
+        .onChange(of: privacyManager.isUnlocked) { _, _ in markVisibleRead() }
+        .onChange(of: smsStore.unreadIDs) { _, _ in markVisibleRead() }
     }
 }

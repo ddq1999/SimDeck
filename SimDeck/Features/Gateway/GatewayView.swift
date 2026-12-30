@@ -13,6 +13,7 @@ struct GatewayView: View {
         let id = UUID()
         let name: String
         let url: String
+        var endpoint: GatewayEndpoint? = nil
     }
 
     @State private var addDraft: AddGatewayDraft?
@@ -241,6 +242,12 @@ struct GatewayView: View {
                                             .font(.subheadline.weight(.semibold))
                                             .lineLimit(1)
                                         Spacer()
+                                        Button("编辑") {
+                                            addDraft = AddGatewayDraft(name: endpoint.name, url: endpoint.baseURLString, endpoint: endpoint)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .disabled(probingIDs.contains(endpoint.id))
                                         if probingIDs.contains(endpoint.id) {
                                             ProgressView().controlSize(.small)
                                         } else {
@@ -281,7 +288,9 @@ struct GatewayView: View {
                 }
             }
             .sheet(item: $addDraft) { draft in
-                AddGatewaySheet(initialName: draft.name, initialURL: draft.url)
+                AddGatewaySheet(initialName: draft.name, initialURL: draft.url, endpoint: draft.endpoint) {
+                    if let id = draft.endpoint?.id { probeResults.removeValue(forKey: id) }
+                }
             }
             .sheet(isPresented: $showingTLSSheet) {
                 LocalGatewayTLSSheet()
@@ -343,17 +352,61 @@ private struct AddGatewaySheet: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var container: AppContainer
 
-    let initialName: String
-    let initialURL: String
-    @State private var name = ""
-    @State private var urlString = "http://192.168.1.1:8080"
+    let endpoint: GatewayEndpoint?
+    let onSaved: () -> Void
+    @State private var name: String
+    @State private var urlString: String
     @State private var token = ""
+    @State private var removeToken = false
+    @State private var saveError: String?
 
-    init(initialName: String = "", initialURL: String = "http://192.168.1.1:8080") {
-        self.initialName = initialName
-        self.initialURL = initialURL
+    init(initialName: String, initialURL: String, endpoint: GatewayEndpoint?, onSaved: @escaping () -> Void) {
+        self.endpoint = endpoint
+        self.onSaved = onSaved
         _name = State(initialValue: initialName)
         _urlString = State(initialValue: initialURL)
+    }
+
+    private func save() {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, let url = GatewayClient.validatedURL(urlString) else {
+            saveError = "请填写名称及包含主机名的有效 HTTP 或 HTTPS 地址。"
+            return
+        }
+        let client = container.gatewayClient
+        let record = endpoint ?? GatewayEndpoint(name: cleanName, baseURLString: url.absoluteString)
+        let oldToken = client.loadToken(for: record.id)
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keepExisting = record.requiresToken && !removeToken && cleanToken.isEmpty
+        if keepExisting && (oldToken?.isEmpty != false || record.baseURLString != url.absoluteString) {
+            saveError = "令牌不可用或地址已变更，请重新输入令牌或选择移除令牌。"
+            return
+        }
+        do {
+            // Flush unrelated changes before opening this edit's rollback scope.
+            if modelContext.hasChanges { try modelContext.save() }
+        } catch { saveError = error.localizedDescription; return }
+        let replacement = removeToken ? "" : cleanToken
+        let changingToken = !keepExisting && (record.requiresToken || !replacement.isEmpty)
+        if changingToken && !client.saveToken(replacement, for: record.id) {
+            saveError = "无法更新钥匙串中的令牌，请解锁设备后重试。"
+            return
+        }
+        let id = record.id
+        record.name = cleanName
+        record.baseURLString = url.absoluteString
+        record.requiresToken = keepExisting || !replacement.isEmpty
+        record.lastConnectedAt = nil
+        if endpoint == nil { modelContext.insert(record) }
+        do {
+            try modelContext.save()
+            onSaved()
+            dismiss()
+        } catch {
+            modelContext.rollback()
+            let restored = !changingToken || client.saveToken(oldToken ?? "", for: id)
+            saveError = "网关保存失败：\(error.localizedDescription)" + (restored ? "" : "。令牌回滚失败，请重新录入。")
+        }
     }
 
     var body: some View {
@@ -364,27 +417,18 @@ private struct AddGatewaySheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                SecureField("Bearer Token（可选，存 Keychain）", text: $token)
+                SecureField(endpoint?.requiresToken == true ? "留空保留原令牌" : "Bearer Token（可选）", text: $token)
+                    .disabled(removeToken)
+                if endpoint?.requiresToken == true { Toggle("移除已保存的令牌", isOn: $removeToken) }
+                if let saveError { Text(saveError).foregroundStyle(.red) }
             }
-            .navigationTitle("添加网关")
+            .navigationTitle(endpoint == nil ? "添加网关" : "编辑网关")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let endpoint = GatewayEndpoint(
-                            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                            baseURLString: urlString.trimmingCharacters(in: .whitespacesAndNewlines),
-                            requiresToken: !cleanToken.isEmpty
-                        )
-                        modelContext.insert(endpoint)
-                        if !cleanToken.isEmpty {
-                            container.gatewayClient.saveToken(cleanToken, for: endpoint.id)
-                        }
-                        dismiss()
-                    }
+                    Button("保存") { save() }
                     .disabled(
                         name.trimmingCharacters(in: .whitespaces).isEmpty ||
                         urlString.trimmingCharacters(in: .whitespaces).isEmpty

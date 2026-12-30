@@ -246,14 +246,15 @@ final class SMSRuleEngine: ObservableObject {
         }
 
         if let reply = eval.autoReplyText,
-           !message.peer.isEmpty,
-           message.peer.contains(where: \.isNumber) {
+           let lineID = message.localLineID,
+           let voWiFiManager, voWiFiManager.currentSMSLineID == lineID,
+           SMSPDU.isValidDestination(message.peer) {
             let now = Date()
-            if let last = lastAutoReplyByPeer[message.peer], now.timeIntervalSince(last) < 60 {
+            if let last = lastAutoReplyByPeer[message.conversationID], now.timeIntervalSince(last) < 60 {
                 return
             }
-            lastAutoReplyByPeer[message.peer] = now
-            await voWiFiManager?.sendSMS(to: message.peer, text: reply)
+            lastAutoReplyByPeer[message.conversationID] = now
+            await voWiFiManager.sendSMS(to: message.peer, text: reply, expectedLineID: lineID)
         }
     }
 

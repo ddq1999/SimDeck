@@ -254,54 +254,63 @@ enum SMSPDU {
         }
     }
 
+    static let maxSubmitParts = 8
+
+    static func normalizedDestination(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let international = value.hasPrefix("+")
+        let number = international ? value.dropFirst() : value[...]
+        guard number.utf8.allSatisfy({ (48...57).contains($0) || [32, 40, 41, 45].contains($0) }) else { return nil }
+        let digits = number.utf8.filter { (48...57).contains($0) }
+        guard !digits.isEmpty, digits.count <= (international ? 15 : 20),
+              !international || digits.first != 48 else { return nil }
+        return (international ? "+" : "") + String(decoding: digits, as: UTF8.self)
+    }
+
     static func isValidDestination(_ raw: String) -> Bool {
-        !raw.filter(\.isNumber).isEmpty
+        normalizedDestination(raw) != nil
+    }
+
+    private enum SegmentPlan {
+        case gsm7([[UInt8]])
+        case utf16([[UInt16]])
+
+        var metrics: (isGSM7: Bool, units: Int, segments: Int) {
+            switch self {
+            case .gsm7(let parts): return (true, parts.reduce(0) { $0 + $1.count }, parts.count)
+            case .utf16(let parts): return (false, parts.reduce(0) { $0 + $1.count }, parts.count)
+            }
+        }
+    }
+
+    private static func split<T>(_ units: [T], single: Int, multipart: Int, avoidSplitAfter: (T) -> Bool) -> [[T]] {
+        guard !units.isEmpty else { return [] }
+        if units.count <= single { return [units] }
+        var parts: [[T]] = []
+        var start = 0
+        while start < units.count {
+            var end = min(start + multipart, units.count)
+            if end < units.count && avoidSplitAfter(units[end - 1]) { end -= 1 }
+            parts.append(Array(units[start..<end]))
+            start = end
+        }
+        return parts
+    }
+
+    private static func segmentPlan(for text: String) -> SegmentPlan {
+        if let gsm7 = encodeGSM7IfPossible(text) {
+            return .gsm7(split(gsm7, single: 160, multipart: 153) { $0 == 0x1B })
+        }
+        return .utf16(split(Array(text.utf16), single: 70, multipart: 67) { (0xD800...0xDBFF).contains($0) })
     }
 
     static func segmentMetrics(for text: String) -> (isGSM7: Bool, units: Int, segments: Int) {
-        guard !text.isEmpty else { return (true, 0, 0) }
-        if let gsm7 = encodeGSM7IfPossible(text) {
-            let count = gsm7.count
-            if count <= 160 {
-                return (true, count, 1)
-            }
-            // Count actual 153-septet segments without splitting an escape (0x1B) pair across boundaries
-            var segs = 0
-            var offset = 0
-            while offset < count {
-                var end = min(count, offset + 153)
-                if end < count && gsm7[end - 1] == 0x1B && end > offset + 1 {
-                    end -= 1
-                }
-                segs += 1
-                offset = end
-            }
-            return (true, count, segs)
-        } else {
-            let units = Array(text.utf16)
-            if units.count <= 70 {
-                return (false, units.count, 1)
-            }
-            var segs = 0
-            var offset = 0
-            while offset < units.count {
-                var end = min(units.count, offset + 67)
-                if end < units.count && end > offset + 1 {
-                    let last = units[end - 1]
-                    if last >= 0xD800 && last <= 0xDBFF {
-                        end -= 1
-                    }
-                }
-                segs += 1
-                offset = end
-            }
-            return (false, units.count, segs)
-        }
+        segmentPlan(for: text).metrics
     }
 
     // MARK: - SMS-SUBMIT (MS→Network)
 
-    static func encodeSubmit(destination: String, text: String, msgRef: UInt8) -> Data {
+    private static func encodeSubmit(destination: String, text: String, msgRef: UInt8) -> Data {
         var tpdu = Data([
             0x11,   // SMS-SUBMIT + TP-VPF=relative (10)
             msgRef, // TP-MR
@@ -317,7 +326,7 @@ enum SMSPDU {
             tpdu.append(packGSM7(septets: gsm7))
         } else {
             // UCS-2 (UTF-16BE), max 70 UTF-16 code units per single SMS
-            let utf16 = Array(text.utf16.prefix(70))
+            let utf16 = Array(text.utf16)
             tpdu.append(0x08) // TP-DCS = UCS-2
             tpdu.append(0xA7) // TP-VP = 24 hours
             tpdu.append(UInt8(utf16.count * 2))
@@ -329,86 +338,45 @@ enum SMSPDU {
         return tpdu
     }
 
-    /// Encodes short or long SMS into 1 or more SMS-SUBMIT TPDUs (3GPP TS 23.040 UDH CSMS, up to 8 parts).
+    /// Returns no TPDUs if the complete message cannot be encoded within the limit.
     static func encodeSubmitParts(
         destination: String,
         text: String,
         msgRefStart: UInt8,
         csmsRef: UInt8 = UInt8.random(in: 1...255),
-        maxParts: Int = 8
+        maxParts: Int = maxSubmitParts
     ) -> [Data] {
-        let clampedMax = max(1, min(maxParts, 255))
-        if let gsm7 = encodeGSM7IfPossible(text) {
-            if gsm7.count <= 160 {
-                return [encodeSubmit(destination: destination, text: text, msgRef: msgRefStart)]
-            }
-            var chunks: [[UInt8]] = []
-            var offset = 0
-            while offset < gsm7.count && chunks.count < clampedMax {
-                var end = min(gsm7.count, offset + 153)
-                // Avoid splitting a GSM-7 escape pair (0x1B + extCode) across two segments
-                if end < gsm7.count && gsm7[end - 1] == 0x1B && end > offset + 1 {
-                    end -= 1
-                }
-                chunks.append(Array(gsm7[offset..<end]))
-                offset = end
-            }
-            let total = chunks.count
-            let da = encodeAddress(destination, includeLengthInDigits: true)
-            return chunks.enumerated().map { idx, chunk in
-                let partNum = idx + 1
-                var tpdu = Data([
-                    0x51, // SMS-SUBMIT + TP-VPF=relative + TP-UDHI=1
-                    msgRefStart &+ UInt8(idx)
-                ])
-                tpdu.append(da)
-                tpdu.append(0x00) // TP-PID
-                tpdu.append(0x00) // TP-DCS = GSM-7
-                tpdu.append(0xA7) // TP-VP = 24h
-                let udh: [UInt8] = [0x05, 0x00, 0x03, csmsRef, UInt8(total), UInt8(partNum)]
-                // 6-byte UDH = 48 bits -> 7 septets header (49 bits, 1 fill bit)
+        guard let destination = normalizedDestination(destination) else { return [] }
+        let plan = segmentPlan(for: text)
+        let total = plan.metrics.segments
+        guard total > 0, total <= min(maxParts, maxSubmitParts) else { return [] }
+        if total == 1 { return [encodeSubmit(destination: destination, text: text, msgRef: msgRefStart)] }
+        let da = encodeAddress(destination, includeLengthInDigits: true)
+        func header(_ idx: Int, dcs: UInt8) -> (Data, [UInt8]) {
+            var tpdu = Data([0x51, msgRefStart &+ UInt8(idx)])
+            tpdu.append(da)
+            tpdu.append(contentsOf: [0x00, dcs, 0xA7])
+            return (tpdu, [0x05, 0x00, 0x03, csmsRef, UInt8(total), UInt8(idx + 1)])
+        }
+        switch plan {
+        case .gsm7(let parts):
+            return parts.enumerated().map { idx, chunk in
+                let (prefix, udh) = header(idx, dcs: 0x00)
+                var tpdu = prefix
                 tpdu.append(UInt8(7 + chunk.count))
                 tpdu.append(contentsOf: udh)
                 tpdu.append(packGSM7(septets: chunk, fillBits: 1))
                 return tpdu
             }
-        } else {
-            let units = Array(text.utf16)
-            if units.count <= 70 {
-                return [encodeSubmit(destination: destination, text: text, msgRef: msgRefStart)]
-            }
-            var chunks: [[UInt16]] = []
-            var offset = 0
-            while offset < units.count && chunks.count < clampedMax {
-                var end = min(units.count, offset + 67)
-                // Avoid splitting a UTF-16 surrogate pair (e.g. Emoji) across two SMS segments
-                if end < units.count && end > offset + 1 {
-                    let last = units[end - 1]
-                    if last >= 0xD800 && last <= 0xDBFF {
-                        end -= 1
-                    }
-                }
-                chunks.append(Array(units[offset..<end]))
-                offset = end
-            }
-            let total = chunks.count
-            let da = encodeAddress(destination, includeLengthInDigits: true)
-            return chunks.enumerated().map { idx, chunk in
-                let partNum = idx + 1
-                var tpdu = Data([
-                    0x51, // SMS-SUBMIT + TP-VPF=relative + TP-UDHI=1
-                    msgRefStart &+ UInt8(idx)
-                ])
-                tpdu.append(da)
-                tpdu.append(0x00) // TP-PID
-                tpdu.append(0x08) // TP-DCS = UCS-2
-                tpdu.append(0xA7) // TP-VP = 24h
-                let udh: [UInt8] = [0x05, 0x00, 0x03, csmsRef, UInt8(total), UInt8(partNum)]
+        case .utf16(let parts):
+            return parts.enumerated().map { idx, chunk in
+                let (prefix, udh) = header(idx, dcs: 0x08)
+                var tpdu = prefix
                 tpdu.append(UInt8(udh.count + chunk.count * 2))
                 tpdu.append(contentsOf: udh)
-                for u in chunk {
-                    tpdu.append(UInt8((u >> 8) & 0xFF))
-                    tpdu.append(UInt8(u & 0xFF))
+                for unit in chunk {
+                    tpdu.append(UInt8(unit >> 8))
+                    tpdu.append(UInt8(truncatingIfNeeded: unit))
                 }
                 return tpdu
             }

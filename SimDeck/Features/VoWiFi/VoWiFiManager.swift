@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import AVFoundation
 import AudioToolbox
 import UserNotifications
@@ -102,6 +103,12 @@ final class VoWiFiManager: ObservableObject {
     private let maxLogEntries = 800
     @Published private(set) var currentPLMN: String = ""
     private var currentIMSI: String = ""
+
+    var currentSMSLineID: String? {
+        guard activeIMSClient != nil, !currentIMSI.isEmpty else { return nil }
+        return SHA256.hash(data: Data("SimDeck SMS line:\(currentIMSI)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
     private var pendingCallNumber: String = ""
     private var pendingCallDirection: VoWiFiCallRecord.Direction = .outgoing
     private var pendingCallStartDate: Date?
@@ -642,9 +649,9 @@ final class VoWiFiManager: ObservableObject {
                     log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
 
                     // Start SMS over IP + Voice Call listener & best-effort SUBSCRIBE reg
-                    ims.setCallStateHandler { [weak self, weak ims] newState in
+                    ims.setCallStateHandler { [weak self, weak ims] newState, event in
                         Task { @MainActor [weak self, weak ims] in
-                            guard let self, let ims, self.activeIMSClient === ims else { return }
+                            guard let self, let ims, self.activeIMSClient === ims, ims.isCurrentCallEvent(event) else { return }
                             self.handleCallStateUpdate(newState)
                         }
                     }
@@ -657,7 +664,8 @@ final class VoWiFiManager: ObservableObject {
                                 direction: .incoming,
                                 status: "已收到",
                                 plmn: self.currentPLMN,
-                                recipient: self.currentPhoneNumber
+                                recipient: self.currentPhoneNumber,
+                                localLineID: self.currentSMSLineID
                             ))
                         }
                     }
@@ -758,50 +766,39 @@ final class VoWiFiManager: ObservableObject {
     }
 
     @discardableResult
-    func sendSMS(to recipient: String, text: String) async -> Bool {
-        let cleanPeer = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanPeer.isEmpty, !cleanText.isEmpty else { return false }
-        guard SMSPDU.isValidDestination(cleanPeer) else {
-            let msg = SMSMessage(
-                peer: cleanPeer,
-                body: cleanText,
-                direction: .outgoing,
-                status: "失败：号码无效（缺少数字）",
-                plmn: currentPLMN,
-                recipient: currentPhoneNumber
-            )
-            smsStore.append(msg)
-            return false
+    func sendSMS(to recipient: String, text: String, expectedLineID: String? = nil) async -> SMSSubmission {
+        guard let cleanPeer = SMSPDU.normalizedDestination(recipient) else {
+            return .failed("请输入有效的电话号码或运营商短码")
         }
-
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failed("短信内容为空")
+        }
+        guard SMSPDU.segmentMetrics(for: text).segments <= SMSPDU.maxSubmitParts else {
+            return .failed("短信最多支持 \(SMSPDU.maxSubmitParts) 段，请缩短正文")
+        }
+        guard let ims = activeIMSClient, let lineID = currentSMSLineID else {
+            return .failed("VoWiFi 未连接，请连接后重试")
+        }
+        guard expectedLineID == nil || expectedLineID == lineID else {
+            return .failed("在线线路已变化，请确认发信线路后重试")
+        }
         let msg = SMSMessage(
-            peer: cleanPeer,
-            body: cleanText,
-            direction: .outgoing,
-            status: "发送中…",
-            plmn: currentPLMN,
-            recipient: currentPhoneNumber
+            peer: cleanPeer, body: text, direction: .outgoing, status: "发送中…",
+            plmn: currentPLMN, recipient: currentPhoneNumber, localLineID: lineID
         )
         smsStore.append(msg)
-
-        guard let ims = activeIMSClient else {
-            smsStore.updateStatus(id: msg.id, status: "失败：VoWiFi 未连接")
-            return false
+        let result = await ims.sendSMS(to: cleanPeer, text: text) { [smsStore] in
+            smsStore.updateStatus(id: msg.id, status: "已从本机发出，等待 SMSC 确认")
         }
-        do {
-            try await ims.sendSMS(to: cleanPeer, text: cleanText)
-            smsStore.updateStatus(id: msg.id, status: "已提交")
-            return true
-        } catch {
-            smsStore.updateStatus(id: msg.id, status: "失败：\(error.localizedDescription)")
-            return false
-        }
+        smsStore.updateStatus(id: msg.id, status: result.status)
+        return result
     }
 
     // MARK: - VoWiFi Voice Calling (SIP INVITE + RTP)
 
+    @Published var showMicrophoneSettings = false
     private var isCallActionInProgress = false
+    private var callActionGeneration: UInt64 = 0
 
     func makeCall(to number: String) async {
         guard !isCallActionInProgress, !callState.isActive else { return }
@@ -816,8 +813,11 @@ final class VoWiFiManager: ObservableObject {
 
         isCallActionInProgress = true
         defer { isCallActionInProgress = false }
-        _ = await ensureMicrophonePermission()
-        guard let activeIMS = activeIMSClient, activeIMS === ims, isEnabled, !callState.isActive else { return }
+        let generation = callActionGeneration
+        let granted = await ensureMicrophonePermission()
+        guard let activeIMS = activeIMSClient, activeIMS === ims, isEnabled, !callState.isActive,
+              callActionGeneration == generation else { return }
+        guard granted else { showMicrophoneSettings = true; return }
         callEndedResetTask?.cancel()
         pendingCallNumber = clean
         pendingCallDirection = .outgoing
@@ -829,27 +829,26 @@ final class VoWiFiManager: ObservableObject {
         do {
             try await activeIMS.makeCall(to: clean)
         } catch {
+            guard activeIMSClient === activeIMS, callActionGeneration == generation, !callState.isActive else { return }
             handleCallStateUpdate(.ended("呼叫失败：\(error.localizedDescription)"))
         }
     }
 
     func answerCall() async {
-        guard !isCallActionInProgress else { return }
-        guard case .incoming = callState else { return }
-        guard let ims = activeIMSClient else { return }
+        guard !isCallActionInProgress, case .incoming = callState,
+              let ims = activeIMSClient, let callID = ims.incomingCallID else { return }
         isCallActionInProgress = true
         defer { isCallActionInProgress = false }
-        _ = await ensureMicrophonePermission()
-        guard let activeIMS = activeIMSClient, activeIMS === ims else { return }
-        guard case .incoming = callState else { return }
-        do {
-            try await activeIMS.answerIncomingCall()
-        } catch {
-            handleCallStateUpdate(.ended("接听失败：\(error.localizedDescription)"))
-        }
+        let generation = callActionGeneration
+        let granted = await ensureMicrophonePermission()
+        guard activeIMSClient === ims, ims.incomingCallID == callID,
+              callActionGeneration == generation else { return }
+        guard granted else { showMicrophoneSettings = true; return }
+        await ims.answerIncomingCall(expectedCallID: callID)
     }
 
     func hangupCall() async {
+        callActionGeneration &+= 1
         guard let ims = activeIMSClient else {
             callState = .idle
             return

@@ -997,10 +997,9 @@ final class TelegramBotController: ObservableObject {
             return
         }
 
-        let submitted = await manager.sendSMS(to: recipient, text: body)
-        let latestOut = manager.smsStore.messages.last(where: { $0.direction == .outgoing && $0.peer == recipient && $0.body == body })
-        let resultStatus = latestOut?.status ?? (submitted ? "已提交" : manager.statusSummary)
-        let headerTitle = submitted ? "🟢 <b>短信已提交</b>" : "⚪️ <b>短信发送失败</b>"
+        let result = await manager.sendSMS(to: recipient, text: body)
+        let resultStatus = result.status
+        let headerTitle = result.accepted ? "🟢 <b>SMSC 已接受短信</b>" : "⚪️ <b>短信未全部确认</b>"
 
         appendLog(command: "/sms \(recipient)", result: resultStatus)
         await upsertPanel(

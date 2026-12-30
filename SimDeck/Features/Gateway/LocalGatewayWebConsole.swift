@@ -1476,7 +1476,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
     const dlBanner = showDlBanner
       ? '<section class="card' + (dl.is_downloading ? ' dl-active-card' : '') + '" style="margin-bottom:14px;border-color:' + (dl.is_downloading ? 'var(--accent)' : (dl.error ? 'var(--red)' : 'var(--green)')) + '">' +
           '<div class="card-head" style="margin-bottom:8px">' +
-            '<h3 class="card-title">' + (dl.is_downloading ? '正在写入 eSIM Profile…' : (dl.error ? '写卡失败：' + esc(dl.error) : '最近 eSIM 写卡成功')) + '</h3>' +
+            '<h3 class="card-title">' + (dl.is_downloading ? '正在写入 eSIM Profile…' : (dl.error ? '写卡失败：' + esc(dl.error) : (dl.refresh_error ? '写卡成功，列表未刷新：' + esc(dl.refresh_error) : '最近 eSIM 写卡成功'))) + '</h3>' +
             (dl.is_downloading ? '<span class="pill blue">实时日志</span>' : '') +
           '</div>' +
           (dl.logs && dl.logs.length ? '<div class="terminal" id="dlLogTerm" style="max-height:170px">' + esc(dl.logs.join('\n')) + '</div>' : '') +
@@ -1966,11 +1966,15 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
   }
 
   function openDownloadModal(){
+    const status = (STATE.snap && STATE.snap.status) || {};
+    const slot = status.slot_name;
+    const eid = status.eid;
+    if(!slot || !eid){ toast('请先读取目标 eUICC 和 EID'); return; }
     openModal(
       '<div class="modal-head"><h3 class="modal-title">远程写入 eSIM (LPA)</h3><button class="btn btn-xs btn-icon" data-action="close-modal">' + ICONS.close + '</button></div>' +
       '<div class="field"><label for="lpaInput">LPA 激活码</label><textarea id="lpaInput" class="textarea mono" placeholder="LPA:1$smdp.example.com$MATCHING-ID"></textarea></div>' +
       '<div class="field"><label for="lpaCC">确认码 Confirmation Code（可选）</label><input id="lpaCC" class="input mono" placeholder="无确认码请留空"></div>' +
-      '<div class="hint">提交后将在 iPad 端后台向当前 USB 读卡器中的 eUICC 芯片执行下载，网页端每 2 秒自动同步写卡日志。</div>' +
+      '<div id="downloadTarget" data-slot="' + esc(slot) + '" data-eid="' + esc(eid) + '" class="hint">写入目标：' + esc(slot) + ' · EID …' + esc(eid.slice(-8)) + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="submit-download">开始写卡</button></div>',
       'download'
     );
@@ -2411,7 +2415,7 @@ body.kb-open .mobile-nav{transform:translateX(-50%) translateY(96px);opacity:0;p
           if(!lpa){ toast('请先输入 LPA 激活码'); return; }
           managedBtn = true;
           setBtnLoading(btn);
-          await api('POST', '/api/profiles/download', { lpa, confirmation_code: cc });
+          await api('POST', '/api/profiles/download', { lpa, confirmation_code: cc, slot_name: $('downloadTarget').dataset.slot, eid: $('downloadTarget').dataset.eid });
           closeModal();
           toast('已开始写入 eSIM，实时同步日志中…');
           setTimeout(() => fetchSnapshot(true), 500);

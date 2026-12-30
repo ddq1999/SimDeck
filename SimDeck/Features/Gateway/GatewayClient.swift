@@ -20,11 +20,12 @@ final class GatewayClient {
         "gateway.token.\(endpointID.uuidString)"
     }
 
-    func saveToken(_ token: String, for endpointID: UUID) {
+    @discardableResult
+    func saveToken(_ token: String, for endpointID: UUID) -> Bool {
         if token.isEmpty {
-            keychain.delete(for: tokenKey(for: endpointID))
+            return keychain.delete(for: tokenKey(for: endpointID))
         } else {
-            keychain.set(token, for: tokenKey(for: endpointID))
+            return keychain.set(token, for: tokenKey(for: endpointID))
         }
     }
 
@@ -32,11 +33,18 @@ final class GatewayClient {
         keychain.get(for: tokenKey(for: endpointID))
     }
 
+    static func validatedURL(_ raw: String) -> URL? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let parts = URLComponents(string: value),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              !value.hasSuffix(":"), parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
     func probe(endpoint: GatewayEndpoint) async -> GatewayHealthResult {
-        guard let baseURL = URL(string: endpoint.baseURLString),
-              let scheme = baseURL.scheme?.lowercased(),
-              ["http", "https"].contains(scheme),
-              let host = baseURL.host, !host.isEmpty else {
+        guard let baseURL = Self.validatedURL(endpoint.baseURLString) else {
             return GatewayHealthResult(isReachable: false, statusCode: nil, latencyMs: 0, message: "无效的 HTTP/HTTPS 地址")
         }
 
